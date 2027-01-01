@@ -9,6 +9,7 @@ pub(crate) mod plan;
 mod review;
 mod text;
 pub use paint::{LivePerfStats, Prepared, capture_png, capture_png_transparent, live_perf_stats, prepare};
+pub(crate) use paint::BULK;
 #[cfg(test)]
 pub(crate) use paint::profile_overlays;
 pub use presence::Presence;
@@ -162,6 +163,7 @@ fn surface(view: &Viewport, scene: &Scene, background: u32, light: bool) -> impl
     .size_full()
 }
 
+use crate::tracked::Tracked;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -390,7 +392,15 @@ pub struct Held {
 }
 impl Held {
     pub fn has(&self, i: usize, item: &Item) -> bool {
-        self.whole.contains(&item.id) || !self.places.is_empty() && self.places.contains(&(i as u32))
+        self.has_whole(item.id) || self.has_place(i)
+    }
+    /// Whether all shapes of this item are among them.
+    pub(crate) fn has_whole(&self, id: u64) -> bool {
+        self.whole.contains(&id)
+    }
+    /// Whether this shape is there by itself, as a piece of its item.
+    pub(crate) fn has_place(&self, i: usize) -> bool {
+        !self.places.is_empty() && self.places.contains(&(i as u32))
     }
 }
 
@@ -433,10 +443,10 @@ pub struct Scene {
     pub(crate) cell_boxes: Arc<[(u64, [[f64; 2]; 4])]>,
     /// The texts of footprints on a board that are drawn.
     pub(crate) tethers: Arc<[Tether]>,
-    pub selected: HashSet<u64>,
-    pub highlighted: HashSet<u64>,
+    pub selected: Tracked<HashSet<u64>>,
+    pub highlighted: Tracked<HashSet<u64>>,
     /// Nets that stand out, by `net_key`: a pad does without the rest of its footprint.
-    pub lit_nets: HashSet<u64>,
+    pub lit_nets: Tracked<HashSet<u64>>,
     // A probe comes from another view. It never changes the local selection or routing highlight.
     probe: Option<Arc<Probe>>,
     pub markers: Vec<Marker>,
@@ -615,8 +625,10 @@ impl Scene {
         self.classes.get(i).is_some_and(|c| c & self.veiled & !class::DIRECTIVES != 0)
     }
     pub(super) fn stands_out_held(&self, i: usize, item: &Item, lit_held: &Held) -> bool {
-        lit_held.has(i, item)
-            || !self.lit_nets.is_empty() && self.nets.get(i).is_some_and(|n| *n != 0 && self.lit_nets.contains(n))
+        lit_held.has(i, item) || self.on_lit_net(i)
+    }
+    pub(crate) fn on_lit_net(&self, i: usize) -> bool {
+        !self.lit_nets.is_empty() && self.nets.get(i).is_some_and(|n| *n != 0 && self.lit_nets.contains(n))
     }
     /// Adjust a layer's opacity multiplier by KiCad's 5% step (`ALPHA_STEP = 0.05`, clamped to `[20%, 100%]`).
     /// Leaves the layer untouched at 100% (`255`) so per-item alpha (e.g. filled zones) is preserved.

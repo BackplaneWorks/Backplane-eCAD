@@ -193,6 +193,27 @@ pub(super) fn common(all: impl Iterator<Item = Result<Properties, String>>) -> R
     common_typed(all).map(|v| v.into_iter().map(|(k, val, e, _)| (k, val, e)).collect())
 }
 
+/// As many are all read.
+const BULK: usize = 256;
+/// Of a larger selection: two of each kind, or when there is only one kind some from all over it. Neighbours are alike
+/// more often than not, so the first ones would say little about the rest.
+fn sample(all: impl Iterator<Item = (u64, &'static str)>) -> Vec<u64> {
+    let all: Vec<_> = all.collect();
+    let Some(&(_, first)) = all.first() else { return vec![] };
+    if all.iter().all(|i| i.1 == first) {
+        let most = if matches!(first, "footprint" | "symbol" | "zone" | "sheet" | "table") { 16 } else { BULK };
+        let count = most.min(all.len());
+        return (0..count).map(|k| all[k * (all.len() - 1) / (count - 1).max(1)].0).collect();
+    }
+    let mut of: HashMap<&str, usize> = HashMap::new();
+    let two = all.into_iter().filter(|i| {
+        let n = of.entry(i.1).or_default();
+        *n += 1;
+        *n <= 2
+    });
+    two.map(|i| i.0).take(32).collect()
+}
+
 /// The fields of all that is chosen, and whether a net in them is still to be looked up. A field that someone
 /// gave a symbol can be called `Net` too, and is none.
 pub(super) fn fields_typed(sheet: &mut Sheet) -> Result<(TypedProperties, bool), String> {
@@ -200,41 +221,10 @@ pub(super) fn fields_typed(sheet: &mut Sheet) -> Result<(TypedProperties, bool),
     let Sheet { doc, tools, .. } = sheet;
     let known = tools.selection.is_empty() || doc.nets_wanted().is_none();
     let mut later = false;
-    // For huge marquee selections (> 256 items), avoid calling `properties_now` + `custom_property_names`
-    // (two full S-expr parses per item) tens of thousands of times on the UI thread.
-    // Classify items in O(1) via `doc.kind` and sample up to 2 items per distinct kind (or up to 256
-    // homogeneous items) to compute the common property rows cleanly in < 2 ms.
-    const BULK_THRESHOLD: usize = 256;
-    let sample_ids: Vec<u64>;
-    let iter_ids: Vec<u64> = if tools.selection.len() > BULK_THRESHOLD {
-        let mut by_kind: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut mixed = false;
-        let mut first_kind: Option<String> = None;
-        let mut picked = Vec::with_capacity(64);
-        for &id in &tools.selection {
-            let Ok((kind, _)) = doc.kind(id) else { continue };
-            match &first_kind {
-                None => first_kind = Some(kind.clone()),
-                Some(k) if *k != kind => mixed = true,
-                _ => {}
-            }
-            let cnt = by_kind.entry(kind).or_default();
-            if *cnt < 2 && picked.len() < 32 {
-                *cnt += 1;
-                picked.push(id);
-            }
-            if mixed && picked.len() >= 32 {
-                break;
-            }
-        }
-        if !mixed {
-            sample_ids = tools.selection.iter().take(BULK_THRESHOLD).copied().collect();
-            sample_ids
-        } else {
-            picked
-        }
-    } else {
-        tools.selection.iter().copied().collect()
+    // Reading an item takes two readings of its text, of a footprint a tenth of a millisecond each.
+    let iter_ids = match tools.selection.len() {
+        0..=BULK => tools.selection.iter().copied().collect(),
+        _ => sample(tools.selection.iter().filter_map(|&id| Some((id, doc.word_of(id).ok()?)))),
     };
     let mut fields = common_typed_with_custom(iter_ids.into_iter().map(|id| {
         let props = doc.properties_now(id, known)?;
@@ -355,6 +345,19 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
+    #[test]
+    fn of_many_items_a_few_from_all_over_are_read() {
+        let all = |kind: &'static str| (0..20_000u64).map(move |id| (id, kind));
+        let tracks = sample(all("track"));
+        assert_eq!((tracks.len(), tracks[0], tracks[BULK - 1]), (BULK, 0, 19_999));
+        assert!(tracks.windows(2).all(|w| w[1] - w[0] < 100), "no stretch is left out");
+        // One of these takes as long to read as a hundred tracks.
+        assert_eq!(sample(all("footprint")).len(), 16);
+        let mixed = all("track").map(|(id, kind)| (id, if id % 1000 == 999 { "via" } else { kind }));
+        assert_eq!(sample(mixed), [0, 1, 999, 1999]);
+        assert_eq!(sample([(5, "zone")].into_iter()), [5]);
+        assert!(sample(std::iter::empty()).is_empty());
+    }
     #[test]
     fn a_net_that_did_not_change_is_said() {
         let of = |now: &[&str]| kept(&now.iter().map(|n| n.to_string()).collect::<Vec<_>>(), "GND");

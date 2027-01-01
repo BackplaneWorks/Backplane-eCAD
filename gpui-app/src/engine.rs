@@ -860,6 +860,9 @@ trait Session {
     fn sheet_pin_spots(&mut self) -> Result<Vec<(u64, PinSpot)>, String>;
     fn in_place_of_pins(&self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn owner(&self, id: u64) -> Result<u64, String>;
+    fn reference_of(&mut self, id: u64) -> Result<Option<String>, String>;
+    fn part_lines(&mut self, scene: &Scene) -> Result<Vec<PartLine>, String>;
+    fn word_of(&self, id: u64) -> Result<&'static str, String>;
     fn table_cells_for_uuids(&self, uuids: &std::collections::HashSet<String>) -> Vec<u64>;
     fn table_cell_grid_pos(&self, id: u64) -> Option<(u64, usize, usize)>;
     fn table_cell_range(&self, a: u64, b: u64) -> Option<Vec<u64>>;
@@ -2438,6 +2441,25 @@ impl Document {
         };
         Ok((kind, locked))
     }
+    /// The same kind alone, for asking about tens of thousands of items.
+    pub fn word_of(&self, id: u64) -> Result<&'static str, String> {
+        Ok(match self.engine.word_of(id)? {
+            "segment" => "track",
+            "gr_text" => "text",
+            kind => kind,
+        })
+    }
+    /// The `Reference` in `properties_now`. That of a footprint is read once and holds until the board changes.
+    pub fn reference_of(&mut self, id: u64) -> Result<Option<String>, String> {
+        let _turn = agents::person();
+        self.engine.reference_of(id)
+    }
+    /// The footprints of a board that `scene` has, in no special order, as they were when it was last read.
+    pub fn part_lines(&mut self, scene: &Scene) -> Result<Vec<PartLine>, String> {
+        let _span = crate::profiler::scope("engine", "part_lines");
+        let _turn = agents::person();
+        self.engine.part_lines(scene)
+    }
     /// Net name and number of pads, including nets with no assigned pads.
     pub fn nets(&mut self) -> Result<Vec<(String, usize)>, String> {
         let _turn = agents::person();
@@ -3090,6 +3112,7 @@ pub mod steps;
 mod structure_file;
 mod blood;
 pub use blood::Joining;
+pub use blood::part_names::PartLine;
 pub use blood::OptimizedTracks;
 pub use blood::board_edits::{LengthUnit, angle_expr, length_in};
 pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, import_netlist_default_options, FootprintLine, FootprintPlan, Placed, Shelf, Taking, PadChanges, apply_mod_to_board_footprint, padstack, Child, FILL_STALE, Fill, Filled, NetsKey, NetsReader, Reader, length, Loose, NetRow, RouteTarget, Unrouted};

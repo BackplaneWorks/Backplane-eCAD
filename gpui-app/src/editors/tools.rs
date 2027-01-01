@@ -12,10 +12,12 @@ use crate::editors::recut::Recut;
 use crate::editors::rotation::{self, Rotation, Twist};
 use crate::editors::track_corners::{Bend, Corners, Curve};
 use crate::editors::tune::{TuneSpec, Tuned};
+use crate::tracked::Tracked;
 use crate::editors::via_stacks::Stack;
 use crate::engine::via_stacks::Footing;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 #[path = "match_tool.rs"]
 mod match_tool;
@@ -1067,7 +1069,8 @@ pub struct Tools {
     /// The drag bends tracks at any angle.
     free: bool,
     dragged: Option<Dragged>,
-    pub selection: BTreeSet<u64>,
+    /// Its `rev` tells in no time whether it is still what was drawn or published.
+    pub selection: Tracked<BTreeSet<u64>>,
     /// The points of the selected item, when it is one that has some.
     pub figure: Option<(u64, Drawn)>,
     /// The corner last taken hold of.
@@ -1159,7 +1162,9 @@ pub struct Tools {
     /// What is still to be carried, one after another, and where each is now.
     each: Option<Each>,
     /// The selection in the order in which it was chosen, as of the last press.
-    chosen_in: Vec<u64>,
+    chosen_in: Tracked<Vec<u64>>,
+    /// `ordered` as last worked out, for these two.
+    in_order: std::cell::RefCell<Option<((u64, u64), Arc<Vec<u64>>)>>,
     /// Completed drag rectangle from `Mode::ZoomArea` (`(rect, zoom_out)`), consumed by the pane.
     zoom_rect: Option<(Rect, bool)>,
     /// Completed box `(corner, size)` from `Mode::BlockSheet`, consumed by the pane.
@@ -1189,7 +1194,7 @@ impl Default for Tools {
             free: false,
             grabbed: [0.; 2],
             dragged: None,
-            selection: BTreeSet::new(),
+            selection: Default::default(),
             figure: None,
             grip: None,
             layer: "F.Cu".into(),
@@ -1248,7 +1253,8 @@ impl Default for Tools {
             any_way: false,
             seen: false,
             each: None,
-            chosen_in: vec![],
+            chosen_in: Default::default(),
+            in_order: Default::default(),
             zoom_rect: None,
             block_sheet_rect: None,
         }
@@ -1664,14 +1670,28 @@ impl Tools {
     }
     /// The selection, first chosen first. What one marquee took in is in no special order.
     pub fn in_order(&mut self) -> Vec<u64> {
-        self.chosen_in = self.ordered();
-        self.chosen_in.clone()
+        let now = self.ordered_shared();
+        if *self.chosen_in != *now {
+            self.chosen_in = now.to_vec().into();
+        }
+        now.to_vec()
     }
     /// The same, without remembering what is new in it.
     pub fn ordered(&self) -> Vec<u64> {
+        self.ordered_shared().to_vec()
+    }
+    /// The same list for as long as nothing in it changes, for what asks in every frame.
+    pub fn ordered_shared(&self) -> Arc<Vec<u64>> {
         let Self { chosen_in, selection, .. } = self;
+        let of = (selection.rev(), chosen_in.rev());
+        if let Some((_, known)) = self.in_order.borrow().as_ref().filter(|k| k.0 == of) {
+            return known.clone();
+        }
         let was: std::collections::HashSet<u64> = chosen_in.iter().copied().collect();
-        chosen_in.iter().filter(|id| selection.contains(id)).chain(selection.iter().filter(|id| !was.contains(id))).copied().collect()
+        let ids: Vec<u64> = chosen_in.iter().filter(|id| selection.contains(id)).chain(selection.iter().filter(|id| !was.contains(id))).copied().collect();
+        let ids = Arc::new(ids);
+        *self.in_order.borrow_mut() = Some((of, ids.clone()));
+        ids
     }
     /// Ctrl+V: `shapes`, drawn from `text`, follow the cursor until a click.
     pub fn hold(&mut self, text: String, shapes: Vec<Item>, from: XY) {
@@ -1693,12 +1713,8 @@ impl Tools {
     /// Selected in this order.
     pub fn choose(&mut self, ids: &[u64]) {
         self.selection = ids.iter().copied().collect();
-        self.chosen_in.clear();
-        for id in ids {
-            if !self.chosen_in.contains(id) {
-                self.chosen_in.push(*id);
-            }
-        }
+        let mut seen = std::collections::HashSet::new();
+        self.chosen_in = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
     }
     /// Wires from these ends, whose other ends follow the cursor until a click.
     pub fn lead(&mut self, spots: Vec<PinSpot>, step: f64) {
@@ -3875,7 +3891,7 @@ impl Tools {
                     None => out.extend(self.held_shapes(chosen().into_iter(), d)),
                 }
                 // What comes along on the wires turns too, but does not change places.
-                let along = items.iter().filter(|i| along.contains(&i.id) && !self.selection.contains(&i.id));
+                let along = items.iter().filter(|i| along.contains(&i.id) && !self.selection.contains(&i.id)).take(if along.is_empty() { 0 } else { usize::MAX });
                 out.extend(along.map(|i| Item { id: 0, shape: self.twisted_shape(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }));
                 out
             }
@@ -5597,7 +5613,9 @@ mod tests {
         // Several change places in the hand, first chosen first, before they are turned.
         up(&mut t, false);
         t.selection = [1, 2].into();
-        t.chosen_in = vec![2, 1];
+        t.chosen_in = [2, 1].into();
+        // Nothing is worked out again until one of them changes.
+        assert!(Arc::ptr_eq(&t.ordered_shared(), &t.ordered_shared()));
         assert!(t.swap_in_hand(&mut Fake));
         t.rotate(90., None, None, &mut Fake);
         let done = t.down([13., 14.], [13., 14.], 1, none, &mut Fake);

@@ -410,19 +410,6 @@ impl LabelCache {
     }
 }
 
-fn set_fingerprint(set: &std::collections::HashSet<u64>) -> (usize, u64, u64) {
-    let (mut xor, mut sum) = (0u64, 0u64);
-    for &id in set {
-        let mut z = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        xor ^= z;
-        sum = sum.wrapping_add(z);
-    }
-    (set.len(), xor, sum)
-}
-
 fn apply_light_overlay_colors(batch: &mut Batch, light: bool) {
     if !light {
         return;
@@ -447,9 +434,10 @@ fn apply_light_overlay_colors(batch: &mut Batch, light: bool) {
 pub(super) struct SelectionCache {
     document_ptr: usize,
     revisions_ptr: usize,
-    sel_fp: (usize, u64, u64),
-    hl_fp: (usize, u64, u64),
-    lit_nets_fp: (usize, u64, u64),
+    /// What was drawn: shared with the scene, and as good as free to compare with it until one of them changes.
+    selected: Ids,
+    highlighted: Ids,
+    lit_nets: Ids,
     hidden: std::collections::HashSet<i32>,
     veiled: u16,
     light: bool,
@@ -461,26 +449,86 @@ pub(super) struct SelectionCache {
     transform: Transform,
     size: XY,
     margin: f64,
-    sel_batch: Batch,
+    /// All that stands out, when it was last shown. What is dragged in bulk is not.
+    sel_batch: Option<Batch>,
     carry_batch: Option<Batch>,
+    /// It is being made on another thread. Until then what stands out is shown where the pointer has it.
+    making: Option<std::sync::mpsc::Receiver<Batch>>,
+    /// What is in these: the place of each shape among the items, and whether it is lit and whether it is chosen.
+    entries: std::sync::Arc<Vec<(usize, bool, bool)>>,
+}
+type Ids = crate::tracked::Tracked<std::collections::HashSet<u64>>;
+
+/// How shapes are drawn that are carried along with the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ghost {
+    No,
+    /// In their own colours, a little transparent.
+    Whole,
+    /// The same with only the outline of a pour: its copper has most of a board's vertices, and is poured anew anyway.
+    Light,
+}
+/// Above this many items what is carried is drawn with as little as tells what it is.
+pub(crate) const BULK: usize = 256;
+fn bulk_carry(scene: &Scene) -> bool {
+    scene.carry_offset.is_some() && scene.selected.len() > BULK
+}
+/// Whether what stands out is drawn where it is. A bulk of items that is carried is seen where it goes, and the board
+/// still shows where it was.
+fn shows_standing(scene: &Scene) -> bool {
+    !bulk_carry(scene) || !scene.highlighted.is_empty() || !scene.lit_nets.is_empty()
+}
+/// The copper of a pour, as opposed to the line around its zone.
+fn is_pour(scene: &Scene, i: usize) -> bool {
+    scene.classes.get(i).is_some_and(|c| c & super::class::ZONES != 0) && matches!(scene.items[i].shape, Shape::Polygon(_, w) if w == 0.)
+}
+/// The shapes that stand out and are shown.
+fn standing(scene: &Scene) -> Vec<(usize, bool, bool)> {
+    let (held, lit_held) = (scene.held(&scene.selected), scene.held(&scene.highlighted));
+    let mut out = vec![];
+    // The shapes of an item follow each other, and most are of none of these.
+    let mut last = (0, held.has_whole(0), lit_held.has_whole(0));
+    for (i, item) in scene.items.iter().enumerate() {
+        if last.0 != item.id {
+            last = (item.id, held.has_whole(item.id), lit_held.has_whole(item.id));
+        }
+        let chosen = last.1 || held.has_place(i);
+        let lit = last.2 || lit_held.has_place(i) || scene.on_lit_net(i);
+        if chosen && !scene.veils_chosen(i) || lit && !scene.veils(i) {
+            out.push((i, lit, chosen));
+        }
+    }
+    out
+}
+/// What is carried, out of `standing`. In bulk without the copper of zones that have a line around them.
+fn carried(scene: &Scene, standing: &[(usize, bool, bool)], ghost: Ghost) -> Vec<(usize, bool, bool)> {
+    let chosen = || standing.iter().filter(|e| e.2 && !scene.veils_chosen(e.0)).map(|e| e.0);
+    let outlined: std::collections::HashSet<u64> = if ghost == Ghost::Light {
+        let zone = |i: &usize| scene.classes.get(*i).is_some_and(|c| c & super::class::ZONES != 0) && !is_pour(scene, *i);
+        chosen().filter(zone).map(|i| scene.items[i].id).collect()
+    } else {
+        Default::default()
+    };
+    chosen().filter(|&i| outlined.is_empty() || !is_pour(scene, i) || !outlined.contains(&scene.items[i].id)).map(|i| (i, false, false)).collect()
 }
 
 impl SelectionCache {
+    /// What to draw where the pointer has the carried items.
+    fn in_hand(&self) -> Option<&Batch> {
+        self.carry_batch.as_ref().or(self.sel_batch.as_ref().filter(|_| self.making.is_some()))
+    }
     fn matches(
         &self,
         scene: &Scene,
-        sel_fp: (usize, u64, u64),
-        hl_fp: (usize, u64, u64),
-        lit_nets_fp: (usize, u64, u64),
         t: Transform,
         frame: Rect,
         light: bool,
     ) -> bool {
         if self.document_ptr != std::sync::Arc::as_ptr(&scene.document) as usize
             || self.revisions_ptr != scene.revisions.as_ptr() as usize
-            || self.sel_fp != sel_fp
-            || self.hl_fp != hl_fp
-            || self.lit_nets_fp != lit_nets_fp
+            || self.selected != scene.selected
+            || self.highlighted != scene.highlighted
+            || self.lit_nets != scene.lit_nets
             || self.light != light
             || self.veiled != (scene.veiled & !super::class::OVER)
             || self.zone_display != scene.zone_display
@@ -516,7 +564,7 @@ fn build_parallel_overlay_batch(
     t: Transform,
     clip: Rect,
     entries: &[(usize, bool, bool)],
-    carry_ghost: bool,
+    ghost: Ghost,
     light: bool,
 ) -> Batch {
     if entries.is_empty() {
@@ -531,7 +579,7 @@ fn build_parallel_overlay_batch(
                 t,
                 clip,
                 (lit, chosen),
-                carry_ghost,
+                ghost,
                 std::iter::once((&scene.items[i], scene.boxes[i])),
             );
         }
@@ -596,12 +644,15 @@ fn build_parallel_overlay_batch(
     batch
 }
 
+/// Makes what `paint_selection_and_carry` draws, if it is not there. Unless it is to `wait` for it, a bulk that was just
+/// picked up is made meanwhile: some twenty milliseconds on a large board, which would hold up the first frame of a drag.
 fn ensure_selection_cache(
     view: &Viewport,
     scene: &Scene,
     t: Transform,
     frame: Rect,
     light: bool,
+    wait: bool,
 ) -> bool {
     let any = !scene.selected.is_empty()
         || !scene.highlighted.is_empty()
@@ -610,17 +661,12 @@ fn ensure_selection_cache(
         view.selection.borrow_mut().take();
         return false;
     }
-    let sel_fp = set_fingerprint(&scene.selected);
-    let hl_fp = set_fingerprint(&scene.highlighted);
-    let lit_nets_fp = set_fingerprint(&scene.lit_nets);
     let [x, y, width, height] = frame;
     let mut slot = view.selection.borrow_mut();
     let hit = slot
         .as_ref()
-        .is_some_and(|c| c.matches(scene, sel_fp, hl_fp, lit_nets_fp, t, frame, light));
+        .is_some_and(|c| c.matches(scene, t, frame, light));
     if !hit {
-        let mut span = crate::profiler::scope("paint", "sel_cache_build");
-        span.arg("selected", scene.selected.len());
         let transform = Transform {
             scale: t.scale,
             offset: [t.offset[0] - x, t.offset[1] - y],
@@ -628,28 +674,12 @@ fn ensure_selection_cache(
         };
         let size = [width, height];
         let margin = choose_margin(scene, t, size);
-        let clip = if margin.is_infinite() {
-            [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY]
-        } else {
-            [-margin, -margin, size[0] + margin, size[1] + margin]
-        };
-        let held = scene.held(&scene.selected);
-        let lit_held = scene.held(&scene.highlighted);
-        let mut entries: Vec<(usize, bool, bool)> = Vec::new();
-        for (i, item) in scene.items.iter().enumerate() {
-            let lit = scene.stands_out_held(i, item, &lit_held);
-            let chosen = held.has(i, item);
-            if chosen && !scene.veils_chosen(i) || lit && !scene.veils(i) {
-                entries.push((i, lit, chosen));
-            }
-        }
-        let sel_batch = build_parallel_overlay_batch(scene, transform, clip, &entries, false, light);
         *slot = Some(SelectionCache {
             document_ptr: std::sync::Arc::as_ptr(&scene.document) as usize,
             revisions_ptr: scene.revisions.as_ptr() as usize,
-            sel_fp,
-            hl_fp,
-            lit_nets_fp,
+            selected: scene.selected.clone(),
+            highlighted: scene.highlighted.clone(),
+            lit_nets: scene.lit_nets.clone(),
             hidden: scene.hidden.clone(),
             veiled: scene.veiled & !super::class::OVER,
             light,
@@ -661,35 +691,45 @@ fn ensure_selection_cache(
             transform,
             size,
             margin,
-            sel_batch,
+            sel_batch: None,
             carry_batch: None,
+            making: None,
+            entries: std::sync::Arc::new(standing(scene)),
         });
     }
-    if scene.carry_offset.is_some() {
-        let cache = slot.as_mut().unwrap();
-        if cache.carry_batch.is_none() {
+    let cache = slot.as_mut().unwrap();
+    // The same ids in another set need not be compared again.
+    (cache.selected, cache.highlighted, cache.lit_nets) = (scene.selected.clone(), scene.highlighted.clone(), scene.lit_nets.clone());
+    let m = cache.margin;
+    let clip = [-m, -m, cache.size[0] + m, cache.size[1] + m];
+    if cache.sel_batch.is_none() && shows_standing(scene) {
+        let mut span = crate::profiler::scope("paint", "sel_cache_build");
+        span.arg("selected", scene.selected.len());
+        cache.sel_batch = Some(build_parallel_overlay_batch(scene, cache.transform, clip, &cache.entries, Ghost::No, light));
+    }
+    if let Some(rx) = &cache.making {
+        match rx.try_recv() {
+            Ok(batch) => (cache.carry_batch, cache.making) = (Some(batch), None),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => cache.making = None,
+        }
+    }
+    if scene.carry_offset.is_some() && cache.carry_batch.is_none() && (wait || cache.making.is_none()) {
+        let ghost = if bulk_carry(scene) { Ghost::Light } else { Ghost::Whole };
+        let (entries, transform, selected) = (cache.entries.clone(), cache.transform, scene.selected.len());
+        let make = move |scene: &Scene| {
             let mut span = crate::profiler::scope("paint", "carry_cache_build");
-            span.arg("selected", scene.selected.len());
-            let clip = if cache.margin.is_infinite() {
-                [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY]
-            } else {
-                [-cache.margin, -cache.margin, cache.size[0] + cache.margin, cache.size[1] + cache.margin]
-            };
-            let held = scene.held(&scene.selected);
-            let mut entries: Vec<(usize, bool, bool)> = Vec::new();
-            for (i, item) in scene.items.iter().enumerate() {
-                if held.has(i, item) && !scene.veils_chosen(i) {
-                    entries.push((i, false, false));
-                }
-            }
-            cache.carry_batch = Some(build_parallel_overlay_batch(
-                scene,
-                cache.transform,
-                clip,
-                &entries,
-                true,
-                light,
-            ));
+            span.arg("selected", selected);
+            build_parallel_overlay_batch(scene, transform, clip, &carried(scene, &entries, ghost), ghost, light)
+        };
+        // What is on the GPU already takes its place, if that is all of it and nothing else.
+        if !wait && !shows_standing(scene) && cache.sel_batch.is_some() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let scene = scene.clone();
+            std::thread::spawn(move || _ = tx.send(make(&scene)));
+            cache.making = Some(rx);
+        } else {
+            (cache.carry_batch, cache.making) = (Some(make(scene)), None);
         }
     }
     true
@@ -703,7 +743,7 @@ fn paint_selection_and_carry(
     frame: Rect,
     light: bool,
 ) -> (usize, usize) {
-    if !ensure_selection_cache(view, scene, t, frame, light) {
+    if !ensure_selection_cache(view, scene, t, frame, light, false) {
         return (0, 0);
     }
     let slot = view.selection.borrow();
@@ -713,15 +753,21 @@ fn paint_selection_and_carry(
     let delta = std::array::from_fn(|i| t.offset[i] - cache.transform.offset[i] * z);
     let d = screen(delta);
     let zf = z as f32;
-    let mut paths = cache.sel_batch.paths.len();
-    let mut verts = cache.sel_batch.vertices();
-    for (path, color) in &cache.sel_batch.paths {
-        w.paint_path_zoomed(path, d, zf, rgba(*color));
+    let (mut paths, mut verts) = (0, 0);
+    if let Some(batch) = cache.sel_batch.as_ref().filter(|_| shows_standing(scene)) {
+        (paths, verts) = (batch.paths.len(), batch.vertices());
+        for (path, color) in &batch.paths {
+            w.paint_path_zoomed(path, d, zf, rgba(*color));
+        }
     }
     span.arg("calls", paths);
     span.arg("verts", verts);
     drop(span);
-    if let (Some(carry_mm), Some(carry_batch)) = (scene.carry_offset, &cache.carry_batch) {
+    if cache.making.is_some() && scene.carry_offset.is_some() {
+        // The pointer may stand still when it is done.
+        w.request_animation_frame();
+    }
+    if let (Some(carry_mm), Some(carry_batch)) = (scene.carry_offset, cache.in_hand()) {
         let mut span = crate::profiler::scope("paint", "carry_paint");
         span.arg("calls", carry_batch.paths.len());
         let sx = if t.flipped { -t.scale } else { t.scale };
@@ -1529,13 +1575,15 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
 #[cfg(test)]
 pub(crate) fn profile_overlays(scene: &Scene, view: &Viewport, frame: Rect) -> (usize, usize) {
     let t = view.transform();
-    let cached = ensure_selection_cache(view, scene, t, frame, false);
+    let cached = ensure_selection_cache(view, scene, t, frame, false, true);
     let (mut paths, mut verts) = (0usize, 0usize);
     if cached {
         let slot = view.selection.borrow();
         let cache = slot.as_ref().unwrap();
-        paths += cache.sel_batch.paths.len();
-        verts += cache.sel_batch.vertices();
+        if let Some(batch) = cache.sel_batch.as_ref().filter(|_| shows_standing(scene)) {
+            paths += batch.paths.len();
+            verts += batch.vertices();
+        }
         if let Some(cb) = &cache.carry_batch && scene.carry_offset.is_some() {
             paths += cb.paths.len();
             verts += cb.vertices();
@@ -1588,11 +1636,10 @@ fn overlays_inner(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, 
         }
     }
     geometry(batch, scene, t, [x, y, x + width, y + height], false, scene.unseen.iter().map(|i| (i, i.bounds())));
-    let held = scene.held(&scene.selected);
     // Draw transient probes below local selection. Skip overlaps so translucent pours
     // are only highlighted once, and leave the cached board geometry alone.
-    let lit_held = scene.held(&scene.highlighted);
     if let Some(probe) = &scene.probe {
+        let (held, lit_held) = (scene.held(&scene.selected), scene.held(&scene.highlighted));
         let items = probe.indices.iter().copied().filter_map(|i| {
             let item = scene.items.get(i)?;
             if scene.veils(i) || held.has(i, item) || scene.stands_out_held(i, item, &lit_held) {
@@ -1604,11 +1651,8 @@ fn overlays_inner(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, 
     }
     // Selection and highlight changes must not invalidate board geometry.
     if draw_selection && (!scene.selected.is_empty() || !scene.highlighted.is_empty() || !scene.lit_nets.is_empty()) {
-        for (i, (item, area)) in scene.items.iter().zip(scene.boxes.iter().copied()).enumerate() {
-            let (lit, chosen) = (scene.stands_out_held(i, item, &lit_held), held.has(i, item));
-            if chosen && !scene.veils_chosen(i) || lit && !scene.veils(i) {
-                shapes(batch, scene, t, [x, y, x + width, y + height], (lit, chosen), std::iter::once((item, area)));
-            }
+        for (i, lit, chosen) in standing(scene) {
+            shapes(batch, scene, t, [x, y, x + width, y + height], (lit, chosen), std::iter::once((&scene.items[i], scene.boxes[i])));
         }
     }
     if scene.review.is_none() {
@@ -2457,20 +2501,21 @@ fn shapes<'a>(
     state: (bool, bool),
     items: impl Iterator<Item = (&'a super::Item, Rect)>,
 ) {
-    shapes_ex(batch, scene, t, frame, state, false, items);
+    shapes_ex(batch, scene, t, frame, state, Ghost::No, items);
 }
 
-/// `lit` shapes stand out, `chosen` ones are selected. When `carry_ghost` is true, renders the
-/// item's original color tinted to `0xb0` alpha without cloning `Item` or `Shape`.
+/// `lit` shapes stand out, `chosen` ones are selected. A `ghost` has the item's original color
+/// tinted to `0xb0` alpha without cloning `Item` or `Shape`.
 fn shapes_ex<'a>(
     batch: &mut Batch,
     scene: &Scene,
     t: Transform,
     [x, y, r, b]: Rect,
     (lit, chosen): (bool, bool),
-    carry_ghost: bool,
+    ghost: Ghost,
     items: impl Iterator<Item = (&'a super::Item, Rect)>,
 ) {
+    let carry_ghost = ghost != Ghost::No;
     let s = t.scale;
     let width = |w: f64| (w * s).max(0.85);
     let bulk_sel = scene.selected.len() > 64;
@@ -2664,6 +2709,9 @@ fn shapes_ex<'a>(
                     batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), pen);
                 } else if item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0) {
                     match scene.zone_display {
+                        super::ZoneDisplayMode::Filled | super::ZoneDisplayMode::Triangulated if ghost == Ghost::Light => {
+                            batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), 1.2);
+                        }
                         super::ZoneDisplayMode::Filled => {
                             let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
                             batch.area(color, &pts);
@@ -4247,4 +4295,108 @@ fn coalesced_mesh_and_zoom_octave_reduce_draw_calls() {
     draw_net_labels(&mut lb, &label_scene, Transform { scale: 50.0, offset: [0.0, 0.0], flipped: false }, [0.0, 0.0, 5000.0, 1000.0], false);
     lb.flush();
     assert_eq!(lb.paths.len(), 2, "40 via net labels (backdrop + foreground) should emit 2 GPU paths, got {}", lb.paths.len());
+}
+
+/// Two hundred tracks each with a pad, a zone with the line around it and its copper, and copper without a line.
+#[cfg(test)]
+fn carried_board(count: u64) -> Scene {
+    use super::{Item, class};
+    let pour = |x: f64| Shape::Polygon((0..400).map(|k| [x + 20. * (k as f64 / 400. * std::f64::consts::TAU).cos(), 20. * (k as f64 / 400. * std::f64::consts::TAU).sin()]).collect(), 0.);
+    let mut items: Vec<Item> = (0..count).map(|k| Item { id: k + 10, layer: 0, color: 0xc83434ff, shape: Shape::Line([k as f64, 0.], [k as f64, 9.], 0.5) }).collect();
+    items.push(Item { id: 1, layer: 0, color: 0xc8343452, shape: pour(0.) });
+    items.push(Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Line([-20., -20.], [20., -20.], 0.1) });
+    items.push(Item { id: 2, layer: 0, color: 0x11223352, shape: pour(50.) });
+    let mut scene = Scene::new(items);
+    scene.classes = (0..count).map(|_| class::TRACKS).chain([class::ZONES; 3]).collect();
+    scene.selected = scene.items.iter().map(|i| i.id).collect();
+    scene
+}
+#[test]
+fn a_bulk_that_is_carried_is_drawn_once_and_without_its_copper_pours() {
+    let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
+    view.measure(frame);
+    let mut scene = carried_board(400);
+    let drawn = |scene: &Scene| {
+        assert!(ensure_selection_cache(&view, scene, view.transform(), frame, false, true));
+        let slot = view.selection.borrow();
+        let cache = slot.as_ref().unwrap();
+        let standing = cache.sel_batch.as_ref().filter(|_| shows_standing(scene)).map_or(0, |b| b.vertices());
+        (standing, cache.carry_batch.as_ref().filter(|_| scene.carry_offset.is_some()).map_or(0, |b| b.vertices()))
+    };
+    let (chosen, none) = drawn(&scene);
+    assert!(chosen > 0 && none == 0);
+    scene.carry_offset = Some([3., 4.]);
+    let (origin, ghost) = drawn(&scene);
+    assert!(origin == 0 && ghost > 0, "{origin} {ghost}");
+    // What is lit stays so while something else is carried.
+    scene.highlighted.insert(10);
+    assert!(drawn(&scene).0 > 0);
+    scene.highlighted.clear();
+    // Put down, it is as it was.
+    scene.carry_offset = None;
+    assert_eq!(drawn(&scene), (chosen, 0));
+    let entries = standing(&scene);
+    assert_eq!(entries.len(), 403);
+    // The zone goes by its line. The copper that has none is drawn as one.
+    let light = carried(&scene, &entries, Ghost::Light);
+    assert_eq!((light.len(), light.last().unwrap().0), (402, 402));
+    assert_eq!(carried(&scene, &entries, Ghost::Whole).len(), 403);
+    let colors = |ghost| build_parallel_overlay_batch(&scene, view.transform(), [-1e9, -1e9, 1e9, 1e9], &carried(&scene, &entries, ghost), ghost, false).paths.iter().map(|p| p.1).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(colors(Ghost::Light), [0xc83434b0, 0x112233b0].into());
+    // A few are shown in both places, whole.
+    let mut few = carried_board(20);
+    few.carry_offset = Some([3., 4.]);
+    let (origin, ghost) = drawn(&few);
+    assert!(origin > 0 && ghost > 0);
+}
+#[test]
+fn the_selection_is_drawn_again_only_when_it_is_another() {
+    let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
+    view.measure(frame);
+    let mut scene = carried_board(300);
+    let built = |scene: &Scene| {
+        ensure_selection_cache(&view, scene, view.transform(), frame, false, true);
+        view.selection.borrow().as_ref().unwrap().entries.as_ptr()
+    };
+    let first = built(&scene);
+    assert_eq!(built(&scene.clone()), first);
+    // The same ids in a new set.
+    scene.selected = scene.selected.iter().copied().collect();
+    assert_eq!(built(&scene), first);
+    assert_eq!(view.selection.borrow().as_ref().unwrap().selected.rev(), scene.selected.rev());
+    scene.selected.remove(&10);
+    built(&scene);
+    assert_eq!(view.selection.borrow().as_ref().unwrap().entries.len(), 302);
+}
+#[test]
+fn a_bulk_just_picked_up_is_shown_as_it_was_until_it_is_made() {
+    let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
+    view.measure(frame);
+    let mut scene = carried_board(400);
+    let show = |scene: &Scene, wait| _ = ensure_selection_cache(&view, scene, view.transform(), frame, false, wait);
+    let drawn = || view.selection.borrow().as_ref().unwrap().in_hand().map(|b| b.vertices());
+    show(&scene, false);
+    assert_eq!(drawn(), None);
+    let chosen = view.selection.borrow().as_ref().unwrap().sel_batch.as_ref().unwrap().vertices();
+    scene.carry_offset = Some([1., 1.]);
+    show(&scene, false);
+    assert_eq!(drawn(), Some(chosen));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while view.selection.borrow().as_ref().unwrap().making.is_some() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        show(&scene, false);
+    }
+    let made = drawn().unwrap();
+    // The same as when it is waited for.
+    view.selection.borrow_mut().take();
+    show(&scene, true);
+    assert_eq!(drawn(), Some(made));
+    // Without a picture to show meanwhile it is made at once, as with something lit, which stays where it is.
+    view.selection.borrow_mut().take();
+    show(&scene, false);
+    assert_eq!(drawn(), Some(made));
+    scene.highlighted.insert(10);
+    show(&scene, false);
+    assert!(view.selection.borrow().as_ref().unwrap().making.is_none());
 }

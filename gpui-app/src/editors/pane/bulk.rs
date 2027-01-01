@@ -1559,7 +1559,7 @@ impl KicadBloodPane {
         let mut form = Form {
             unit,
             lines,
-            selected: sheet.tools.selection.clone(),
+            selected: BTreeSet::clone(&sheet.tools.selection),
             classes,
             dru_rules,
             dru_areas,

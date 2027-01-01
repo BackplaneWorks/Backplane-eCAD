@@ -2,7 +2,7 @@
 //! both add to and read. The names, titles, tags, lock and settings are KiCad's (`common/local_history.cpp`).
 use git2::{Commit, IndexEntry, IndexTime, Oid, Repository, Signature, Sort};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
@@ -10,6 +10,11 @@ use std::{
 };
 
 type R<T> = Result<T, String>;
+
+/// A history with a file above this many bytes is not packed. To find what two versions have in common git holds up to
+/// ten of them in memory with an index of each: a gigabyte and five seconds for a board of 76 MB, again every few edits.
+const LARGE: usize = 8 << 20;
+
 fn why(e: git2::Error) -> String {
     format!("Local history: {}", e.message())
 }
@@ -301,15 +306,27 @@ impl History {
     }
 
     /// Brings the repository under `limit` bytes: packed, and if that is not enough without its oldest versions,
-    /// down to three quarters, so that this is not needed again at once.
+    /// down to three quarters, so that this is not needed again at once. With a file above `LARGE` in it only the oldest
+    /// versions go and nothing is packed.
     pub fn trim(&self, limit: u64) -> R<()> {
         if limit == 0 || size(&self.folder) <= limit {
             return Ok(());
         }
+        self.trim_above(limit, LARGE)
+    }
+    fn trim_above(&self, limit: u64, large: usize) -> R<()> {
         let _lock = Lock::take(&self.folder)?;
-        let mut keep = chain(&self.open()?)?.len();
-        self.rebuild(keep)?;
         let aim = limit / 4 * 3;
+        let repo = self.open()?;
+        let all = chain(&repo)?;
+        let mut sizes = HashMap::new();
+        let versions = all.iter().map(|id| objects(&repo, *id, &mut sizes)).collect::<R<Vec<_>>>()?;
+        if versions.iter().flatten().any(|o| o.1 > large) {
+            return self.prune(repo, &all, &versions, aim);
+        }
+        drop(repo);
+        let mut keep = all.len();
+        self.rebuild(keep)?;
         loop {
             let now = size(&self.folder);
             if now <= aim || keep <= 1 {
@@ -325,19 +342,7 @@ impl History {
         let repo = self.open()?;
         let all = chain(&repo)?;
         let Some(&newest) = all.first() else { return Ok(()) };
-        let mut now: HashMap<Oid, Oid> = all.iter().map(|id| (*id, *id)).collect();
-        if keep < all.len() {
-            now.clear();
-            let mut parent: Option<Oid> = None;
-            for id in all[..keep].iter().rev() {
-                let old = repo.find_commit(*id).map_err(why)?;
-                let before = parent.map(|p| repo.find_commit(p)).transpose().map_err(why)?;
-                let tree = old.tree().map_err(why)?;
-                let new = repo.commit(None, &old.author(), &old.committer(), old.message().unwrap_or_default(), &tree, &before.iter().collect::<Vec<_>>()).map_err(why)?;
-                now.insert(*id, new);
-                parent = Some(new);
-            }
-        }
+        let now = shorten(&repo, &all, keep)?;
         let mut pack = repo.packbuilder().map_err(why)?;
         for id in now.values() {
             pack.insert_commit(*id).map_err(why)?;
@@ -348,18 +353,7 @@ impl History {
         let name = pack.name().ok_or("Local history: the pack has no name")?.to_owned();
         drop(pack);
         // Only now that all of them are there again does anything point to them.
-        let branch = repo.find_reference("HEAD").and_then(|h| h.resolve()).map_err(why)?.name().unwrap_or("HEAD").to_owned();
-        repo.reference(&branch, now[&newest], true, "trim").map_err(why)?;
-        for tag in repo.references_glob("refs/tags/*").map_err(why)?.flatten().collect::<Vec<_>>() {
-            let (Some(full), Some(at)) = (tag.name().map(str::to_owned), tag.target()) else { continue };
-            match now.get(&at) {
-                Some(new) if *new != at => drop(repo.reference(&full, *new, true, "trim").map_err(why)?),
-                Some(_) => {}
-                None => repo.find_reference(&full).and_then(|mut t| t.delete()).map_err(why)?,
-            }
-        }
-        // What the branch was before names versions that are gone.
-        let _ = fs::remove_dir_all(repo.path().join("logs"));
+        point(&repo, newest, &now)?;
         let objects = repo.path().join("objects");
         // The packs are in use until then.
         drop(repo);
@@ -376,6 +370,131 @@ impl History {
         }
         Ok(())
     }
+    /// Lets the oldest versions go until what is left takes up `aim` bytes or is the newest alone. What stays is
+    /// neither read nor written again, but for the little there may be in a pack that is mostly of versions that go.
+    /// `versions` are the objects of `all`, in the same order.
+    fn prune(&self, repo: Repository, all: &[Oid], versions: &[Vec<(Oid, usize)>], aim: u64) -> R<()> {
+        let Some(&newest) = all.first() else { return Ok(()) };
+        let objects = repo.path().join("objects");
+        let packs = objects.join("pack");
+        let apart = loose(&objects);
+        let packed = size(&packs);
+        // All that is no object, as the index, stays as it is.
+        let besides = size(&self.folder).saturating_sub(packed + apart.values().map(|l| l.1).sum::<u64>());
+        let mut left: HashSet<Oid> = HashSet::new();
+        let (mut keep, mut own, mut inside, mut from_packs) = (0, 0u64, 0u64, vec![]);
+        for version in versions {
+            let (mut more, mut more_inside, mut news) = (0u64, 0u64, vec![]);
+            for (id, bytes) in version.iter().filter(|o| !left.contains(&o.0)) {
+                match apart.get(id) {
+                    Some((_, on_disk)) => more += on_disk,
+                    None => {
+                        more_inside += *bytes as u64;
+                        news.push(*id);
+                    }
+                }
+            }
+            if keep > 0 && besides + own + more + (inside + more_inside).min(packed) > aim {
+                break;
+            }
+            (keep, own, inside) = (keep + 1, own + more, inside + more_inside);
+            from_packs.extend(news);
+            left.extend(version.iter().map(|o| o.0));
+        }
+        let now = shorten(&repo, all, keep)?;
+        left.extend(now.values());
+        // A pack goes as a whole, so what is still wanted of it is taken out first, unless that is as much again.
+        let mut fresh = None;
+        if inside < packed && !from_packs.is_empty() {
+            let mut pack = repo.packbuilder().map_err(why)?;
+            for id in &from_packs {
+                pack.insert_object(*id, None).map_err(why)?;
+            }
+            pack.write(&packs, 0).map_err(why)?;
+            fresh = Some(pack.name().ok_or("Local history: the pack has no name")?.to_owned());
+        }
+        point(&repo, newest, &now)?;
+        // The packs are in use until then.
+        drop(repo);
+        if from_packs.is_empty() || fresh.is_some() {
+            for old in fs::read_dir(&packs).into_iter().flatten().flatten().map(|e| e.path()) {
+                if !fresh.as_ref().is_some_and(|name| old.file_stem().unwrap_or_default().to_string_lossy().ends_with(name)) {
+                    let _ = fs::remove_file(old);
+                }
+            }
+        }
+        for (_, (path, _)) in apart.iter().filter(|(id, _)| !left.contains(id)) {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
+    }
+}
+
+/// The newest `keep` of `all` versions without those before them: what each of them is now.
+fn shorten(repo: &Repository, all: &[Oid], keep: usize) -> R<HashMap<Oid, Oid>> {
+    let mut now: HashMap<Oid, Oid> = all.iter().map(|id| (*id, *id)).collect();
+    if keep < all.len() {
+        now.clear();
+        let mut parent: Option<Oid> = None;
+        for id in all[..keep].iter().rev() {
+            let old = repo.find_commit(*id).map_err(why)?;
+            let before = parent.map(|p| repo.find_commit(p)).transpose().map_err(why)?;
+            let tree = old.tree().map_err(why)?;
+            let new = repo.commit(None, &old.author(), &old.committer(), old.message().unwrap_or_default(), &tree, &before.iter().collect::<Vec<_>>()).map_err(why)?;
+            now.insert(*id, new);
+            parent = Some(new);
+        }
+    }
+    Ok(now)
+}
+/// Has the branch and the tags name the versions as they are `now`. Tags of those that are gone go too.
+fn point(repo: &Repository, newest: Oid, now: &HashMap<Oid, Oid>) -> R<()> {
+    let branch = repo.find_reference("HEAD").and_then(|h| h.resolve()).map_err(why)?.name().unwrap_or("HEAD").to_owned();
+    repo.reference(&branch, now[&newest], true, "trim").map_err(why)?;
+    for tag in repo.references_glob("refs/tags/*").map_err(why)?.flatten().collect::<Vec<_>>() {
+        let (Some(full), Some(at)) = (tag.name().map(str::to_owned), tag.target()) else { continue };
+        match now.get(&at) {
+            Some(new) if *new != at => drop(repo.reference(&full, *new, true, "trim").map_err(why)?),
+            Some(_) => {}
+            None => repo.find_reference(&full).and_then(|mut t| t.delete()).map_err(why)?,
+        }
+    }
+    // What the branch was before names versions that are gone.
+    let _ = fs::remove_dir_all(repo.path().join("logs"));
+    Ok(())
+}
+/// A version, its folders and its files, with the size of each when unpacked. `sizes` are those known already.
+fn objects(repo: &Repository, id: Oid, sizes: &mut HashMap<Oid, usize>) -> R<Vec<(Oid, usize)>> {
+    let odb = repo.odb().map_err(why)?;
+    let tree = repo.find_commit(id).and_then(|c| c.tree()).map_err(why)?;
+    let mut ids = vec![id, tree.id()];
+    tree.walk(git2::TreeWalkMode::PreOrder, |_, entry| {
+        if matches!(entry.kind(), Some(git2::ObjectType::Blob | git2::ObjectType::Tree)) {
+            ids.push(entry.id());
+        }
+        git2::TreeWalkResult::Ok
+    }).map_err(why)?;
+    let mut size = |id| match sizes.get(&id) {
+        Some(known) => Ok(*known),
+        None => odb.read_header(id).map_err(why).map(|read| *sizes.entry(id).or_insert(read.0)),
+    };
+    ids.into_iter().map(|id| Ok((id, size(id)?))).collect()
+}
+/// The objects with a file of their own: that file, and how large it is.
+fn loose(objects: &Path) -> HashMap<Oid, (PathBuf, u64)> {
+    let mut out = HashMap::new();
+    for dir in fs::read_dir(objects).into_iter().flatten().flatten() {
+        let first = dir.file_name().to_string_lossy().into_owned();
+        if first.len() != 2 || !first.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        for file in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+            if let Ok(id) = Oid::from_str(&format!("{first}{}", file.file_name().to_string_lossy())) {
+                out.insert(id, (file.path(), file.metadata().map_or(0, |m| m.len())));
+            }
+        }
+    }
+    out
 }
 
 fn head(repo: &Repository) -> R<Option<Commit<'_>>> {
@@ -538,6 +657,72 @@ mod tests {
         if let Ok(checked) = std::process::Command::new("git").arg("-C").arg(&h.folder).args(["fsck", "--strict", "--full"]).output() {
             assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
         }
+    }
+    /// Text that does not pack.
+    fn noise(seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..60_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 24) as u8 }).collect()
+    }
+    fn packs(h: &History) -> Vec<(PathBuf, u64)> {
+        let all = fs::read_dir(h.folder.join(".git/objects/pack")).into_iter().flatten().flatten();
+        all.map(|e| (e.path(), e.metadata().unwrap().len())).filter(|p| p.0.extension().is_some_and(|e| e == "pack")).collect()
+    }
+    fn sound(h: &History) {
+        if let Ok(checked) = std::process::Command::new("git").arg("-C").arg(&h.folder).args(["fsck", "--strict", "--full"]).output() {
+            assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
+        }
+    }
+    #[test]
+    fn a_large_file_is_not_packed_and_its_oldest_versions_go() {
+        let (_dir, h) = project();
+        h.record(&files(&[("a.kicad_sch", "a sheet")]), "sheet", Some("sch")).unwrap();
+        for i in 0..12 {
+            h.record(&[(PCB.into(), noise(i))], &format!("n{i}"), Some("pcb")).unwrap();
+        }
+        h.trim_above(400_000, 50_000).unwrap();
+        assert_eq!(packs(&h), []);
+        assert!(size(&h.folder) <= 400_000, "{}", size(&h.folder));
+        let all = h.snapshots().unwrap();
+        assert!((2..=6).contains(&all.len()), "{}", all.len());
+        for (i, s) in all.iter().enumerate() {
+            assert_eq!(s.title, format!("n{}", 11 - i));
+            assert_eq!(h.file(s.id, PCB).unwrap().unwrap(), noise(11 - i as u64));
+            assert_eq!(h.file(s.id, "a.kicad_sch").unwrap().unwrap(), b"a sheet");
+        }
+        assert_eq!((h.last_save("pcb"), h.last_save("sch")), (Some(all[0].id), None));
+        sound(&h);
+        // It goes on from there, and one that is too large by itself stays.
+        assert_eq!(h.record(&files(&[(PCB, "new")]), "after", Some("pcb")), Ok(Made::Snapshot));
+        h.record(&[(PCB.into(), noise(99))], "last", None).unwrap();
+        h.trim_above(1_000, 50_000).unwrap();
+        let all = h.snapshots().unwrap();
+        assert_eq!(all.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["last"]);
+        assert_eq!(h.file(all[0].id, PCB).unwrap().unwrap(), noise(99));
+        sound(&h);
+    }
+    #[test]
+    fn a_pack_from_before_goes_when_little_of_it_is_left() {
+        let (_dir, h) = project();
+        h.record(&files(&[("a.kicad_sch", "a sheet")]), "sheet", None).unwrap();
+        for i in 0..5 {
+            h.record(&[(PCB.into(), noise(i))], &format!("n{i}"), None).unwrap();
+        }
+        h.rebuild(6).unwrap();
+        assert!(matches!(&packs(&h)[..], [(_, size)] if *size > 300_000));
+        for i in 5..9 {
+            h.record(&[(PCB.into(), noise(i))], &format!("n{i}"), None).unwrap();
+        }
+        // Of these the pack has the sheet and nothing else.
+        h.trim_above(300_000, 50_000).unwrap();
+        assert!(size(&h.folder) <= 300_000, "{}", size(&h.folder));
+        assert!(matches!(&packs(&h)[..], [(_, size)] if *size < 1_000), "{:?}", packs(&h));
+        let all = h.snapshots().unwrap();
+        assert!((2..=3).contains(&all.len()), "{}", all.len());
+        for (i, s) in all.iter().enumerate() {
+            assert_eq!(h.file(s.id, PCB).unwrap().unwrap(), noise(8 - i as u64));
+            assert_eq!(h.file(s.id, "a.kicad_sch").unwrap().unwrap(), b"a sheet");
+        }
+        sound(&h);
     }
     #[test]
     fn settings_and_places_are_kicads() {

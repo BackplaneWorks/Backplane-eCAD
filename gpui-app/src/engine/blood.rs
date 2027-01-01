@@ -170,6 +170,8 @@ mod tune;
 pub mod tuning;
 #[path = "running_width.rs"]
 mod running_width;
+#[path = "part_names.rs"]
+pub mod part_names;
 #[path = "ratsnest.rs"]
 mod ratsnest;
 #[path = "pieces.rs"]
@@ -370,6 +372,7 @@ struct Doc {
     version: std::cell::Cell<Option<i64>>,
     groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
+    part_names: part_names::PartNames,
     rev: u64,
     /// After a turned drag, at this revision: how many edits are still to come that turn what was dragged.
     turning: Option<(u64, u8)>,
@@ -1986,6 +1989,15 @@ impl Session for Doc {
     fn owner(&self, id: u64) -> R<u64> {
         Doc::owner(self, id)
     }
+    fn reference_of(&mut self, id: u64) -> R<Option<String>> {
+        Doc::reference_of(self, id)
+    }
+    fn part_lines(&mut self, scene: &Scene) -> R<Vec<part_names::PartLine>> {
+        Doc::part_lines(self, scene)
+    }
+    fn word_of(&self, id: u64) -> R<&'static str> {
+        Doc::word_of(self, id)
+    }
     fn table_cells_for_uuids(&self, uuids: &std::collections::HashSet<String>) -> Vec<u64> {
         Doc::table_cells_for_uuids(self, uuids)
     }
@@ -3081,12 +3093,17 @@ impl Session for Doc {
         if self.kind == KB_DOC_SCHEMATIC {
             return self.sheet_net_list();
         }
-        let mut counts = BTreeMap::new();
-        for t in &self.items {
-            if t.net_len > 0 {
-                *counts
-                    .entry(self.text_at(t.net_off, t.net_len)?.to_owned())
-                    .or_default() += usize::from(t.kind == KB_ITEM_PAD);
+        // By its place in the strings first: most of a board's copper is of few nets.
+        let mut places: HashMap<(u32, u32), usize> = HashMap::new();
+        for t in self.items.iter().filter(|t| t.net_len > 0) {
+            *places.entry((t.net_off, t.net_len)).or_default() += usize::from(t.kind == KB_ITEM_PAD);
+        }
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for ((at, len), pads) in places {
+            let name = self.text_at(at, len)?;
+            match counts.get_mut(name) {
+                Some(count) => *count += pads,
+                None => _ = counts.insert(name.to_owned(), pads),
             }
         }
         Ok(counts.into_iter().collect())

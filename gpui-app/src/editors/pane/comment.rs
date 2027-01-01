@@ -307,8 +307,8 @@ pub(super) fn collect_names(sheet: &mut Sheet, known: bool) -> (crate::nng::even
         let part = matches!(kind.as_str(), "footprint" | "symbol");
         let is_pin = is_pad(id) || owner != id && kind == "pin";
         if part || is_pin {
-            if let Ok(props) = sheet.doc.properties_now(owner, false) {
-                let reference = props.iter().find(|p| p.0 == "Reference").map(|p| p.1.as_str()).unwrap_or("");
+            if let Ok(reference) = sheet.doc.reference_of(owner) {
+                let reference = reference.as_deref().unwrap_or_default();
                 if part {
                     push_unique(&mut out.references, &mut seen_refs, reference);
                 }
@@ -367,8 +367,8 @@ pub(super) fn collect(sheet: &mut Sheet, known: bool) -> (CommentKey, bool) {
             let Ok(owner) = sheet.doc.owner(id) else { continue };
             let part = matches!(kind.as_str(), "footprint" | "symbol");
             let is_pin = is_pad(id) || owner != id && kind == "pin";
-            if (part || is_pin) && let Ok(props) = sheet.doc.properties_now(owner, false) {
-                let reference = props.iter().find(|p| p.0 == "Reference").map(|p| p.1.as_str()).unwrap_or("");
+            if (part || is_pin) && let Ok(reference) = sheet.doc.reference_of(owner) {
+                let reference = reference.as_deref().unwrap_or_default();
                 if part {
                     push_unique(&mut key.references, &mut seen_refs, reference);
                 }

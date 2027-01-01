@@ -200,8 +200,8 @@ impl ProbeEvent {
 }
 
 fn reference(doc: &mut Document, owner: u64) -> Option<String> {
-    if !matches!(doc.kind(owner).ok()?.0.as_str(), "symbol" | "footprint") { return None }
-    doc.properties_now(owner, false).ok()?.into_iter().find(|p| p.0 == "Reference" && usable(&p.1)).map(|p| p.1)
+    if !matches!(doc.word_of(owner).ok()?, "symbol" | "footprint") { return None }
+    doc.reference_of(owner).ok()?.filter(|r| usable(r))
 }
 
 /// The project browser may still hold the parent assembly or a previous project.
@@ -1673,7 +1673,7 @@ mod window_tests {
                 };
                 // The sheet on show, the wires and labels that stand out there, and whether the host has heard of it.
                 let now = |cx: &mut gpui::AsyncApp| pane.update(cx, |p, _| {
-                    let told = !p.names.untold && p.chosen.get(&S).is_some_and(|c| c.1 == p.sheets[&S].tools.ordered());
+                    let told = !p.names.untold && p.chosen.get(&S).is_some_and(|c| *c.1 == p.sheets[&S].tools.ordered());
                     let sheet = p.sheets.get_mut(&S).unwrap();
                     let mut lit: Vec<String> = sheet.scene.highlighted.clone().into_iter().map(|id| sheet.doc.uuid(id).unwrap()).collect();
                     lit.sort();

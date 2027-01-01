@@ -108,7 +108,7 @@ impl Sheet {
         if free.is_empty() {
             return Err(LOCKED.into());
         }
-        self.tools.selection = free;
+        self.tools.selection = free.into();
         Ok(left)
     }
 }
@@ -319,7 +319,7 @@ impl KicadBloodPane {
     fn remove(&mut self, ids: Vec<u64>, next: Vec<u64>) -> Result<(), String> {
         let held = std::mem::take(&mut self.sheet()?.tools.selection);
         self.apply(&[Edit::Delete { ids: ids.clone() }])?;
-        let keep = held.into_iter().chain(next).filter(|id| !ids.contains(id));
+        let keep = held.iter().copied().chain(next).filter(|id| !ids.contains(id));
         self.sheet()?.tools.selection = keep.collect();
         self.message = Some(format!("Removed {}", many(ids.len(), "item")));
         Ok(())

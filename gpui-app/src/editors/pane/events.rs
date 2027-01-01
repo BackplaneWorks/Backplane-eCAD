@@ -107,7 +107,7 @@ impl KicadBloodPane {
         let mode = self.mode();
         let kind = match mode { EditorMode::Pcb => 1, EditorMode::Schematic => 2, _ => return };
         let Some(sheet) = self.sheets.get_mut(&mode) else { return };
-        let chosen = sheet.tools.ordered();
+        let chosen = sheet.tools.ordered_shared();
         // The same wire has another net on another copy of its sheet.
         let place = told_on(mode, sheet, &self.hierarchy);
         let same = self.chosen.get(&mode).map_or(chosen.is_empty(), |(was, had)| *had == chosen && (had.is_empty() || *was == place));
@@ -133,7 +133,7 @@ impl KicadBloodPane {
     pub(super) fn told(&mut self, mode: EditorMode) {
         if let Some(sheet) = self.sheets.get(&mode) {
             self.names.untold = false;
-            self.chosen.insert(mode, (told_on(mode, sheet, &self.hierarchy), sheet.tools.ordered()));
+            self.chosen.insert(mode, (told_on(mode, sheet, &self.hierarchy), sheet.tools.ordered_shared()));
         }
     }
 }

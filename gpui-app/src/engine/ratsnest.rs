@@ -26,6 +26,22 @@ pub struct Loose {
     pub here: Vec<XY>,
     pub there: Vec<XY>,
 }
+/// Around the shapes of each item. An item is looked up once for all its shapes that follow each other.
+fn boxes_by_run(shapes: impl Iterator<Item = (u64, [f64; 4])>) -> HashMap<u64, [f64; 4]> {
+    let around = |a: [f64; 4], b: [f64; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+    let mut out: HashMap<u64, [f64; 4]> = HashMap::new();
+    let mut put = |(id, b): (u64, [f64; 4])| _ = out.entry(id).and_modify(|a| *a = around(*a, b)).or_insert(b);
+    let mut run: Option<(u64, [f64; 4])> = None;
+    for (id, b) in shapes {
+        match &mut run {
+            Some((of, a)) if *of == id => *a = around(*a, b),
+            _ => if let Some(done) = run.replace((id, b)) { put(done) },
+        }
+    }
+    if let Some(done) = run { put(done) }
+    out
+}
+
 /// By net, a digest of its copper, the lines found for it, and per-endpoint copper/owner metadata.
 pub(super) type Known = HashMap<String, (u64, Vec<[XY; 2]>, Vec<crate::canvas::AirwireMeta>)>;
 
@@ -1048,62 +1064,32 @@ impl Doc {
                 })
                 .collect()
         } else {
-            // Pass 1: fast AABB prefilter with ZERO S-expression parsing — skip standalone
-            // non-footprint primitives via direct `owners` array lookup before hitting `self.index`.
-            let mut aabbs: HashMap<u64, [f64; 4]> = HashMap::new();
-            let mut pieces_iter = scene.pieces.iter().peekable();
-            for (i, item) in scene.items().iter().enumerate() {
-                while pieces_iter.next_if(|p| (p.0 as usize) < i).is_some() {}
-                let piece_id = pieces_iter.peek().filter(|p| p.0 as usize == i).map(|p| p.1);
+            // Pass 1: the boxes of the footprints that are not veiled, from those the scene already has for
+            // its shapes. Without an owner for each shape, `boxes_by_run` goes by the item itself.
+            let on_footprint = |i: usize| {
+                let owner = self.items.get(self.owners[i] as usize)?;
+                match owner.kind {
+                    KB_ITEM_FIELD | KB_ITEM_IMAGE => None,
+                    KB_ITEM_FOOTPRINT => Some(owner),
+                    _ if owner.parent == KB_NONE => None,
+                    _ => self.items.get(owner.parent as usize).filter(|p| p.kind == KB_ITEM_FOOTPRINT),
+                }
+            };
+            let mut places = scene.pieces.iter().peekable();
+            let aabbs = boxes_by_run(scene.items().iter().zip(scene.boxes()).enumerate().filter_map(|(i, (item, b))| {
+                while places.next_if(|p| (p.0 as usize) < i).is_some() {}
                 let raw = if has_owners {
-                    let Some(owner) = self.items.get(self.owners[i] as usize) else {
-                        continue;
-                    };
-                    if matches!(owner.kind, KB_ITEM_FIELD | KB_ITEM_IMAGE) {
-                        continue;
-                    }
-                    let fp_raw = if owner.kind == KB_ITEM_FOOTPRINT {
-                        owner
-                    } else if owner.parent != KB_NONE {
-                        let Some(p) = self.items.get(owner.parent as usize) else {
-                            continue;
-                        };
-                        if p.kind != KB_ITEM_FOOTPRINT {
-                            continue;
-                        }
-                        p
-                    } else {
-                        continue;
-                    };
-                    fp_raw
+                    on_footprint(i)?
                 } else {
-                    if piece_id.is_some_and(|p| !pieces::is_pad(p))
-                        || matches!(item.shape, Shape::Text(..) | Shape::Strokes(..))
-                    {
-                        continue;
+                    let piece = places.peek().filter(|p| p.0 as usize == i).map(|p| p.1);
+                    if piece.is_some_and(|p| !pieces::is_pad(p)) || matches!(item.shape, Shape::Text(..) | Shape::Strokes(..)) {
+                        return None;
                     }
-                    let Some(r) = self
-                        .index
-                        .get(&item.id)
-                        .and_then(|&k| self.items.get(k))
-                        .filter(|t| t.kind == KB_ITEM_FOOTPRINT)
-                    else {
-                        continue;
-                    };
-                    r
+                    self.index.get(&item.id).and_then(|&k| self.items.get(k)).filter(|t| t.kind == KB_ITEM_FOOTPRINT)?
                 };
                 let side = if Some(raw.layer) == back { BACK } else { FRONT };
-                if scene.veiled & side != 0 {
-                    continue;
-                }
-                let b = item.bounds();
-                aabbs
-                    .entry(item.id)
-                    .and_modify(|a| {
-                        *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
-                    })
-                    .or_insert(b);
-            }
+                (scene.veiled & side == 0).then_some((item.id, *b))
+            }));
             aabbs
                 .into_iter()
                 .filter(|(_, b)| {
@@ -1199,12 +1185,17 @@ impl Doc {
         let mut has_visible_body: HashSet<u64> = HashSet::new();
         let mut core_aabbs: HashMap<u64, [f64; 4]> = HashMap::new();
         let mut all_body_aabbs: HashMap<u64, [f64; 4]> = HashMap::new();
+        let mut last = (0, candidates.contains(&0));
         let mut pieces_iter = scene.pieces.iter().peekable();
         for (i, item) in scene.items().iter().enumerate() {
-            while pieces_iter.next_if(|p| (p.0 as usize) < i).is_some() {}
-            if !candidates.contains(&item.id) {
+            // Nearly all shapes are of something else, and those of one item follow each other.
+            if last.0 != item.id {
+                last = (item.id, candidates.contains(&item.id));
+            }
+            if !last.1 {
                 continue;
             }
+            while pieces_iter.next_if(|p| (p.0 as usize) < i).is_some() {}
             let piece_id = pieces_iter.peek().filter(|p| p.0 as usize == i).map(|p| p.1);
             let (in_hull, in_text_free) = if has_owners {
                 let owner_idx = self.owners[i];

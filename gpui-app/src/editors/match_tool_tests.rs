@@ -61,9 +61,9 @@ fn a_click_takes_what_fits_and_a_box_all_of_it_at_once() {
     assert_eq!(t.matching.lit, [2, 3]);
     assert_eq!(t.up([60., -5.], &mut row).len(), 1);
     assert_eq!(row.asked, [vec![2], vec![2, 3]]);
-    assert_eq!((t.mode(), &t.selection), (&Mode::Match(1), &BTreeSet::from([1])));
+    assert_eq!((t.mode(), &*t.selection), (&Mode::Match(1), &BTreeSet::from([1])));
     t.cancel();
-    assert_eq!((t.mode(), &t.selection), (&Mode::Select, &BTreeSet::from([1])));
+    assert_eq!((t.mode(), &*t.selection), (&Mode::Select, &BTreeSet::from([1])));
 }
 
 #[test]

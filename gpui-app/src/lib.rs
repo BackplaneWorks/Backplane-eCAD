@@ -13,6 +13,7 @@ pub mod plan;
 pub mod profiler;
 pub mod review_focus;
 pub mod theme;
+pub mod tracked;
 pub mod ui;
 pub mod viewer3d;
 

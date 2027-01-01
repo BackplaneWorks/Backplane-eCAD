@@ -15,7 +15,7 @@ pub(super) struct Tab {
 #[derive(Clone, Debug)]
 struct Left {
     camera: (XY, f64),
-    chosen: std::collections::BTreeSet<u64>,
+    chosen: crate::tracked::Tracked<std::collections::BTreeSet<u64>>,
 }
 impl Tab {
     fn is(&self, mode: EditorMode, path: &Path, instance: Option<&str>) -> bool {
@@ -157,7 +157,7 @@ pub(super) struct Shown {
     file: PathBuf,
     copy: String,
     revision: u64,
-    chosen: Vec<u64>,
+    chosen: std::sync::Arc<Vec<u64>>,
     to: usize,
 }
 /// What to show beside.
@@ -1441,7 +1441,7 @@ impl KicadBloodPane {
         let copy = self.hierarchy.active_path.clone();
         let others = self.other_panes();
         let now = match self.sheet() {
-            Ok(sheet) => Shown { file: sheet.doc.path().to_owned(), copy, revision: sheet.doc.revision(), chosen: sheet.tools.ordered(), to: others.len() },
+            Ok(sheet) => Shown { file: sheet.doc.path().to_owned(), copy, revision: sheet.doc.revision(), chosen: sheet.tools.ordered_shared(), to: others.len() },
             Err(_) => Shown::default(),
         };
         // Moving over a sheet shows what is there until something is chosen, by hand, key or agent.

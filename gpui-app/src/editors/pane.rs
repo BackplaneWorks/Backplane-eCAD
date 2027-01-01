@@ -33,6 +33,7 @@ use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::nng::progress::{self, Job};
 use crate::theme::Theme;
+use crate::tracked::Tracked;
 use crate::ui::{self, ChromeMode, EditorMode, ToolKind, UiAction, UiCallback, UiState};
 use crate::viewer3d;
 use gpui::{prelude::*, *};
@@ -384,6 +385,12 @@ fn resolve_pinch(prefs: CanvasInputPrefs, delta: f32) -> Option<f64> {
 
 /// The parts, nets and number of zones that `studio_outline` read last.
 type Outlined = (Rc<Vec<ui::OutlinePart>>, Rc<Vec<String>>, usize);
+/// What they were read of: the page, the document, its revision and the use of the sheet.
+type OutlineOf = (EditorMode, u64, u64, String);
+/// The lists as they are kept, not copies of them, when `fits` says so of what they are of.
+fn outlined(kept: &Option<(OutlineOf, Outlined)>, fits: impl FnOnce(&OutlineOf) -> bool) -> Option<Outlined> {
+    kept.as_ref().filter(|k| fits(&k.0)).map(|k| k.1.clone())
+}
 
 /// The person wants another page than the one that the host keeps the pane on (`KicadBloodPane::lock_page`). The host
 /// shows its own view of that page, or lets the pane go there.
@@ -419,9 +426,35 @@ impl Bars {
 }
 
 /// What stands out: items by id, and nets by `canvas::net_key`.
-type Lit = (HashSet<u64>, HashSet<u64>);
+type Lit = (Tracked<HashSet<u64>>, Tracked<HashSet<u64>>);
 /// What was asked to stand out: nets by name, or items. It is the same before and after the names on a sheet are known.
 type LitFor = (std::collections::BTreeSet<String>, std::collections::BTreeSet<u64>);
+
+/// A drag of many items on a board, as far as the panels depend on it.
+#[derive(Clone, Debug, PartialEq)]
+struct Carrying {
+    doc: u64,
+    /// That of the document, and the one on the canvas.
+    revisions: [u64; 2],
+    /// Its `rev`.
+    selection: u64,
+    mode: Mode,
+    /// It rings when an agent did something.
+    bell: u64,
+}
+impl Carrying {
+    /// Whether what was shown for it `age` ago holds but for where the items are. Not for long: what changes without
+    /// any of these is then seen a moment later.
+    fn goes_on(&self, now: &Self, age: Duration) -> bool {
+        age < Duration::from_millis(250) && self == now && now.revisions[0] == now.revisions[1]
+    }
+}
+
+/// Whether a claim in Blood still says what the lease of the same number does: whose it is, of which items and where.
+/// Of what is `moving` the place does not count, or every move of the mouse would release and claim all of it again.
+fn still_claimed(was: &Region, (actor, ids, area): (&str, &[u64], Rect), age: Duration, moving: bool) -> bool {
+    age < CLAIM / 2 && was.1 == actor && (was.3 == area || moving && !ids.is_empty()) && was.2 == ids
+}
 
 /// One open document and everything the person has set on it.
 struct Sheet {
@@ -456,7 +489,9 @@ struct Sheet {
     /// Cached `LAYER_EXCLUDED_FROM_SIM` overlay markers (`eeschema.EditorControl.markSimExclusions`).
     sim_exclusions: sim_exclusions::SimExclusionCache,
     /// The selection last published, and its area, so a mouse move does not measure it again.
-    held: (bool, Vec<u64>, Option<Rect>),
+    held: (bool, Tracked<std::collections::BTreeSet<u64>>, Option<Rect>),
+    /// What `scene.selected` was last made from, and what it was then: the selection by its `rev`, and `bright`.
+    marked: (u64, u64, Vec<u64>),
     /// Changed since the panels last read it.
     stale: bool,
     /// Agents may have claimed or released something since the claims were read.
@@ -595,6 +630,7 @@ impl Pick<'_> {
 impl Pick<'_> {
     /// What is under the pointer and may be picked, the best first.
     fn hits_allowed(&mut self, at: XY) -> Vec<u64> {
+        let _span = crate::profiler::scope("edit", "hit_test");
         // What the filter keeps out does not hide what lies under it.
         let found = self.doc.hits_seen(at, self.tolerance, self.scene);
         // As in KiCad a click takes the pad of a locked footprint, which stays where it is.
@@ -1134,7 +1170,7 @@ impl Sheet {
             // Those of a board are the view's own. Edit Grids changes them.
             (view.fast_grid_1, view.fast_grid_2) = (1.27, 0.635);
         }
-        let mut sheet = Self { unrouted, sketch: None, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), sch_highlight: Default::default(), highlighted_net_chain: None, highlighted_sch_conn: None, highlight_bus_members: false, lit_later: None, lit_for: Default::default(), sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], construction: None, children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None, theme_preset: None };
+        let mut sheet = Self { unrouted, sketch: None, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), sch_highlight: Default::default(), highlighted_net_chain: None, highlighted_sch_conn: None, highlight_bus_members: false, lit_later: None, lit_for: Default::default(), sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), marked: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], construction: None, children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None, theme_preset: None };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1269,28 +1305,31 @@ impl Sheet {
             return (vec![], Ok(()));
         }
         let _span = crate::profiler::scope("edit", "mirror");
-        let wanted: Vec<_> = self
+        // Something carried is claimed by what it is. Where it is over just now matters once that is where an agent works.
+        let moving = self.scene.carry_offset.is_some() || self.tools.carried().is_some();
+        let others = &self.others;
+        let free = |area: Rect| !others.iter().any(|(c, _)| c.areas.iter().any(|a| overlap(*a, area)));
+        let gone: Vec<u64> = self.mirrored.iter().filter(|(id, (token, was))| {
+            !self.shared.claims().any(|l| {
+                l.lease_id == **id
+                    && still_claimed(was, (&l.actor_id, &l.item_ids, l.bbox_mm), token.1.elapsed(), moving && l.actor_id == HUMAN_ACTOR_ID && free(l.bbox_mm))
+            })
+        }).map(|m| *m.0).collect();
+        for id in gone {
+            let Some((token, was)) = self.mirrored.remove(&id) else { continue };
+            // It may have been taken over already.
+            let _ = self.doc.release(Some(was.1.as_str()).filter(|a| *a != HUMAN_ACTOR_ID), token.0);
+        }
+        // The ids of tens of thousands of items are copied only for a claim that is new.
+        let wanted: Vec<Region> = self
             .shared
             .claims()
+            .filter(|l| !self.mirrored.contains_key(&l.lease_id))
             .map(|l| (l.lease_id, l.actor_id.clone(), l.item_ids.clone(), l.bbox_mm))
             .collect();
-        let gone: Vec<u64> = self.mirrored.keys().copied().collect();
-        for id in gone {
-            let (token, same) = &self.mirrored[&id];
-            if wanted.contains(same) && token.1.elapsed() < CLAIM / 2 {
-                continue;
-            }
-            let (token, actor) = (token.0, same.1.clone());
-            // It may have been taken over already.
-            let _ = self.doc.release(Some(actor.as_str()).filter(|a| *a != HUMAN_ACTOR_ID), token);
-            self.mirrored.remove(&id);
-        }
         let (mut taken, mut refused) = (vec![], Ok(()));
         for one in wanted {
             let (id, actor, ids, area) = &one;
-            if self.mirrored.contains_key(id) {
-                continue;
-            }
             let who = Some(actor.as_str()).filter(|a| *a != HUMAN_ACTOR_ID);
             let ids: Vec<u64> = ids.iter().copied().filter(|&i| self.doc.uuid(i).is_ok()).collect();
             let areas: Vec<Rect> = Some(*area).filter(|a| a.iter().all(|v| v.is_finite())).into_iter().collect();
@@ -1372,19 +1411,28 @@ impl Sheet {
     }
     /// The footprints, or the symbols but for those of power, by reference.
     fn outline_parts(&mut self, board: bool) -> Vec<ui::OutlinePart> {
-        let ids: std::collections::BTreeSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
-        let kind = if board { "footprint" } else { "symbol" };
-        let mut parts: Vec<_> = ids.into_iter().filter_map(|id| {
-            let fields = self.doc.kind(id).is_ok_and(|k| k.0 == kind).then(|| self.doc.properties_now(id, false).ok()).flatten()?;
-            let field = |key: &str| fields.iter().find(|f| f.0 == key).map(|f| f.1.clone());
-            let reference = field("Reference").unwrap_or_default();
-            let back = board.then(|| self.doc.looks(id).ok()).flatten().map(|l| l.1);
-            let layer = back.map(|back| if back { "B.Cu" } else { "F.Cu" }.to_owned());
-            let part = ui::OutlinePart { id, value: field("Value").unwrap_or_default(), layer, reference };
-            (board || !part.reference.starts_with('#')).then_some(part)
-        }).collect();
+        let _span = crate::profiler::scope("edit", "outline_parts");
+        let mut parts = if board { self.footprint_lines() } else { self.symbol_lines() };
         parts.sort_by_cached_key(|p| (super::library::natural(&p.reference), p.id));
         parts
+    }
+    /// Neither asks the engine what the document is now: that builds its scene anew, and there are thousands of parts.
+    fn footprint_lines(&mut self) -> Vec<ui::OutlinePart> {
+        self.doc.part_lines(&self.scene).unwrap_or_default().into_iter().map(|p| ui::OutlinePart {
+            id: p.id,
+            reference: p.reference,
+            value: p.value,
+            layer: p.back.map(|back| if back { "B.Cu" } else { "F.Cu" }.to_owned()),
+        }).collect()
+    }
+    fn symbol_lines(&mut self) -> Vec<ui::OutlinePart> {
+        let ids: std::collections::BTreeSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
+        ids.into_iter().filter_map(|id| {
+            let fields = self.doc.word_of(id).is_ok_and(|k| k == "symbol").then(|| self.doc.properties_now(id, false).ok()).flatten()?;
+            let field = |key: &str| fields.iter().find(|f| f.0 == key).map(|f| f.1.clone());
+            let reference = field("Reference").unwrap_or_default();
+            (!reference.starts_with('#')).then(|| ui::OutlinePart { id, value: field("Value").unwrap_or_default(), layer: None, reference })
+        }).collect()
     }
     /// The same items by UUID, which outlive this session; null for one that has none.
     fn uuids(&self, ids: &[u64]) -> Vec<Option<String>> {
@@ -1422,11 +1470,10 @@ impl Sheet {
         let editing = self.tools.busy() && !self.tools.selecting();
         let same_held = !self.stale
             && self.held.0 == editing
-            && self.held.1.len() == self.tools.selection.len()
-            && self.held.1.iter().eq(self.tools.selection.iter());
+            && self.held.1 == self.tools.selection;
         if !same_held {
             let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
-            self.held = (editing, ids.clone(), self.bounds_of(&ids));
+            self.held = (editing, self.tools.selection.clone(), self.bounds_of(&ids));
         }
         let mut area = self.held.2;
         // What is being drawn, or where a carried part would land.
@@ -1454,7 +1501,7 @@ impl Sheet {
             lease.updated_at = Instant::now();
             vec![]
         } else {
-            let ids = if held { self.held.1.clone() } else { Vec::new() };
+            let ids = if held { self.held.1.iter().copied().collect() } else { Vec::new() };
             self.shared.person(held.then(|| (area.unwrap_or(shared::NOWHERE), ids)), editing)
         };
         let (also, refused) = self.mirror();
@@ -1581,9 +1628,9 @@ impl Sheet {
             for net in nets {
                 ids.extend(self.doc.net_items(net)?);
             }
-            return Ok((ids, HashSet::new()));
+            return Ok((ids.into(), Default::default()));
         }
-        Ok((HashSet::new(), nets.iter().map(|n| canvas::net_key(n)).collect()))
+        Ok((Default::default(), nets.iter().map(|n| canvas::net_key(n)).collect()))
     }
     fn color(layers: &[LayerInfo], name: &str) -> u32 {
         layers
@@ -1704,11 +1751,12 @@ impl Sheet {
     }
     /// The points of the one selected item, unless it is locked.
     fn show_figure(&mut self) -> Result<(), String> {
-        let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
-        let one = ids.first().copied().filter(|_| ids.len() == 1);
-        let now = ids.first().map(|id| (self.doc.revision(), *id, ids.len()));
+        let (first, count) = (self.tools.selection.first().copied(), self.tools.selection.len());
+        let one = first.filter(|_| count == 1);
+        let now = first.map(|id| (self.doc.revision(), id, count));
         if self.figured != now {
             self.figured = now;
+            let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
             let tuning = self.doc.tuning_box(&ids)?.map(|b| (ids[0], crate::engine::Drawn { figure: crate::editors::corners::Figure::Tuning(Box::new(b)), layer: String::new(), width: 0. }));
             let figure = match one {
                 _ if tuning.is_some() => tuning,
@@ -1783,10 +1831,13 @@ impl Sheet {
         let layers = &self.layers;
         let carry = self.tools.gpu_carry_offset();
         self.scene.carry_offset = carry;
-        let same_sel = self.scene.selected.len() == self.tools.selection.len() + self.bright.len()
-            && self.tools.selection.iter().chain(&self.bright).all(|id| self.scene.selected.contains(id));
-        if !same_sel {
-            self.scene.selected = self.tools.selection.iter().chain(&self.bright).copied().collect();
+        if (self.marked.0, self.marked.1) != (self.tools.selection.rev(), self.scene.selected.rev()) || self.marked.2 != self.bright {
+            let same = self.scene.selected.len() == self.tools.selection.len() + self.bright.len()
+                && self.tools.selection.iter().chain(&self.bright).all(|id| self.scene.selected.contains(id));
+            if !same {
+                self.scene.selected = self.tools.selection.iter().chain(&self.bright).copied().collect();
+            }
+            self.marked = (self.tools.selection.rev(), self.scene.selected.rev(), self.bright.clone());
         }
         self.scene.overlay =
             self.tools.preview_scene(&self.scene, self.view.px_per_mm(), &|name| Self::color(layers, name), carry.is_some());
@@ -2847,7 +2898,9 @@ pub struct KicadBloodPane {
     /// The hosts on the socket are told by this, also of a pane beside the main one.
     events: crate::nng::events::Teller,
     /// What the hosts know to be chosen on the board and on the sheet.
-    chosen: HashMap<EditorMode, (String, Vec<u64>)>,
+    chosen: HashMap<EditorMode, (String, Arc<Vec<u64>>)>,
+    /// A drag of many items as `sync` last left it, and when.
+    carried_on: Option<(Carrying, Instant)>,
     /// The open files that someone else has changed.
     outside: HashMap<PathBuf, watch::Outside>,
     transactions: HashMap<u64, Transaction>,
@@ -2919,7 +2972,7 @@ pub struct KicadBloodPane {
     /// See `StudioState::zone_stale`.
     zone_stale: bool,
     /// The parts of the document on screen for the host's outline, and what they were read from.
-    outlined: Option<((EditorMode, u64, u64, String), Outlined)>,
+    outlined: Option<(OutlineOf, Outlined)>,
     /// The side panels that the person opened.
     own_sides: side_panels::Sides,
     /// Multi-sheet schematic hierarchy navigation state.
@@ -3291,6 +3344,7 @@ impl KicadBloodPane {
             events: crate::nng::events::Teller::new(ipc.events()),
             chosen: HashMap::new(),
             outside: HashMap::new(),
+            carried_on: None,
             reworked: None,
             ipc,
             transactions: HashMap::new(),
@@ -5506,9 +5560,95 @@ impl KicadBloodPane {
         .detach();
     }
 
+    /// What helps to place things: constraints, grids of their own, and the lines of what the pointer snaps to.
+    fn show_helpers(&mut self, mode: EditorMode) {
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return };
+        if mode == EditorMode::Pcb && (self.show_constraints || self.hover.is_some()) {
+            let hovered_uuid = self.hover.and_then(|id| sheet.doc.uuid(id).ok());
+            let path = sheet.doc.path().to_owned();
+            let rev = sheet.doc.revision();
+            if let Some(board) = self
+                .constraint_cache
+                .board_if_constrained(&path, rev, || sheet.doc.text())
+            {
+                sheet.scene.overlay.extend(constraint_solver::build_constraint_overlay(
+                    board,
+                    self.show_constraints,
+                    hovered_uuid.as_deref(),
+                ));
+            }
+        }
+        if mode == EditorMode::Pcb {
+            let path = sheet.doc.path().to_owned();
+            let rev = sheet.doc.revision();
+            let grids = self.sub_grid_cache.grids_for(&path, rev, || sheet.doc.text());
+            let preview = self.sub_grid_place.as_ref().and_then(|s| s.preview_grid());
+            if !grids.is_empty() || preview.is_some() {
+                sheet.scene.overlay.extend(sub_grids::build_sub_grid_overlay(grids, preview.as_ref()));
+            }
+        }
+        if !self.active_snap_guides.is_empty() {
+            sheet.scene.overlay.extend(snap_inference::build_snap_inference_overlay(
+                &self.active_snap_guides,
+            ));
+        }
+        if mode == EditorMode::Pcb
+            && (!self.active_smart_guides.is_empty() || !self.active_smart_guide_refs.is_empty())
+        {
+            sheet.scene.overlay.extend(smart_guides::build_smart_guide_overlay(
+                &self.active_smart_guide_refs,
+                &self.active_smart_guides,
+            ));
+        }
+    }
+    /// What a drag of many items on a board was last shown with, when that is what goes on.
+    fn carrying(&self) -> Option<Carrying> {
+        let sheet = self.sheets.get(&EditorMode::Pcb).filter(|_| self.mode() == EditorMode::Pcb)?;
+        let tools = &sheet.tools;
+        let calm = !sheet.stale && !sheet.look && tools.left.is_empty() && sheet.sketch.is_none() && sheet.axis.is_none() && sheet.construction.is_none() && sheet.queue.is_none();
+        (calm && tools.selection.len() > canvas::BULK && tools.gpu_carry_offset().is_some()).then(|| Carrying {
+            doc: sheet.doc.handle(),
+            revisions: [sheet.doc.revision(), sheet.shown],
+            selection: tools.selection.rev(),
+            mode: tools.mode().clone(),
+            bell: agents::bell(),
+        })
+    }
+    /// The same as `sync` while many items follow the pointer and nothing else is new: where they are, and what the
+    /// pointer and agents have to know of it. False when there is more to do.
+    fn sync_carry(&mut self) -> bool {
+        let Some(now) = self.carrying() else { return false };
+        if !self.carried_on.as_ref().is_some_and(|(was, at)| was.goes_on(&now, at.elapsed())) {
+            return false;
+        }
+        let _span = crate::profiler::scope("edit", "sync_carry");
+        let mode = EditorMode::Pcb;
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return false };
+        let Some(_turn) = sheet.doc.turn_now() else { return false };
+        if sheet.show_tools().is_err() {
+            return false;
+        }
+        self.show_helpers(mode);
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return false };
+        if let Some(actor) = sheet.publish() {
+            self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
+        }
+        let status = &mut self.ui.status_bar;
+        status.cursor_mm = sheet.view.display_cursor().unwrap_or(status.cursor_mm);
+        true
+    }
+
     /// Bring the panels and the canvas in line with the document and the tools.
     fn sync(&mut self) {
         let _span = crate::profiler::scope("edit", "sync");
+        self.carried_on = None;
+        self.sync_all();
+        // Without the engine's turn not all of it was done.
+        if !self.behind {
+            self.carried_on = self.carrying().map(|c| (c, Instant::now()));
+        }
+    }
+    fn sync_all(&mut self) {
         let left = self.sheet().map(|s| std::mem::take(&mut s.tools.left)).unwrap_or_default();
         if !left.is_empty() {
             self.commit(left);
@@ -5607,43 +5747,8 @@ impl KicadBloodPane {
         if let Err(e) = sheet.show_tools() {
             caught = Err(e);
         }
-        if mode == EditorMode::Pcb && (self.show_constraints || self.hover.is_some()) {
-            let hovered_uuid = self.hover.and_then(|id| sheet.doc.uuid(id).ok());
-            let path = sheet.doc.path().to_owned();
-            let rev = sheet.doc.revision();
-            if let Some(board) = self
-                .constraint_cache
-                .board_if_constrained(&path, rev, || sheet.doc.text())
-            {
-                sheet.scene.overlay.extend(constraint_solver::build_constraint_overlay(
-                    board,
-                    self.show_constraints,
-                    hovered_uuid.as_deref(),
-                ));
-            }
-        }
-        if mode == EditorMode::Pcb {
-            let path = sheet.doc.path().to_owned();
-            let rev = sheet.doc.revision();
-            let grids = self.sub_grid_cache.grids_for(&path, rev, || sheet.doc.text());
-            let preview = self.sub_grid_place.as_ref().and_then(|s| s.preview_grid());
-            if !grids.is_empty() || preview.is_some() {
-                sheet.scene.overlay.extend(sub_grids::build_sub_grid_overlay(grids, preview.as_ref()));
-            }
-        }
-        if !self.active_snap_guides.is_empty() {
-            sheet.scene.overlay.extend(snap_inference::build_snap_inference_overlay(
-                &self.active_snap_guides,
-            ));
-        }
-        if mode == EditorMode::Pcb
-            && (!self.active_smart_guides.is_empty() || !self.active_smart_guide_refs.is_empty())
-        {
-            sheet.scene.overlay.extend(smart_guides::build_smart_guide_overlay(
-                &self.active_smart_guide_refs,
-                &self.active_smart_guides,
-            ));
-        }
+        self.show_helpers(mode);
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return };
         if turn.is_some() {
             if std::mem::take(&mut sheet.look) {
                 sheet.see_claims();
@@ -11347,6 +11452,7 @@ impl KicadBloodPane {
     /// Keeps agents out from finding what is under the mouse until it has been changed, and starts
     /// from what is really there.
     fn my_turn(&mut self) -> Option<agents::Turn> {
+        let _span = crate::profiler::scope("edit", "my_turn");
         let sheet = self.sheet().ok()?;
         let result = sheet.doc.turn().and_then(|turn| Ok((turn, sheet.catch_up()?)));
         match result {
@@ -11766,7 +11872,9 @@ impl KicadBloodPane {
             }
         }
         self.see_hover(raw, e.pressed_button.is_none());
-        self.sync();
+        if !self.sync_carry() {
+            self.sync();
+        }
         cx.notify();
     }
     /// Shows where a click would start a wire.
@@ -12488,7 +12596,7 @@ impl KicadBloodPane {
                 let ids: HashSet<u64> = sheet.resolve(ids)?.into_iter().collect();
                 sheet.lit_later = None;
                 sheet.lit_for = (Default::default(), ids.iter().copied().collect());
-                sheet.light((ids, Default::default()));
+                sheet.light((ids.into(), Default::default()));
                 done()
             }
             HighlightClear => {
@@ -17560,14 +17668,14 @@ impl KicadBloodPane {
         let Some(sheet) = self.sheets.get_mut(&mode) else { return ui::StudioOutline { sheets, ..Default::default() } };
         // The same file has other references in another use of it.
         let of = (mode, sheet.doc.handle(), sheet.doc.revision(), active);
-        let known = self.outlined.as_ref().filter(|(was, _)| *was == of).map(|o| o.1.clone());
+        let known = outlined(&self.outlined, |was| *was == of);
         let mut behind = false;
         let (parts, nets, zones) = match known {
             Some(known) => known,
             // The engine is at an agent's request, which drawing does not wait for: the last lists, if of this document.
             None if sheet.doc.turn_now().is_none() => {
                 behind = true;
-                self.outlined.as_ref().filter(|(was, _)| (was.0, was.1) == (of.0, of.1)).map(|o| o.1.clone()).unwrap_or_default()
+                outlined(&self.outlined, |was| (was.0, was.1) == (of.0, of.1)).unwrap_or_default()
             }
             None => {
                 let parts = Rc::new(sheet.outline_parts(mode == EditorMode::Pcb));
@@ -21022,6 +21130,68 @@ mod editor_for_tests {
         std::fs::create_dir(&blocking_dir).unwrap();
         let err_target = saved.write(&blocking_dir).unwrap_err();
         assert!(crate::editors::editing::said("Grid changed", Err(err_target)).contains("for now only:"));
+    }
+
+    #[test]
+    fn a_claim_stays_while_what_it_is_for_is_carried() {
+        use super::{CLAIM, Region, still_claimed};
+        use std::time::Duration;
+        let was: Region = (7, "human".into(), (0..20_000).collect(), [0., 0., 10., 10.]);
+        let ids: Vec<u64> = was.2.clone();
+        let (fresh, here, there) = (Duration::from_secs(1), was.3, [5., 5., 15., 15.]);
+        assert!(still_claimed(&was, ("human", &ids, here), fresh, false));
+        // Every move of the mouse has it somewhere else.
+        assert!(still_claimed(&was, ("human", &ids, there), fresh, true));
+        // Put down, or over what an agent holds, it is claimed where it is.
+        assert!(!still_claimed(&was, ("human", &ids, there), fresh, false));
+        // Other items, another actor, or one that soon runs out.
+        assert!(!still_claimed(&was, ("human", &ids[1..], there), fresh, true));
+        assert!(!still_claimed(&was, ("agent", &ids, here), fresh, true));
+        assert!(!still_claimed(&was, ("human", &ids, here), CLAIM / 2, true));
+        // What is being drawn has no items yet, and is claimed by its place alone.
+        let drawn: Region = (7, "human".into(), vec![], here);
+        assert!(still_claimed(&drawn, ("human", &[], here), fresh, true));
+        assert!(!still_claimed(&drawn, ("human", &[], there), fresh, true));
+    }
+
+    #[test]
+    fn a_drag_goes_on_until_anything_else_is_new() {
+        use super::{Carrying, Mode, Tracked};
+        use std::{collections::BTreeSet, time::Duration};
+        let mut ids: Tracked<BTreeSet<u64>> = (0..1000).collect();
+        let was = Carrying { doc: 1, revisions: [4, 4], selection: ids.rev(), mode: Mode::Select, bell: 9 };
+        let soon = Duration::from_millis(10);
+        assert!(was.goes_on(&Carrying { selection: ids.clone().rev(), ..was.clone() }, soon));
+        assert!(!was.goes_on(&was, Duration::from_secs(1)));
+        ids.remove(&5);
+        for other in [
+            Carrying { selection: ids.rev(), ..was.clone() },
+            Carrying { doc: 2, ..was.clone() },
+            Carrying { revisions: [5, 4], ..was.clone() },
+            Carrying { mode: Mode::Route, ..was.clone() },
+            Carrying { bell: 10, ..was.clone() },
+        ] {
+            assert!(!was.goes_on(&other, soon), "{other:?}");
+        }
+        // The canvas is behind the document.
+        let behind = Carrying { revisions: [5, 4], ..was };
+        assert!(!behind.goes_on(&behind, soon));
+    }
+
+    #[test]
+    fn an_outline_is_read_once_for_a_revision() {
+        use super::{EditorMode, OutlineOf, Outlined, outlined};
+        use std::rc::Rc;
+        let of: OutlineOf = (EditorMode::Pcb, 3, 8, "/".into());
+        let part = super::ui::OutlinePart { id: 1, reference: "R1".into(), value: "4k7".into(), layer: Some("F.Cu".into()) };
+        let read: Outlined = (Rc::new(vec![part]), Rc::new(vec!["GND".into()]), 2);
+        let kept = Some((of.clone(), read.clone()));
+        let again = outlined(&kept, |was| *was == of).unwrap();
+        assert!(Rc::ptr_eq(&again.0, &read.0) && Rc::ptr_eq(&again.1, &read.1) && again.2 == 2);
+        for other in [(EditorMode::Pcb, 3, 9, "/".into()), (EditorMode::Pcb, 4, 8, "/".into()), (EditorMode::Schematic, 3, 8, "/".into()), (EditorMode::Pcb, 3, 8, "/a".into())] {
+            assert!(outlined(&kept, |was| *was == other).is_none());
+        }
+        assert!(outlined(&None, |_| true).is_none());
     }
 
     #[test]

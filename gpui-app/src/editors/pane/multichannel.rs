@@ -2508,7 +2508,7 @@ impl KicadBloodPane {
             return Err("No larger topology repeats elsewhere on the board.".into());
         }
         let count = ids.len();
-        sheet.tools.selection = ids;
+        sheet.tools.selection = ids.into();
         self.message = Some(format!("Selected {count} parts that repeat elsewhere."));
         Ok(())
     }

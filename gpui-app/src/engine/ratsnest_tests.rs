@@ -158,3 +158,12 @@ fn tracks_and_vias_cover_what_the_engine_says() {
     assert!(over > 20 && beside > 20);
     eprintln!("fill: {over} over the point, {beside} beside it, slowest hit test {slowest:?}");
 }
+
+#[test]
+fn the_box_of_an_item_is_around_all_its_shapes_wherever_they_are() {
+    let shapes = [(1, [0., 0., 1., 1.]), (1, [2., -1., 3., 0.]), (2, [9., 9., 9., 9.]), (1, [-5., 0., 0., 7.]), (3, [4., 4., 5., 5.])];
+    let mut boxes: Vec<_> = super::boxes_by_run(shapes.into_iter()).into_iter().collect();
+    boxes.sort_by_key(|b| b.0);
+    assert_eq!(boxes, [(1, [-5., -1., 3., 7.]), (2, [9., 9., 9., 9.]), (3, [4., 4., 5., 5.])]);
+    assert!(super::boxes_by_run(std::iter::empty()).is_empty());
+}

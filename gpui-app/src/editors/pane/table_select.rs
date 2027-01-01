@@ -163,7 +163,7 @@ impl KicadBloodPane {
             }
         }
         let count = next_sel.len();
-        sheet.tools.selection = next_sel;
+        sheet.tools.selection = next_sel.into();
         self.message = Some(format!("Selected {count} cell(s) across {} column(s).", wanted_cols.len()));
         Ok(())
     }
@@ -214,7 +214,7 @@ impl KicadBloodPane {
         }
         let count = next_sel.len();
         if count > 0 {
-            sheet.tools.selection = next_sel;
+            sheet.tools.selection = next_sel.into();
         }
         let label = match scope {
             TableSelectionScope::Columns => "column(s)",
