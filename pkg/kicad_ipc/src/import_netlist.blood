@@ -133,6 +133,8 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
         if comp.head() != "comp" { continue }
         let reference = comp.value("ref", 0)
         if reference.is_empty() || !refs.insert(reference.clone()) { return refuse(BAD, "missing or duplicate reference $reference") }
+        // As in KiCad, a symbol that is not for the board neither adds nor changes anything there.
+        if comp.parts().any(|p: kicad_sexpr.Tree| p.head() == "property" && p.value("name", 0) == "exclude_from_board") { continue }
         let value = comp.value("value", 0)
         let lib = comp.value("footprint", 0)
         let sheet = if comp.find("sheetpath") is .Some(sh) { sh.value("tstamps", 0) } else { "/" }
@@ -140,7 +142,15 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
         let link = if symbol.is_empty() { "" } else { "$sheet$symbol" }
         let key = if relink { reference.clone() } else { link.clone() }
         if key.is_empty() { return refuse(BAD, "no symbol UUID for $reference") }
-        let id = ids.lookup(key) ?? fresh_id()
+        let found = ids.lookup(key)
+        // The board may name any of the units of the symbol.
+        if found is .None && !relink && comp.find("tstamps") is .Some(units) {
+            for i in 2..units.items().len() {
+                found = ids.lookup("$sheet${units.arg(i - 1)}")
+                if found is .Some(_) { break }
+            }
+        }
+        let id = found ?? fresh_id()
         if !used.insert(id.clone()) { return refuse(BAD, "duplicate symbol $key") }
         let old = seen_by(d, c.actor, id) ?? ""
         report.push("Processing symbol '$reference:$lib'.\n")
