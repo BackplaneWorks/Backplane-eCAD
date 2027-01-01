@@ -193,6 +193,8 @@ pub struct Foot {
     shapes: Vec<Shape3> = [], files: Vec<(str, u64)> = [], stack: Vec<i64> = [], turned_over: bool = false
     /// What was said of pictures in it that cannot be read.
     refused: Vec<str> = []
+    /// Whether nothing moved it since its parts got their places. KiCad turns what was moved over the board and back, which can shift a place by a nanometre. Texts it turns so in any case.
+    at_rest: bool = false
     own_frame: bool = false, baked: bool = false, about: str = "", more: Vec<(str, Words)> = [], groups: Vec<Group> = [], ties: Vec<str> = [], stamp: u64 = 0
     /// Whether KiCad follows the arcs of its outlines in the footprint's own coordinates, and not in the board's.
     arcs_at_home: bool = false

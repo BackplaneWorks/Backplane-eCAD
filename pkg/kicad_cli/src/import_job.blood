@@ -324,7 +324,7 @@ fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
         std.sys.Stdio.eprintln("Failed to load board: $what")
         return 3
     } }
-    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here(), file: kicad_cli.paths.leaf(a.file) }
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here(), file: kicad_cli.paths.leaf(a.file), path: a.file.clone() }
     let start = "Importing '${a.file}' using $kind format...\n"
     let b = kicad_import.read_altium(file, maker, mut pens, map) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
@@ -489,8 +489,8 @@ fn run_plain(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) 
     finish(mut a, move b, [], kind, start, mut pens, of == Plain.Target, of == Plain.Target)
 }
 
-fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_import.Note>) -> kicad_import.Board needs { std.sys.Fs, std.sys.Env } fails { kicad_import.Broken } {
-    match of { .Geda => kicad_import.read_geda(move data, name)?, .Trax => kicad_import.read_autotrax(data)?, .Sprint => kicad_import.read_sprint(move data)?, .Pcad => kicad_import.read_pcad(data, name, mut told)?, .Fab => kicad_import.read_fabmaster(data, name, mut told)?, .Dip => kicad_import.read_diptrace(move data)?, .Legacy => kicad_import.read_legacy_told(move data, name, mut told)?, .Target => kicad_import.read_target3001_pcb(move data, name, kicad_cli.plot.places_here())? }
+fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_import.Note>) -> kicad_import.Board needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_import.Broken } {
+    match of { .Geda => kicad_import.read_geda(move data, name)?, .Trax => kicad_import.read_autotrax(data)?, .Sprint => kicad_import.read_sprint(move data, kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_plot.FontPlaces {}, world: kicad_cli.plot.world_here(), file: kicad_cli.paths.leaf(name), path: name.clone() })?, .Pcad => kicad_import.read_pcad(data, name, mut told)?, .Fab => kicad_import.read_fabmaster(data, name, mut told)?, .Dip => kicad_import.read_diptrace(move data)?, .Legacy => kicad_import.read_legacy_told(move data, name, mut told)?, .Target => kicad_import.read_target3001_pcb(move data, name, kicad_cli.plot.places_here())? }
 }
 
 const UNMAPPED: str = "A layer map was provided, but this importer does not support layer remapping; it will be ignored"
@@ -574,7 +574,12 @@ fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>
     let called = whole.clone()
     if !pens.file.is_empty() {
         called = a.file.clone()
-        if !kicad_cli.paths.absolute(called) { if (try std.sys.Fs.resolve(".")).ok() is .Some(here) { called = kicad_cli.paths.join(here, called) } }
+    }
+    // KiCad asks version control only for a project that was there before.
+    if board.contains("$${VCS") {
+        let w = kicad_cli.plot.world_here()
+        if !beside.is_empty() { w.learn("$${VCSHASH}", whole) }
+        for k in ["VCSHASH", "VCSSHORTHASH"] { named.push((k.clone(), if beside.is_empty() { "no hash" } else { w.word(k) ?? "no hash" })) }
     }
     if kicad_plot.letters_by(mut pens.font, board, "", beside, pens.places, called, .Some(kicad_cli.drc.world_here()), named, true, false, whole) is .Some(t) { board = t }
     say(start)

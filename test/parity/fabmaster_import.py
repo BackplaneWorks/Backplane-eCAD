@@ -115,6 +115,8 @@ own = {
     'zones': whole(HEAD, v=[(200, 200, 'VIA', 'GND'), (250, 200, 'VIA', 'GND'), (800, 600, 'VIA', 'VCC')], t=zone('ETCH', 'TOP', FILL, 'GND', 1) + zone('ETCH', 'TOP', loop(*HOLE), 'VCC', 2) + zone('BOUNDARY', 'TOP', FILL, '', 3) + zone('BOUNDARY', 'BOTTOM', FILL, '', 4) + zone('ETCH', 'BOTTOM', ROUND, 'GND', 5) + zone('ETCH', 'BOTTOM', loop((50, 50), (300, 50), (300, 200)), 'VCC', 6) + zone('ETCH', 'TOP', ROUND[:2], 'VCC', 7)),
     'crossing': whole(HEAD, t=zone('BOUNDARY', 'TOP', FILL + loop(*HOLE), '', 3) + zone('ETCH', 'TOP', loop(*HOLE), 'VCC', 4)),
     'zone_holes': whole(HEAD, t=zone('ETCH', 'TOP', FILL, 'GND', 1) + zone('ETCH', 'TOP', loop(*HOLE), 'GND', 1, 1) + zone('ETCH', 'TOP', ROUND, 'GND', 1, 2) + zone('ETCH', 'TOP', [line(5, 5, 9, 9)], 'GND', 1, 3) + zone('BOUNDARY', 'BOTTOM', FILL, '', 4) + zone('BOUNDARY', 'BOTTOM', loop(*HOLE), '', 4, 1) + zone('ETCH', 'BOTTOM', [circle(500, 500, 300), circle(500, 500, 300), circle(500, 500, 400)], '', 5) + zone('ETCH', 'BOTTOM', [line(0, 0, 9, 9), line(50, 9, 90, 90), box(1, 1, 5, 5), text('q', 1, 1), line(90, 90, 0, 80)], '', 6)),
+    # Oblongs without a width, without a length or with neither.
+    'flat': whole(HEAD, ('', '', geometry([(a, b, l, '', '') for i, l in enumerate(USED) for a, b in tagged([figure(k, 300 + 100 * j, 400 + 90 * i, w, h, t) for j, (k, w, h, t) in enumerate([(k, *z, t) for k in ('OBLONG_X', 'OBLONG_Y') for z in ((40, 20), (40, 0), (0, 40), (0, 0), (20, 40)) for t in (2.0, 0)])], 10 + i)]), '', [], '')),
     'rules': whole(HEAD4, t=[r for i, c in enumerate(['ROUTE KEEPOUT', 'VIA KEEPOUT', 'PACKAGE KEEPOUT', 'ROUTE KEEPIN', 'PACKAGE KEEPIN', 'CONSTRAINT REGION', 'ETCH', 'BOUNDARY']) for j, l in enumerate(['ALL', 'TOP', 'GND', 'OUTER_LAYERS', 'INNER_PLANE_LAYERS', 'INNER_SIGNAL_LAYERS', 'nowhere', 'NOTES']) for r in zone(c, l, FILL, ['', 'GND'][j % 2], 10 * i + j)]),
     'stacked': whole(HEAD, v=[(150 + 40 * i, 150 + 30 * i, 'VIA', ['A', 'B', 'C'][i % 3]) for i in range(20)], t=[r for i in range(20) for r in zone('ETCH', ['TOP', 'BOTTOM'][i // 14], loop((100 * (i % 5), 90 * (i % 4)), (900 + 30 * i, 90 * (i % 4)), (900 + 30 * i, 700 - 20 * i), (100 * (i % 5), 700 - 20 * i)), ['A', 'B', 'C', 'D'][i % 4], i + 1)]),
     'vias': whole(HEAD4, v=[(100 * i, 50 * i, s, n) for i, (s, n) in enumerate([('VIA', 'GND'), ('BLIND', 'GND'), ('BURIED', ''), ('LOW', 'x'), ('ONE', ''), ('lost', ''), ('TH', 'y'), ('SLOT', ''), ('MIX', ''), ('NONE', '')])]),
@@ -124,6 +126,27 @@ own = {
     'odd_table': whole(HEAD) + 'A!SOMETHING!ELSE!\nJ!x!\nS!1!2!\nA!NET_NAME!ODD!\nS!a!b!\n', 'lost_column': whole(HEAD).replace('GRAPHIC_DATA_7!', ''), 'short_rows': whole(HEAD, placed([0.0], ['TH'])).replace('!10k!!!\n', '!10k!\n'), 'bad_tag': whole(HEAD).replace('!900 2!', '!x!').replace('!900 3!', '!900!'), 'late_net': whole(HEAD, t=zone('ETCH', 'TOP', FILL, 'NEW', 1)),
     'twice': whole(HEAD, placed([0.0], ['TH'])) * 2, 'long': table('LAYER_SORT!LAYER_SUBCLASS!LAYER_ARTWORK!LAYER_USE!LAYER_CONDUCTOR!LAYER_DIELECTRIC_CONSTANT!LAYER_ELECTRICAL_CONDUCTIVITY!LAYER_MATERIAL!LAYER_SHIELD_LAYER!LAYER_THERMAL_CONDUCTIVITY!LAYER_THICKNESS', [(1, 'TOP', 'POSITIVE', '', 'YES', 1, 1, 'COPPER', 'NO', 1, 1.2), (2, '', 'POSITIVE', '', 'NO', 1, 1, 'FR-4', 'NO', 1, 60), (3, 'BOTTOM', 'POSITIVE', '', 'YES', 1, 1, 'COPPER', 'NO', 1, 1.2)]) + whole(HEAD),
 }
+
+# Tables of layers in full, from which KiCad takes only how many names there are.
+FULL = 'LAYER_SORT!LAYER_SUBCLASS!LAYER_ARTWORK!LAYER_USE!LAYER_CONDUCTOR!LAYER_DIELECTRIC_CONSTANT!LAYER_ELECTRICAL_CONDUCTIVITY!LAYER_MATERIAL!LAYER_SHIELD_LAYER!LAYER_THERMAL_CONDUCTIVITY!LAYER_THICKNESS'
+def full(*rows): return table(FULL, [(i + 1, n, 'NEGATIVE' if n == 'GND' else 'POSITIVE', '', c, 1, 1, m, 'NO', 1, 1.2) for i, (n, c, m) in enumerate(rows)])
+STACK = full(('', 'NO', 'AIR'), ('TOP', 'YES', 'COPPER'), ('', 'NO', 'FR-4'), ('GND', 'YES', 'COPPER'), ('', 'NO', 'FR-4'), ('VCC', 'YES', 'COPPER'), ('', '', 'FR-4'), ('BOTTOM', 'YES', 'COPPER'), ('', 'NO', 'AIR'))
+own.update({'full_first': STACK + whole(HEAD4, placed(TURNS[:4], FOUR)), 'full_last': whole(HEAD4, placed(TURNS[:4], FOUR)) + STACK, 'full_named': full(('TOP', 'YES', 'COPPER'), ('BOTTOM', 'YES', 'COPPER')) + whole(HEAD, placed()),
+    'full_blank': full(('', 'NO', 'FR-4'), ('', 'YES', 'COPPER'), ('', 'YES', 'COPPER')) + whole(HEAD), 'full_air': full(('', 'NO', 'AIR'), ('', 'NO', 'AIR')) + whole(HEAD), 'full_alone': STACK + traces(EDGE), 'full_twice': STACK + STACK + whole(HEAD4)})
+# Zones that cross themselves, each beside another one.
+def crossed(r, twisted):
+    def ring():
+        all = [(r.randrange(0, 2000, 10), r.randrange(0, 1500, 10)) for _ in range(r.randrange(4, 9))]
+        x, y = sum(p[0] for p in all) / len(all), sum(p[1] for p in all) / len(all)
+        return sorted(all, key=lambda p: math.atan2(p[1] - y, p[0] - x))
+    t = []
+    for i in range(r.randrange(2, 5)):
+        w = ring()
+        if i < twisted: r.shuffle(w)
+        t += zone('ETCH', 'TOP', loop(*w), r.choice(['N0', 'N1', 'N1', '']), i + 1)
+    return whole(HEAD, t=t, v=[(r.randrange(2000), r.randrange(1500), 'VIA', r.choice(['N0', 'N1'])) for _ in range(4)])
+twist = random.Random(11)
+for i in range(60): own[f'crossed_{i}'] = crossed(twist, 1 + i % 3)
 
 r = random.Random(SEED)
 def near(n): return round(r.uniform(-n, n), r.choice([0, 1, 3]))

@@ -145,6 +145,8 @@ def one(case):
     n = os.path.basename(file)
     ours, theirs = load(CLI, file, 'ours', index), load(KICAD, file, 'kicad', index)
     if deferred(ours[0], ours[1]): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:300] if theirs[1].strip() else ""}'
+    # On some damaged files KiCad ends by a fault of its own. Ours has to say what is wrong with the file.
+    if (theirs[0] < 0 or theirs[0] == 255) and ours[0] == 3 and re.search(r'Failed to load board: \S', ours[1]): return n, 'same, where KiCad crashes'
     if ours[:2] != theirs[:2]: return n, f'DIFFERS: {ours[0]} {ours[1]!r}\n  KiCad: {theirs[0]} {theirs[1]!r}'
     if ours[2:4] != theirs[2:4]:
         k = 2 if ours[2] != theirs[2] else 3; a, b = (ours[k] or '').split('\n'), (theirs[k] or '').split('\n')
@@ -157,7 +159,7 @@ ONLY = os.environ.get('ONLY', '')
 files = GIVEN or [D + f for f in sorted(os.listdir(D)) if re.search(ONLY, f)]
 with ThreadPoolExecutor(int(os.environ.get('P', '3'))) as pool: rows = list(pool.map(one, enumerate(files)))
 for n, r in rows: print(f'{n}: {r}')
-same = sum(r == 'same' for _, r in rows); left = sum(r.startswith('left') for _, r in rows)
+same = sum(r.startswith('same') for _, r in rows); left = sum(r.startswith('left') for _, r in rows)
 print(f'{same} of {len(rows)} the same, {left} left to KiCad')
 strict = not GIVEN or os.environ.get("BLOOD_KICAD_NO_BRIDGE") == "1"
 sys.exit(same + (0 if strict else left) != len(rows))

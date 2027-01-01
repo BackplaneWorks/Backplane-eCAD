@@ -236,46 +236,126 @@ fn special(text: str, words: [(str, str)]) -> str { let ignored: Vec<(str, str)>
 /// Names that say nothing on a board just read, as its sheet has no words yet.
 const BLANK_WORDS: [str; 6] = ["ISSUE_DATE", "REVISION", "TITLE", "COMPANY", "VARIANT", "VARIANT_DESC"]
 
-/// Other names that KiCad gives a value itself.
-const KICAD_WORDS: [str; 14] = ["EXCLUDE_FROM_BOM", "EXCLUDE_FROM_POS_FILES", "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "DNP", "FILEPATH", "PROJECTNAME", "DRILL_OPERATIONS", "DRILL_SITES", "DRILL_GROUPS", "FOOTPRINT_LIBRARY", "FOOTPRINT_NAME", "DATASHEET", "DESCRIPTION"]
+/// Names KiCad answers with a count of the board's holes.
+const COUNT_WORDS: [str; 3] = ["DRILL_OPERATIONS", "DRILL_SITES", "DRILL_GROUPS"]
 
 /// A text as KiCad shows it, which leaves names it does not know as they stand. Nothing for what is not worked out here.
+/// `known` is what `Board.answers` gives for it.
 fn Pens.filled(f: Pens, text: str, known: [(str, str)]) -> Option<str> {
     if !text.contains("$${") && !text.contains("@{") { return .Some(text.clone()) }
-    if text.contains("@{") || text.contains("\\") || text.contains("<<<") { return .None }
-    let out = ""
-    let rest = text.clone()
-    while (try rest.find("$${")).ok() is .Some(at) {
-        let end = at + (rest[at..rest.len()].find("}") ?? return .None)
-        let name = rest[at + 2..end].clone()
-        out.push(rest[0..at])
-        out.push(f.word(name, known) ?? return .None)
-        rest = rest[end + 1..rest.len()].clone()
+    if text.contains("<<<") { return .None }
+    let asked: Vec<kicad_doc.text_math.Asked> = []
+    let w = kicad_doc.text_math.World { now: f.world.now, zone: f.world.zone.clone(), noon: f.world.half_days ?? false }
+    let lost = false
+    let said = kicad_doc.text_vars.marked_in(text, 0, w, mut asked) { name, _ =>
+        let v = f.word(name, known)
+        if v.unknown { lost = true }
+        v.said
     }
-    out.push(rest)
-    .Some(out)
+    if lost || !asked.is_empty() { return .None }
+    .Some(kicad_doc.text_vars.opened(said, "$${", "@{"))
 }
 
-fn Pens.word(f: Pens, name: str, known: [(str, str)]) -> Option<str> {
-    if name.is_empty() || name.contains("$") || name.contains("{") || name.contains(":") || name.contains("(") || name.starts_with("PROPERTY.") { return .None }
-    for k in known { if k.0 == name { return if k.1.contains("$${") || k.1.contains("@{") { .None } else { .Some(k.1.clone()) } } }
-    if name == "FILENAME" { return if f.file.is_empty() { .None } else { .Some(f.file.clone()) } }
-    for w in kicad_plot.WORLD_WORDS { if w == name { return f.world.word(name) } }
-    for w in BLANK_WORDS { if w == name { return .Some("") } }
-    if name.len() == 8 && name.starts_with("COMMENT") && name.byte(7) >= '1' && name.byte(7) <= '9' { return .Some("") }
-    for w in KICAD_WORDS { if w == name { return .None } }
-    .Some("$${$name}")
+/// What a name stands for, if anything; `unknown` when KiCad has a value that is not worked out here.
+struct Answer { said: Option<str> = .None, unknown: bool = false }
+
+fn answer(s: str) -> Answer { Answer { said: .Some(s.clone()) } }
+
+fn told_of(known: [(str, str)], name: str) -> Option<str> {
+    for k in known { if k.0 == name { return .Some(k.1.clone()) } }
+    .None
+}
+
+fn Pens.word(f: Pens, name: str, known: [(str, str)]) -> Answer {
+    if told_of(known, name) is .Some(v) { return answer(v) }
+    if told_of(known, "REFERENCE").is_some() {
+        if pad_question(name) is .Some(q) { if told_of(known, q) is .Some(v) { return answer(v) } }
+        if name.starts_with("PROPERTY.") { return Answer { unknown: true } }
+    }
+    if (try name.find(":")).ok() is .Some(cut) {
+        let (who, what) = (name[0..cut].clone(), name[cut + 1..name.len()].clone())
+        let key = "\u{1}${who.lower()}:"
+        let lost = Answer { said: .Some("<Unresolved: $who:$what>") }
+        if told_of(known, key).is_none() { return lost }
+        if told_of(known, "$key$what") is .Some(v) { return answer(v) }
+        if pad_question(what) is .Some(q) { if told_of(known, "$key$q") is .Some(v) { return answer(v) } }
+        if what.starts_with("PROPERTY.") { return Answer { unknown: true } }
+        let v = f.word(what, [])
+        return if v.unknown || v.said.is_some() { v } else { lost }
+    }
+    if name == "FILENAME" || name == "FILEPATH" {
+        if f.file.is_empty() { return Answer { unknown: true } }
+        return answer(if name == "FILENAME" { f.file.clone() } else { f.path.clone() })
+    }
+    for k in COUNT_WORDS { if k == name { return Answer { unknown: true } } }
+    for k in BLANK_WORDS { if k == name { return answer("") } }
+    if name.len() == 8 && name.starts_with("COMMENT") && name.byte(7) >= '1' && name.byte(7) <= '9' { return answer("") }
+    if name.starts_with("CURRENT_") { for k in kicad_plot.WORLD_WORDS { if k == name {
+        let v = f.world.word(name)
+        return Answer { unknown: v.is_none(), said: v }
+    } } }
+    // An import has no project, which would know its own name and its version control.
+    Answer {}
+}
+
+/// `NET_NAME(3)` of what asks for something of a pad: KiCad takes the number up to the last bracket.
+fn pad_question(name: str) -> Option<str> {
+    for k in ["SHORT_NET_NAME(", "NET_NAME(", "NET_CLASS(", "PIN_NAME("] {
+        if !name.starts_with(k) { continue }
+        let end = name.len()
+        while end > k.len() && name.byte(end - 1) != ')' { end -= 1 }
+        return .Some("$k${name[k.len()..std.num.max(end, k.len() + 1) - 1]})")
+    }
+    .None
+}
+
+/// What the names in `text` stand for when it is on `layer`, in the part `owner` or on the board itself.
+fn Board.answers(b: Board, text: str, owner: Option<u64>, layer: i64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !text.contains("{") { return out }
+    out.push(("LAYER", b.layer_name(layer)))
+    if owner is .Some(i) { b.part_answers(b.foots[i], "", mut out) }
+    // A part's own texts may ask for another part too.
+    let all = text.clone()
+    for k in out { all.push(k.1) }
+    if all.contains(":") { for p in b.foots {
+        let key = "\u{1}${shown_words(p.reference.text).lower()}:"
+        if told_of(out, key).is_some() { continue }
+        out.push((key.clone(), ""))
+        b.part_answers(p, key, mut out)
+    } }
+    out
+}
+
+fn Board.part_answers(b: Board, p: Foot, key: str, mut out: Vec<(str, str)>) {
+    let own: Vec<(str, str)> = [
+        ("REFERENCE", shown_words(p.reference.text)), ("VALUE", shown_words(p.value.text)), ("LAYER", b.layer_name(if p.back { B_CU } else { F_CU }))
+        ("FOOTPRINT_LIBRARY", p.lib.clone()), ("FOOTPRINT_NAME", p.name.clone())
+        ("EXCLUDE_FROM_BOM", ""), ("EXCLUDE_FROM_POS_FILES", ""), ("EXCLUDE_FROM_BOARD", ""), ("EXCLUDE_FROM_SIM", ""), ("DNP", "")
+        ("Reference", shown_words(p.reference.text)), ("Value", shown_words(p.value.text))
+    ]
+    for x in own { out.push(("$key${x.0}", x.1.clone())) }
+    for m in p.more { out.push(("$key${m.0}", shown_words(m.1.text))) }
+    for d in p.pads {
+        let net = if d.net == 0 || d.net > b.nets.len() { "" } else { b.nets[d.net - 1].clone() }
+        let from: u64 = 0
+        for i in 0..net.len() { if net.byte(i) == '/' { from = i + 1 } }
+        out.push(("${key}NET_NAME(${d.name})", net.clone()))
+        out.push(("${key}SHORT_NET_NAME(${d.name})", net[from..net.len()].clone()))
+        out.push(("${key}NET_CLASS(${d.name})", "Default"))
+        out.push(("${key}PIN_NAME(${d.name})", ""))
+    }
 }
 
 fn Board.layer_name(b: Board, layer: i64) -> str { b.names.lookup(layer) ?? usual_name(layer) }
 
-/// What is needed to know the size of a text.
-pub struct Pens { font: kicad_plot.Font, places: kicad_plot.FontPlaces, world: kicad_plot.World = kicad_plot.World {}, file: str = "" }
+/// What is needed to know the size of a text. `file` is the name of the file that is read, and `path` all of it.
+pub struct Pens { font: kicad_plot.Font, places: kicad_plot.FontPlaces, world: kicad_plot.World = kicad_plot.World {}, file: str = "", path: str = "" }
 
 fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known: [(str, str)], boxed: bool, mut vars: Vec<(str, str)>) -> Words needs { std.sys.Fs } fails { Broken } {
     let w = plain_words(special_collect(t.text, names, mut vars), layer, t.at, t.height, t.pen)
     let face: u64 = 0
-    let outline = t.font == 1 && !t.face.is_empty() && t.face != "KiCad Font"
+    let outline = t.font == 1 && !t.face.is_empty() && !t.face.starts_with("KiCad Font")
     if outline {
         face = f.font.letter_face(t.face, t.bold, t.italic, f.places)
         if face == 0 { fail broken("") }
@@ -283,9 +363,7 @@ fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known
         w.wide = (t.height.to_f64() * share).to_i64()
         w.high = w.wide
         w.face = t.face.clone()
-        // Its letters are stored with the name of the project, which is not known here.
-        if w.text.contains("$${PROJECTNAME}") { fail broken("") }
-    }
+    } else if t.font == 1 { w.face = "KiCad Font" }
     w.bold = t.bold
     if t.bold && !outline && w.pen > 1 { w.pen = std.num.max(2, nearest(w.pen.to_f64() / 1.6)) }
     w.italic = t.italic
@@ -312,7 +390,7 @@ fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known
         at = pt(if t.mirrored { at.x - margin } else { at.x + margin }, at.y - margin)
         high = t.high - margin * 2
     } else if w.across >= 0 {
-        let .Some(shown) = f.filled(w.text, known) else { fail broken("") }
+        let .Some(shown) = f.filled(shown_words(w.text), known) else { fail broken("") }
         let pen = if outline { kicad_plot.text_pen(w.pen, w.wide, w.high, false, 0) } else { pen_of(w) }
         let label = kicad_plot.Label { text: shown, at: pt(0, 0), w: w.wide, h: w.high, italic: w.italic, bold: w.bold, mirror: w.mirror, face }
         wide = f.font.text_box(label, pen, true).w
@@ -337,7 +415,7 @@ fn Words.box_turned(mut w: Words, from: f64) {
 
 /// Whether outline letters name a layer deeper than In30, whose name the board that draws them does not know. The library's copy of a part may be turned over.
 fn Board.too_deep(b: Board, w: Words, k: i64, in_part: bool) -> bool {
-    !w.face.is_empty() && is_inner(k) && (k > DEEPEST || (in_part && b.copper > 32)) && w.text.contains("$${LAYER}")
+    !w.face.is_empty() && w.face != "KiCad Font" && is_inner(k) && (k > DEEPEST || (in_part && b.copper > 32)) && w.text.contains("$${LAYER}")
 }
 
 fn Board.add_text(mut b: Board, mut f: Pens, t: TextRecord) needs { std.sys.Fs } fails { Broken } {
@@ -365,14 +443,14 @@ fn Board.add_text(mut b: Board, mut f: Pens, t: TextRecord) needs { std.sys.Fs }
     }
     for k in layers {
         let .Some(i) = foot else {
-            let w = f.words(t, k, BOARD_WORDS, [("LAYER", b.layer_name(k))], t.frame && !t.inverted, mut b.pro.text_variables)?
+            let w = f.words(t, k, BOARD_WORDS, b.answers(special(t.text, BOARD_WORDS), .None, k), t.frame && !t.inverted, mut b.pro.text_variables)?
             if b.too_deep(w, k, false) { fail broken("") }
             if w.boxed { w.box_turned(0.0) }
             b.words.push(w)
             continue
         }
         let field = t.designator || t.comment
-        let known: [(str, str); 3] = [("REFERENCE", b.foots[i].reference.text.clone()), ("VALUE", b.foots[i].value.text.clone()), ("LAYER", b.layer_name(k))]
+        let known = b.answers(special(t.text, FOOT_WORDS), .Some(i), k)
         let w = f.words(t, k, FOOT_WORDS, known, t.frame && !t.inverted && !field, mut b.pro.text_variables)?
         if b.too_deep(w, k, true) { fail broken("") }
         if w.boxed { w.box_turned(b.foots[i].angle) }
@@ -387,6 +465,8 @@ test "a text is measured with its variables filled in" {
     let f = Pens { font: kicad_plot.Font.new(), places: kicad_plot.FontPlaces {}, file: "a.PcbDoc" }
     assert (f.filled("R $${REFERENCE}/$${LAYER}", [("REFERENCE", "U1"), ("LAYER", "Top")]) ?? "") == "R U1/Top"
     assert (f.filled("$${PCB_REVISION}$${REVISION} $${FILENAME}", [("LAYER", "Top")]) ?? "") == "$${PCB_REVISION} a.PcbDoc"
-    assert f.filled("$${CURRENT_DATE}", []).is_none() && f.filled("$${A $${B}}", []).is_none()
+    assert f.filled("$${CURRENT_DATE}", []).is_none() && (f.filled("$${A $${B}}", []) ?? "") == "$${A $${B}}"
+    assert (f.filled("x$${}y @{1+2}", []) ?? "") == "xy 3" && (f.filled("$${R1:VALUE}", [("\u{1}r1:", ""), ("\u{1}r1:VALUE", "4k7")]) ?? "") == "4k7"
+    assert (f.filled("$${NET_NAME(1)x}", [("REFERENCE", "U1"), ("NET_NAME(1)", "GND")]) ?? "") == "GND" && (f.filled("$${U9:VALUE}", []) ?? "") == "<Unresolved: U9:VALUE>"
     assert special("rev '.Layer_Name'", BOARD_WORDS) == "rev $${LAYER}"
 }

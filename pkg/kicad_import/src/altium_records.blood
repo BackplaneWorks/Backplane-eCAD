@@ -529,6 +529,23 @@ pub struct TextRecord {
     code_margin: kicad_plot.P, code: u64 = 0, code_inverted: bool = false, text: str = ""
 }
 
+/// Whether UTF-16 in `n` bytes has half of a pair without the other.
+fn broken_wide(d: [u8], from: u64, n: u64) -> bool {
+    let i = from
+    while i + 1 < from + n {
+        let high = d[i + 1] & 0xfc
+        i += 2
+        if high != 0xd8 && high != 0xdc { continue }
+        if high == 0xdc || i + 1 >= from + n || d[i + 1] & 0xfc != 0xdc { return true }
+        i += 2
+    }
+    false
+}
+
+test "halves of pairs" {
+    assert !broken_wide([0x41, 0, 0, 0, 0x3d, 0xd8, 0, 0xde], 0, 8) && broken_wide([0x41, 0, 0, 0, 0x0a, 0xdc], 0, 6) && broken_wide([0x41, 0, 0x3d, 0xd8], 0, 4) && broken_wide([0x3d, 0xd8, 0x41, 0], 0, 4)
+}
+
 fn read_text(mut r: Reader, words: Map<u64, str>) -> TextRecord fails { Broken } {
     let n = r.record(5, "Texts6")?
     let old = r.byte()
@@ -544,7 +561,10 @@ fn read_text(mut r: Reader, words: Map<u64, str>) -> TextRecord fails { Broken }
     t.comment = r.byte() != 0; t.designator = r.byte() != 0
     r.skip(1)
     t.font = r.byte(); t.bold = r.byte() != 0; t.italic = r.byte() != 0
+    // KiCad reads no name at all when what is left behind its end is no text.
+    let name = r.pos
     t.face = r.wide(64)
+    if !r.bad && broken_wide(r.d, name, 64) { t.face = "" }
     t.inverted = r.byte() != 0
     t.margin = r.unit()
     let word = r.uint(4)

@@ -214,7 +214,7 @@ fn EagleRules.widen(r: EagleRules, mut f: Foot) {
 
 /// An angle from above -180 up to 180.
 fn to_half(a: f64) -> f64 {
-    let v = a
+    let v = kicad_plot.folded(a)
     while v <= -180.0 { v += 360.0 }
     while v > 180.0 { v -= 360.0 }
     v

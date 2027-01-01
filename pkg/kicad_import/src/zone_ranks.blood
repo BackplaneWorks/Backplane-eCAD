@@ -116,6 +116,38 @@ fn sets_meet(a: kicad_plot.PolySet, b: kicad_plot.PolySet) -> bool {
     false
 }
 
+/// The triangles KiCad cuts an outline into, in which one that crosses itself may lose or gain room.
+fn triangles_of(s: kicad_plot.PolySet) -> Vec<[kicad_plot.P; 3]> {
+    let polys: Vec<Vec<Vec<pcbnew.geom.P>>> = []
+    for poly in s.polys {
+        let rings: Vec<Vec<pcbnew.geom.P>> = []
+        for way in poly { let ring: Vec<pcbnew.geom.P> = []; for p in way { ring.push(geom_of(p)) }; rings.push(ring) }
+        polys.push(rings)
+    }
+    let out: Vec<[kicad_plot.P; 3]> = []
+    for m in pcbnew.triangles.cut_set(polys).meshes {
+        let k: u64 = 0
+        while k + 2 < m.corners.len() {
+            out.push([plot_of(m.spots[m.corners[k]]), plot_of(m.spots[m.corners[k + 1]]), plot_of(m.spots[m.corners[k + 2]])])
+            k += 3
+        }
+    }
+    out
+}
+
+fn triangles_meet(a: [[kicad_plot.P; 3]], b: [[kicad_plot.P; 3]]) -> bool {
+    for s in a { for t in b {
+        for i in 0..3u64 { for j in 0..3u64 { if sides_meet(s[i], s[(i + 1) % 3], t[j], t[(j + 1) % 3]) { return true } } }
+        if way_holds([s[0], s[1], s[2]], t[0]) || way_holds([t[0], t[1], t[2]], s[0]) { return true }
+    } }
+    false
+}
+
+/// Whether KiCad finds that two outlines meet when one of them crosses itself.
+fn crossed_meet(a: kicad_plot.PolySet, b: kicad_plot.PolySet) -> bool {
+    set_holds(a, b.polys[0][0][0]) || set_holds(b, a.polys[0][0][0]) || triangles_meet(triangles_of(a), triangles_of(b))
+}
+
 fn surface(s: kicad_plot.PolySet) -> f64 {
     let sum = 0.0
     for poly in s.polys { for k in 0..poly.len() { let v = twice(poly[k]) / 2.0; if k == 0 { sum += v } else { sum -= v } } }
@@ -185,10 +217,10 @@ fn Board.rank_zones(mut b: Board) fails { Broken } {
     for x in 0..all.len() { for y in x + 1..all.len() {
         let (i, j) = (all[x], all[y])
         if b.zones[i].layers.both(b.zones[j].layers).both(ALL_COPPER).same(NO_LAYERS) || !boxes[i].meets(boxes[j]) { continue }
-        // KiCad cuts outlines into triangles to see whether they meet, and may find none in one that crosses itself.
-        if (wild[i] || wild[j]) && !set_holds(sets[i], sets[j].polys[0][0][0]) && !set_holds(sets[j], sets[i].polys[0][0][0]) && sets_meet(sets[i], sets[j]) { fail broken("") }
+        let odd = wild[i] || wild[j]
+        if odd && !crossed_meet(sets[i], sets[j]) { continue }
         if b.zones[i].net == b.zones[j].net {
-            if sets_meet(sets[i], sets[j]) { let (p, q) = (chief(mut up, i), chief(mut up, j)); up[q] = p }
+            if odd || sets_meet(sets[i], sets[j]) { let (p, q) = (chief(mut up, i), chief(mut up, j)); up[q] = p }
             continue
         }
         let .Some(r) = b.upper(i, j, sets[i], sets[j], spots) else { continue }

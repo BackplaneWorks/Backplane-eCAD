@@ -99,6 +99,29 @@ if SEED == 1:
         for k in range(1, 9): put(f'kind{k}-v{v}.lay', f.file(f.board([things(one, v, k) for _ in range(12)])))
         put(f'two-v{v}.lay6', f.file(*[f.board(**made(one, v, 4)) for _ in range(2 if v >= 3 else 1)])); put(f'empty-v{v}.lay', f.file(f.board([]))); put(f'bare-v{v}.lay', f.file(f.board([], (0, 0)))); put(f'none-v{v}.lay', f.file())
         put(f'words-v{v}.lay', f.file(f.board([dict(kind=k, text=t, x=700, y=900 + 90 * i, outer=100, inner=1, width=-133 if k == WORDS else 1, shape=0) for i, t in enumerate(TEXTS) for k in ((WORDS, TEXT) if v >= 3 else (WORDS,))])))
+    # Texts whose names KiCad fills in before it measures them, texts with a zero letter, places and turns that are no usual number.
+    said = ['${LAYER}', 'a ${REFERENCE} b', '${VALUE}', '${CURRENT_DATE}', '${nothing}', 'x${}y', '${FILENAME}|', '${TITLE}|${COMPANY}|', '${DNP}', '${A ${LAYER}}', '@{1+2}', '${open', '$LAYER', '${REFERENCE}${VALUE}', '${FOOTPRINT_NAME}|', '${PROJECTNAME}|', 'a\0b', '\0', 'ab\0', '\0ab', '${LAYER}\0x', b'\xcf\0\xeb', '${R7:VALUE}', '${r7:Datasheet}|', '${X9:VALUE}', '${NET_NAME(1)}|', '${NET_CLASS(1)}', '${PIN_NAME(1)}|', '${SHORT_NET_NAME(1)x}|', '${VCSHASH}', '${Reference}', '\\${LAYER}', '${COMMENT1}|', '${R7:DNP}|', '${VARIANT}|', '{slash}${LAYER}', '${R7:NET_NAME(9)}', '${R7:TITLE}|', '@{upper(\"${LAYER}\")}', '${R7:${Value}}']
+    odd = [float('inf'), float('-inf'), float('nan'), 1e30, -1e30, 1e-40, 3.4e36, 5e8]
+    turns = [1e5, -1e5, 725.0, 1e12, 1e17, 1e300, -1e300, float('inf'), float('nan'), 1e-300, -1e-20, 359.9999999, 720.0, -720.0]
+    for v in (4, 5, 6):
+        f = File(v)
+        for i, t in enumerate(said):
+            for own in (0, 1) if v >= 5 else (0,):
+                all = [dict(kind=PIN, x=500, y=500, outer=80, inner=40, owner=own, points=[])]
+                all += [dict(kind=TEXT, text=n, x=600, y=500 + 200 * s, outer=100, inner=1, width=1, shape=s, owner=own, shown=1) for s, n in ((1, 'R7'), (2, '4k7'))] * own
+                put(f'said{i}-{own}-v{v}.lay6', f.file(f.board(all + [dict(kind=TEXT, text=t, x=700, y=900, outer=100, inner=1, width=1, shape=0, owner=own, shown=1), dict(kind=WORDS, text=t, x=700, y=1900, width=-133, layer=2, owner=own, shown=1)])))
+    for v in (5, 6):
+        f = File(v)
+        for i, q in enumerate(odd):
+            for w in ('x', 'y', 'outer', 'inner'):
+                put(f'odd{i}-{w}-v{v}.lay6', f.file(f.board([{**dict(kind=k, x=900 + 100 * k, y=800, outer=120, inner=60, width=20, text='T', layer=1 + k % 3, points=[(100, 100), (900, 100), (900, 700)] if k in (PIN, POLY, PATH, LAND) else ()), w: q} for k in range(1, 9)])))
+            put(f'odd{i}-points-v{v}.lay6', f.file(f.board([dict(kind=k, x=900, y=800, outer=120, inner=60, width=20, layer=1, points=[(100, 100), (900, q), (900, 700), (q, 5)]) for k in (POLY, PATH, LAND)])))
+    f = File(6)
+    for i, a in enumerate(turns): put(f'turn{i}.lay6', f.file(f.board([dict(kind=TEXT, text='R1', x=500, y=600, outer=100, inner=1, width=1, shape=1, owner=1, shown=1, part=(a, 'P', 'N')), dict(kind=LINE, x=500, y=500, outer=900, inner=700, width=20, owner=1, layer=2), dict(kind=PIN, x=500, y=500, outer=80, inner=40, owner=1)])))
+    # Many corners in turned parts, a few of which lie close to the middle between two nanometres.
+    for i, (a, room) in enumerate((a, room) for a in (12.34, 77.7, 7.0, 359.1) for room in ((5000, 4000), (0, 0))):
+        far = lambda: round(one.uniform(100, 4000), 2)
+        put(f'corners{i}.lay6', f.file(f.board([dict(kind=TEXT, text='R1', x=500, y=600, outer=100, inner=1, width=1, shape=1, owner=1, shown=1, part=(a, 'P', 'N'))] + [dict(kind=k, width=20, layer=l, owner=1, keep=q, points=[(far(), far()) for _ in range(300)]) for k, l, q in ((POLY, 2, 0), (POLY, 4, 0), (PATH, 2, 0), (POLY, 1, 1))] + [dict(kind=PIN, x=far(), y=far(), outer=80, inner=40, owner=1, points=[]) for _ in range(400)] + [dict(kind=TEXT, text='t', x=far(), y=far(), outer=100, inner=1, width=1, shape=0, owner=1, shown=1) for _ in range(200)], room)))
     put('short.lay', b'\x06\x33\xaa'); put('v7.lay', b'\x07\x33\xaa\xff' + b'\0' * 9); put('other.lay6', b'hello there'); put('many.lay', b'\x06\x33\xaa\xff' + struct.pack('<I', 101)); put('nil.lay', b'')
 r = random.Random(SEED)
 for i in range(N): v = r.choice([1, 2, 3, 4, 5, 6, 6, 6]); f = File(v); put(f'made{v}-{SEED}-{i}.lay', f.file(f.board(**made(r, v, r.choice([3, 8, 20])))))

@@ -26,7 +26,7 @@ unit = lambda mil: round(mil * 10000)
 def text(layer, x, y, words, *, part=0xFFFF, wide=600, high=200, kind=2, code=0, margin=(0, 0), light=False, turn=0.0, mirror=False, name=False,
          face="Arial", just=3, bold=False, italic=False, frame=False):
     """A record of Texts6; `kind` 0 strokes, 1 an outline font, 2 a barcode; `just` 1 to 9 its place, down and then across. Lengths in mil."""
-    face = face.encode("utf-16le")[:64].ljust(64, b"\0")
+    face = face.encode("utf-16le", "surrogatepass")[:64].ljust(64, b"\0")
     b = struct.pack("<B6xH4x", layer, part) + struct.pack("<iiIH", unit(x), unit(y), unit(60), 1) + struct.pack("<dBI", turn, mirror, unit(8))
     b += struct.pack("<BBxBBB", 0, name, kind, bold, italic) + face + struct.pack("<BIIxxxxBIIBI", 0, 0, 0xFFFFFF, 0, unit(wide), unit(high), just, 0)
     b += bytes(8) + struct.pack("<iiIBBBB", unit(margin[0]), unit(margin[1]), 0, code, 0, light, kind) + face + struct.pack("<BI", 0, 0)
@@ -161,8 +161,10 @@ def drawn():
 
 
 WORDS = [".Foo", "a .Foo_Bar b", ".Revision", ".Title", ".Comment3", ".Comment", ".Variant", ".KiCad_Version", ".Print_Date", ".Layer_Name", ".Designator",
-         ".PCB_File_Name_No_Path", "'.Foo' on '.Layer_Name' '.Revision'x", "${X} ${LAYER} ${REFERENCE}"]
-FACES = ["No Such Font", "Courier New", "Wingdings", "Times New Roman", ".", "x" * 32, "Arial Narrow", "\u5b8b\u4f53", "Arial, Bold", ":bold", "-"]
+         ".PCB_File_Name_No_Path", "'.Foo' on '.Layer_Name' '.Revision'x", "${X} ${LAYER} ${REFERENCE}", ".VersionControl_RevNumber", "${VCSHASH}", "${PROJECTNAME}", "${A ${LAYER}}", "${R1:VALUE}|${R1:${LAYER}}",
+         "@{1+2}", "x${}y", "${NET_NAME(1)}|", "${FILEPATH}", "${open", "\\${LAYER}"]
+FACES = ["No Such Font", "Courier New", "Wingdings", "Times New Roman", ".", "x" * 32, "Arial Narrow", "\u5b8b\u4f53", "Arial, Bold", ":bold", "-", "", "KiCad Font", "KiCad Fonts", "Arial\0\udc0a",
+         "Arial\0ab\ud83d\ude00", "Arial\0\ud83dx"]
 
 
 def in_line(n):

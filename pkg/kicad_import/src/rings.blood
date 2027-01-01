@@ -25,7 +25,7 @@ fn apart(a: kicad_plot.P, b: kicad_plot.P) -> f64 { length(minus(a, b)) }
 
 /// An angle from 0 up to a whole turn.
 fn turned(a: f64) -> f64 {
-    let v = a
+    let v = kicad_plot.folded(a)
     while v < 0.0 { v += 360.0 }
     while v >= 360.0 { v -= 360.0 }
     v

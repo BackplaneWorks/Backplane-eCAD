@@ -529,6 +529,8 @@ pub struct Board {
     pub file: str = ""
     /// Texts only know their own footprint, as in a library.
     pub boardless: bool = false
+    /// The name of its project, when its file does not say it.
+    pub project_name: str = ""
     /// Read without a project, so its title block stands for what it says and no more.
     pub projectless: bool = false
     /// The time and what version control says, for the texts that ask. See `tell`.

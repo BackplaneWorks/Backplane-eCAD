@@ -384,15 +384,19 @@ fn FabBoard.read_layers(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
     row - head
 }
 
-/// A full table of layers. KiCad does not fill in all of what it makes from one, so such files are left to it.
+/// A full table of layers. KiCad takes neither the names nor the kinds of layers from one: named rows become a single layer
+/// without a name, the others get names of their own, and none is copper.
 fn FabBoard.read_full_layers(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
     let row = head + 2
     if row >= o.f.rows.len() { return 1 }
     let _ = o.unit(head + 1) ?? return 1
     let at = o.columns(head, ["LAYERSORT", "LAYERSUBCLASS", "LAYERARTWORK", "LAYERUSE", "LAYERCONDUCTOR", "LAYERDIELECTRICCONSTANT", "LAYERELECTRICALCONDUCTIVITY", "LAYERMATERIAL"])?
     while o.f.is_data(row) {
-        if o.whole_row(head, row) && o.f.at(row, at[7]) != "AIR" { fail broken("") }
+        let k = row
         row += 1
+        if !o.whole_row(head, k) || o.f.at(k, at[7]) == "AIR" { continue }
+        let name = if !o.f.at(k, at[1]).is_empty() { "" } else if o.f.at(k, at[4]) != "NO" { "In.Cu${o.f.at(k, at[0])}" } else { "Dielectric${o.f.at(k, at[0])}" }
+        if !o.layers.contains(name) { o.layers.insert(name, FabLayer {}) }
     }
     row - head
 }

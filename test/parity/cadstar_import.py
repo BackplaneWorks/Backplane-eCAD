@@ -2,7 +2,7 @@
 """pcb import of CADSTAR archives against KiCad: test/parity/cadstar_import.py BLOOD_CLI KICAD_CLI
 
 KiCad's own test boards, made ones for the things they do not have, and copies of all of them with a number or a word changed, a list lost or a list twice.
-KICAD_REF is KiCad's source, N the number of random and of changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once.
+KICAD_REF is KiCad's source, N the number of random and of changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once; SWEEP=1 adds a file for each single change to each kind of list.
 """
 import glob, math, os, random, re, shutil, subprocess, sys
 
@@ -225,6 +225,10 @@ for i in range(N):
             m = r.choice([m for m in re.finditer(r'\([A-Z]', s[20:end]) if span(s, 20 + m.start()) - m.start() < 1500]); a = 20 + m.start(); b = span(s, a); w = '' if what < .85 else s[a:b] * 2
             s = s[:a] + w + s[b:]; end += len(w) - (b - a)
     put(f'{k}-{SEED}-{i}', s)
+if os.environ.get('SWEEP'):
+    # Every kind of list lost, twice, without what is in it, and each of its words another one: some 1,500 files.
+    from list_sweep import changes
+    for k, s in changes({**own, **boards}, skip=('DISPLAY', 'DEFAULTS')): put('sweep-' + k, s)
 if not files: sys.exit('nothing to compare')
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if not bad: shutil.rmtree(T)

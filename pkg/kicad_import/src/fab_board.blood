@@ -84,7 +84,9 @@ fn FabBoard.draw(mut o: FabBoard, q: FabItem, layer: i64) {
             let (w, half) = if q.lying { (q.b.y, pt((q.b.x - q.b.y) / 2, 0)) } else { (q.b.x, pt(0, (q.b.y - q.b.x) / 2)) }
             let s = line(minus(q.a, half), plus(q.a, half), w, layer).area(5000)
             d.form = Form.Poly
-            d.rings = if s.polys.is_empty() { [] } else { [ring_of(s.polys[0][0])] }
+            // KiCad saves nothing for an oblong without a width.
+            if s.polys.is_empty() { return }
+            d.rings = [ring_of(s.polys[0][0])]
         }
     }
     o.b.drawn.push(d)

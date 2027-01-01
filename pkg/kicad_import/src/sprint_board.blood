@@ -23,13 +23,15 @@ fn Extent.middle(e: Extent) -> kicad_plot.P { pt(e.low.x + (e.high.x - e.low.x) 
 @derive(Copy)
 struct Held { kind: u64, index: u64 }
 
-/// `rooms` are what the parts take up before they are moved. `edges` are the runs of the board's outline.
+/// `rooms` are what the parts take up before they are moved, and `late` the texts that still go into them: what they say is known last. `edges` are the runs of the board's outline.
 struct SprintBoard {
-    b: Board, version: u64, planes: [bool; 7], net: u64 = 0, font: kicad_plot.Font, rooms: Vec<Extent> = [], owners: Map<u64, u64>
+    b: Board, version: u64, planes: [bool; 7], net: u64 = 0, pens: Pens, rooms: Vec<Extent> = [], late: Vec<(u64, Words)> = [], owners: Map<u64, u64>
     edges: Vec<Vec<kicad_plot.P>> = [], sets: Map<u64, Vec<Held>>, met: Set<(u64, u64, u64)>, inner: u64 = 0
 }
 
 fn SprintBoard.size(o: SprintBoard, v: f64) -> i64 {
+    // What is no number is 0 for KiCad.
+    if v != v { return 0 }
     let nm = v * (if o.version >= 6 { 100.0 } else { 10000.0 })
     nearest(std.f64.max(-500000000.0, std.f64.min(nm, 500000000.0)))
 }
@@ -86,7 +88,6 @@ fn SprintBoard.owner(mut o: SprintBoard, t: SprintThing) -> Option<u64> fails { 
     let named = t.kind == S_TEXT && t.said
     let f = sprint_foot(if named { t.text.clone() } else { "U${t.owner}" }, 0.0)
     if t.kind == S_TEXT { if t.part is .Some(p) {
-        if !(p.angle > -100000.0 && p.angle < 100000.0) { fail broken("") }
         let note = if p.noted { p.note.clone() } else if t.marked { t.mark.clone() } else { "" }
         f = sprint_foot(f.reference.text, to_half(p.angle))
         if p.noted { f.more[1].1.text = p.note.clone() }
@@ -358,16 +359,20 @@ fn Foot.turn_words(f: Foot, mut w: Words, about: kicad_plot.P, angle: f64, part:
     w.angle = if part { turned(to - f.angle + f.angle) } else { to }
 }
 
-/// What a text would say with the values of its names is KiCad's to find.
 /// What a processor makes of a real number as a whole one of 32 bits: the least there is, when it is too large.
 fn in_32_bits(v: f64) -> i64 { if v > -2147483649.0 && v < 2147483648.0 { v.to_i64() } else { -2147483648 } }
 
-fn has_names(s: str) -> bool { s.contains("$${") || s.contains("@{") }
+/// A text as it is measured, with the values of the names in it.
+fn SprintBoard.told(o: SprintBoard, w: Words, owner: Option<u64>) -> kicad_plot.Label fails { Broken } {
+    let out = w.label(w.at)
+    out.text = o.pens.filled(out.text, o.b.answers(out.text, owner, w.layer)) ?? fail broken("")
+    out
+}
 
 fn SprintBoard.text(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) fails { Broken } {
     let layer = o.layer(t.layer)
     if layer == EDGE { return }
-    let part = owner is .Some(_)
+    let part = owner.is_some()
     let i = owner ?? 0
     // Of a part's texts one is its name and one its value.
     let field = if part && t.kind == S_TEXT && t.shape <= 2 { t.shape } else { 0 }
@@ -396,9 +401,11 @@ fn SprintBoard.text(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) fail
     let at = o.spot(t.x, t.y)
     let middle = pt(0, 0)
     if t.drawn { if t.middle is .Some(m) { middle = o.spot(m.0, m.1) } } else {
-        if has_names(shown_words(w.text)) { fail broken("") }
+        if field == 1 { o.b.foots[i].reference.text = w.text.clone() } else if field == 2 { o.b.foots[i].value.text = w.text.clone() }
+        let label = o.told(w, owner)?
         if part { at = f.outside(f.seen_from(at)) }
-        let box = o.font.text_box(w.label(at), kicad_plot.text_pen(w.pen, w.wide, w.high, false, 0), true)
+        label.at = at
+        let box = o.pens.font.text_box(label, kicad_plot.text_pen(w.pen, w.wide, w.high, false, 0), true)
         let e = NO_EXTENT
         for p in [pt(box.x, box.y), pt(box.x + box.w, box.y), pt(box.x + box.w, box.y + box.h), pt(box.x, box.y + box.h)] { e.take(if w.angle == 0.0 { p } else { kicad_plot.spin_about(p, at, w.angle) }) }
         middle = e.middle()
@@ -412,19 +419,20 @@ fn SprintBoard.text(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) fail
     if !part { o.join(t, Held { kind: 4, index: o.b.words.len() }); o.b.words.push(w); return }
     if field == 1 { o.b.foots[i].reference = w; o.join(t, Held { kind: 8, index: 2 * i }); return }
     if field == 2 { o.b.foots[i].value = w; o.join(t, Held { kind: 8, index: 2 * i + 1 }); return }
-    o.word_room(i, f, w)?
+    o.late.push((i, w.clone()))
     o.b.foots[i].texts.push(w)
     let h = o.within()
     o.join(t, h)
 }
 
 /// Adds the box around a part's text to what the part takes up.
-fn SprintBoard.word_room(mut o: SprintBoard, i: u64, f: Foot, w: Words) fails { Broken } {
-    if has_names(shown_words(w.text)) { fail broken("") }
-    let at = f.outside(w.at)
+fn SprintBoard.word_room(mut o: SprintBoard, i: u64, w: Words) fails { Broken } {
+    let label = o.told(w, .Some(i))?
+    let at = o.b.foots[i].outside(w.at)
+    label.at = at
     let pen = kicad_plot.text_pen(w.pen, w.wide, w.high, false, 0)
     let all = kicad_plot.PolySet.new()
-    for s in o.font.strokes(w.label(at), w.pen) { all.oval(s.a, s.b, pen, SPRINT_ERROR, 0, true) }
+    for s in o.pens.font.strokes(label, w.pen) { all.oval(s.a, s.b, pen, SPRINT_ERROR, 0, true) }
     if !all.polys.is_empty() { all = all.simplified().grown(SPRINT_ERROR, kicad_plot.Corners.Round, SPRINT_ERROR) }
     let box = all.hull(at, w.angle, 0)
     // KiCad has a text without strokes at the board's zero.
@@ -538,9 +546,9 @@ fn SprintBoard.gather(mut o: SprintBoard, ids: [u64]) {
 }
 
 /// The first board in a file of Sprint Layout. An empty reason leaves the file to KiCad.
-pub fn read_sprint(move d: Vec<u8>) -> Board fails { Broken } {
+pub fn read_sprint(move d: Vec<u8>, move pens: Pens) -> Board fails { Broken } {
     let (version, s) = read_sprint_file(move d)?
-    let o = SprintBoard { b: Board.new(), version, planes: s.planes, font: kicad_plot.Font.new(), owners: Map.new(), sets: Map.new(), met: Set.new() }
+    let o = SprintBoard { b: Board.new(), version, planes: s.planes, pens, owners: Map.new(), sets: Map.new(), met: Set.new() }
     o.b.thick = 1600000
     o.b.pro.omit_meta_filename = true
     o.b.copper = if s.inside || s.things.any({ t => t.layer == 5 || t.layer == 6 }) { 4 } else { 2 }
@@ -564,6 +572,8 @@ pub fn read_sprint(move d: Vec<u8>) -> Board fails { Broken } {
     for t in s.things { for g in t.groups { if !seen.contains(g) { seen.insert(g); ids.push(g) } } }
     ids.sort()
     o.gather(ids)
+    let late = o.late.clone()
+    for (i, w) in late { o.word_room(i, w)? }
     for i in 0..o.b.foots.len() { o.b.foots[i].anchor(o.rooms[i]) }
     let first = o.b.drawn.len()
     o.outline(s)
@@ -576,7 +586,7 @@ pub fn read_sprint(move d: Vec<u8>) -> Board fails { Broken } {
         for i in 0..o.b.zones.len() { for r in 0..o.b.zones[i].rings.len() { o.b.zones[i].rings[r].shift(by) } }
         for i in 0..o.b.drawn.len() { o.b.drawn[i].shift(by) }
         for i in 0..o.b.words.len() { o.b.words[i].at = plus(o.b.words[i].at, by) }
-    }
+    } else { for i in 0..o.b.foots.len() { o.b.foots[i].at_rest = true } }
     let b = o.b.clone()
     b.enabled = b.enabled.either(layers_of(copper_of(b.copper)))
     b.name_layers()
@@ -588,6 +598,8 @@ fn put_wholes(mut d: Vec<u8>, all: [i64], zeros: u64) {
     for v in all { let u = v & 0xffffffff; for k in [0i64, 8, 16, 24] { d.push(((u >> k) & 0xff).to_u8()) } }
     for _ in 0..zeros { d.push(0) }
 }
+
+fn plain_pens() -> Pens { Pens { font: kicad_plot.Font.new(), places: kicad_plot.FontPlaces {} } }
 
 test "a small Sprint Layout board" {
     // Version 4 has whole numbers of a hundredth of a millimetre. Each thing has its kind, x, y, outer, inner, width, layer and group.
@@ -612,19 +624,19 @@ test "a small Sprint Layout board" {
     put_wholes(mut d, [0], 4 + 3 * 101 + 4)
     assert is_sprint(d)
     let short = d[..200].to_vec()
-    let b = read_sprint(d) catch { _ => Board.new() }
+    let b = read_sprint(d, plain_pens()) catch { _ => Board.new() }
     // The outline is a triangle, whose middle comes to the page's; a group has both tracks.
     assert b.foots.len() == 1 && b.foots[0].pads.len() == 1 && b.foots[0].pads[0].lands[0].size.x == 1600000 && alike(b.foots[0].at, pt(148501100, 105003600))
     assert b.pro.omit_meta_filename
     assert b.clusters.len() == 1 && b.clusters[0].members.len() == 2 && b.drawn.any({ q => q.layer == EDGE })
     let why = ""
-    let _ = read_sprint(short) catch { Broken { what } => { why = what.clone(); Board.new() } }
+    let _ = read_sprint(short, plain_pens()) catch { Broken { what } => { why = what.clone(); Board.new() } }
     assert why == "Unexpected end of Sprint Layout file"
 }
 
 test "words and numbers of Sprint Layout" {
     assert shown_words("a{slash}b") == "a/b" && shown_words("plain") == "plain"
     assert to_small(0.1) == 0.10000000149011612 && to_small(-3.0) == -3.0
-    assert (small_real(0x40490fdb) ?? 0.0) == 3.1415927410125732 && small_real(0x7f800000) is .None
+    assert small_real(0x40490fdb) == 3.1415927410125732 && !std.f64.is_finite(small_real(0x7f800000)) && small_real(0x7fc00000) != small_real(0x7fc00000)
     assert (sprint_words([0xcf, 0xf0]) catch { _ => "" }) == "Пр" && (sprint_words([0x4b, 0xf6]) catch { _ => "" }) == "Kö"
 }

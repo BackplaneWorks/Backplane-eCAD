@@ -68,6 +68,9 @@ pub fn name_file(mut b: Board, path: str) {
     }
 }
 
+/// Gives the board a project whose name is not that of its file. Call before name_file.
+pub fn name_project(mut b: Board, name: str) { b.project_name = name.clone() }
+
 /// Tells the board the time and what version control answered, and draws the texts that ask for either again.
 pub fn tell(mut b: Board, w: kicad_doc.text_math.World) {
     b.world = w.clone()
@@ -223,6 +226,7 @@ priv fn of_board(b: Board, key: str, level: u64) -> Option<str> {
         let leaf = b.file[from..b.file.len()].clone()
         if key == "FILENAME" { return .Some(leaf) }
         if key == "FILEPATH" { return .Some(b.file.clone()) }
+        if key == "PROJECTNAME" && !b.project_name.is_empty() { return .Some(b.project_name.clone()) }
         if key == "PROJECTNAME" { return .Some(if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf }) }
     }
     if key == "VARIANT" { return .Some(b.variant.clone()) }

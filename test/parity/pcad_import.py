@@ -2,7 +2,7 @@
 """pcb import of P-CAD boards against KiCad: test/parity/pcad_import.py BLOOD_CLI KICAD_CLI
 
 KiCad's own test board, made ones for the things it does not have, and copies of all of them with a word changed, a line lost or a line twice.
-KICAD_REF is KiCad's source, N the number of random and of changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once.
+KICAD_REF is KiCad's source, N the number of random and of changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once; SWEEP=1 adds a file for each single change to each kind of list.
 """
 import glob, os, random, re, shutil, subprocess, sys
 
@@ -117,6 +117,10 @@ for i in range(N):
         else:
             w = re.split(r'(\s+|(?=\))|(?<=\())', l[n]); m = r.randrange(len(w)); w[m] = r.choice(WORDS); l[n] = ''.join(w)
     put(f'{k}-{SEED}-{i}', '\n'.join(l))
+if os.environ.get('SWEEP'):
+    # Every kind of list lost, twice, without what is in it, and each of its words another one.
+    from list_sweep import changes
+    for k, s in changes({**own, **boards}): put('sweep-' + k, s)
 if not files: sys.exit('nothing to compare')
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if SEED == 1 and not ONLY:
