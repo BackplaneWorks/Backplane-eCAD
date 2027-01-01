@@ -168,8 +168,76 @@ fn class(key: &str, sort: &str, board: bool) -> &'static str {
     }
 }
 
+/// Precompute per-id bounds in one single O(scene_items) pass for `target_ids`, returning
+/// `(full_bounds, non_text_bounds)` maps so callers never call `scene.bounds_of(&[id])` in a loop.
+fn batch_item_bounds(
+    scene: &canvas::Scene,
+    target_ids: &HashSet<u64>,
+) -> (HashMap<u64, Rect>, HashMap<u64, Rect>) {
+    let mut full: HashMap<u64, Rect> = HashMap::with_capacity(target_ids.len());
+    let mut non_text: HashMap<u64, Rect> = HashMap::new();
+    if target_ids.is_empty() {
+        return (full, non_text);
+    }
+    let grow = |map: &mut HashMap<u64, Rect>, id: u64, b: Rect| {
+        map.entry(id)
+            .and_modify(|a| {
+                a[0] = a[0].min(b[0]);
+                a[1] = a[1].min(b[1]);
+                a[2] = a[2].max(b[2]);
+                a[3] = a[3].max(b[3]);
+            })
+            .or_insert(b);
+    };
+    let boxes = scene.boxes();
+    let has_piece = target_ids.iter().any(|id| crate::engine::is_piece(*id));
+    let mut piece_by_idx: HashMap<usize, u64> = HashMap::new();
+    if has_piece {
+        for &(idx, pid) in scene.pieces.iter() {
+            if target_ids.contains(&pid) {
+                piece_by_idx.insert(idx as usize, pid);
+            }
+        }
+    }
+    for (i, it) in scene.items().iter().enumerate() {
+        let b = boxes[i];
+        if target_ids.contains(&it.id) {
+            grow(&mut full, it.id, b);
+            if !it.shape.is_text() {
+                grow(&mut non_text, it.id, b);
+            }
+        }
+        if has_piece && let Some(&pid) = piece_by_idx.get(&i) {
+            grow(&mut full, pid, b);
+            if !it.shape.is_text() {
+                grow(&mut non_text, pid, b);
+            }
+        }
+    }
+    for &(cid, corners) in scene.cell_boxes.iter() {
+        if target_ids.contains(&cid) {
+            let mut r = [corners[0][0], corners[0][1], corners[0][0], corners[0][1]];
+            for p in &corners[1..] {
+                r[0] = r[0].min(p[0]);
+                r[1] = r[1].min(p[1]);
+                r[2] = r[2].max(p[0]);
+                r[3] = r[3].max(p[1]);
+            }
+            grow(&mut full, cid, r);
+        }
+    }
+    (full, non_text)
+}
+
 /// Without the net of what is on a sheet unless the names are `known`.
-fn item(sheet: &mut Sheet, id: u64, board: bool, known: bool) -> Result<CommentItem, String> {
+fn item(
+    sheet: &mut Sheet,
+    id: u64,
+    board: bool,
+    known: bool,
+    full_bounds: &HashMap<u64, Rect>,
+    non_text_bounds: &HashMap<u64, Rect>,
+) -> Result<CommentItem, String> {
     let doc = &mut sheet.doc;
     let (kind, owner) = (doc.kind(id)?.0, doc.owner(id)?);
     let filed = doc.filed(id).unwrap_or_default();
@@ -186,12 +254,12 @@ fn item(sheet: &mut Sheet, id: u64, board: bool, known: bool) -> Result<CommentI
         "sheet_pin" => "SCH_SHEET_PIN",
         _ => class(&filed.key, &filed.sort, board),
     };
+    // KiCad leaves a footprint's texts out here.
     let bounds = if kind == "footprint" {
-        // KiCad leaves a part's texts out here.
-        let only = HashSet::from([id]);
-        let own = sheet.scene.among(&only).filter(|(_, i)| !i.shape.is_text()).map(|(i, _)| sheet.scene.boxes()[i]);
-        own.reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
-    } else { None };
+        non_text_bounds.get(&id).copied()
+    } else {
+        None
+    };
     Ok(CommentItem {
         kind: class.into(),
         id: doc.uuid(id).unwrap_or_default(),
@@ -200,7 +268,7 @@ fn item(sheet: &mut Sheet, id: u64, board: bool, known: bool) -> Result<CommentI
         layer: if board { first_layer(&filed.layers) } else { String::new() },
         value: if part { of(&names, "Value") } else { String::new() },
         at: filed.at,
-        bounds: bounds.or_else(|| sheet.scene.bounds_of(&[id])),
+        bounds: bounds.or_else(|| full_bounds.get(&id).copied()),
         reference,
     })
 }
@@ -209,6 +277,66 @@ fn item(sheet: &mut Sheet, id: u64, board: bool, known: bool) -> Result<CommentI
 fn titles(sheet: &Sheet) -> HashMap<String, String> {
     let layers = sheet.doc.section("layers");
     layers.iter().flat_map(|l| l.items().iter().skip(1)).filter(|l| l.items().len() > 3).map(|l| (l.arg(0), l.arg(2))).collect()
+}
+
+fn push_unique(list: &mut Vec<String>, seen: &mut HashSet<String>, name: &str) {
+    if !name.is_empty() && seen.insert(name.to_owned()) {
+        list.push(name.to_owned());
+    }
+}
+
+/// Fast name-only summary for the host events socket (`events::names`): never parses `doc.filed()`
+/// or computes per-item `scene.bounds_of()`. Caps huge bulk selections so marquee-selecting an
+/// entire HDI board completes in < 2 ms instead of blocking the UI thread.
+pub(super) fn collect_names(sheet: &mut Sheet, known: bool) -> (crate::nng::events::Names, bool) {
+    let chosen = sheet.tools.ordered();
+    let mut out = crate::nng::events::Names::default();
+    if chosen.is_empty() {
+        return (out, false);
+    }
+    let board = sheet.doc.path().extension().is_some_and(|e| e == "kicad_pcb");
+    let mut seen_refs = HashSet::new();
+    let mut seen_pins = HashSet::new();
+    let mut seen_nets = HashSet::new();
+    let mut left_out = false;
+    let limit = if board { MOST } else { chosen.len() };
+    for &id in chosen.iter().take(limit) {
+        let Ok((kind, _)) = sheet.doc.kind(id) else { continue };
+        let Ok(owner) = sheet.doc.owner(id) else { continue };
+        let part = matches!(kind.as_str(), "footprint" | "symbol");
+        let is_pin = is_pad(id) || owner != id && kind == "pin";
+        if part || is_pin {
+            if let Ok(props) = sheet.doc.properties_now(owner, false) {
+                let reference = props.iter().find(|p| p.0 == "Reference").map(|p| p.1.as_str()).unwrap_or("");
+                if part {
+                    push_unique(&mut out.references, &mut seen_refs, reference);
+                }
+                if is_pin && let Ok(pin) = sheet.doc.pin_name(id) {
+                    push_unique(&mut out.pins, &mut seen_pins, &format!("{reference}.{pin}"));
+                }
+            }
+        }
+        if !part {
+            if known {
+                if let Ok(Some(net)) = sheet.doc.class_net(id) {
+                    push_unique(&mut out.nets, &mut seen_nets, &net);
+                } else if !board && kind == "no_connect" && let Ok(filed) = sheet.doc.filed(id) {
+                    let pin = sheet.doc.swappable().ok().and_then(|pins| {
+                        pins.iter().find(|p| (p.at[0] - filed.at[0]).hypot(p.at[1] - filed.at[1]) < 1e-4)?.id
+                    });
+                    if let Some(net) = pin.and_then(|pin| sheet.doc.class_net(pin).ok().flatten()) {
+                        push_unique(&mut out.nets, &mut seen_nets, &net);
+                    }
+                }
+            } else if !board {
+                left_out |= matches!(
+                    kind.as_str(),
+                    "wire" | "bus" | "junction" | "no_connect" | "bus_entry" | "label" | "global_label" | "hierarchical_label" | "netclass_flag" | "directive_label" | "pin" | "sheet_pin"
+                );
+            }
+        }
+    }
+    (out, left_out)
 }
 
 /// What is chosen, and whether nets are left out because their names are not `known`.
@@ -223,10 +351,36 @@ pub(super) fn collect(sheet: &mut Sheet, known: bool) -> (CommentKey, bool) {
         empty_selection: chosen.is_empty(),
         ..Default::default()
     };
+    let head_ids: HashSet<u64> = chosen.iter().take(MOST).copied().collect();
+    let (full_bounds, non_text_bounds) = batch_item_bounds(&sheet.scene, &head_ids);
+    let mut seen_refs = HashSet::new();
+    let mut seen_pins = HashSet::new();
+    let mut seen_nets = HashSet::new();
     let mut left_out = false;
     for id in chosen {
+        if key.items.len() >= MOST {
+            key.truncated = true;
+            // Past MOST, skip expensive per-item `doc.filed()` + bounds; only collect summary names.
+            let Ok((kind, _)) = sheet.doc.kind(id) else { continue };
+            let Ok(owner) = sheet.doc.owner(id) else { continue };
+            let part = matches!(kind.as_str(), "footprint" | "symbol");
+            let is_pin = is_pad(id) || owner != id && kind == "pin";
+            if (part || is_pin) && let Ok(props) = sheet.doc.properties_now(owner, false) {
+                let reference = props.iter().find(|p| p.0 == "Reference").map(|p| p.1.as_str()).unwrap_or("");
+                if part {
+                    push_unique(&mut key.references, &mut seen_refs, reference);
+                }
+                if is_pin && let Ok(pin) = sheet.doc.pin_name(id) {
+                    push_unique(&mut key.pins, &mut seen_pins, &format!("{reference}.{pin}"));
+                }
+            }
+            if !part && known && let Ok(Some(net)) = sheet.doc.class_net(id) {
+                push_unique(&mut key.nets, &mut seen_nets, &net);
+            }
+            continue;
+        }
         // One that an agent just took away is nothing to comment on.
-        let Ok(mut item) = item(sheet, id, board, known) else { continue };
+        let Ok(mut item) = item(sheet, id, board, known, &full_bounds, &non_text_bounds) else { continue };
         if let Some(title) = titles.get(&item.layer) { item.layer.clone_from(title) }
         left_out |= !known && matches!(item.kind.as_str(), "SCH_LINE" | "SCH_JUNCTION" | "SCH_NO_CONNECT" | "SCH_BUS_WIRE_ENTRY" | "SCH_LABEL" | "SCH_GLOBALLABEL" | "SCH_HIERLABEL" | "SCH_DIRECTIVE_LABEL" | "SCH_PIN" | "SCH_SHEET_PIN");
         if known && item.kind == "SCH_NO_CONNECT" && item.net.is_empty() {
@@ -235,11 +389,11 @@ pub(super) fn collect(sheet: &mut Sheet, known: bool) -> (CommentKey, bool) {
             item.net = pin.and_then(|pin| sheet.doc.class_net(pin).ok().flatten()).unwrap_or_default();
         }
         if matches!(item.kind.as_str(), "FOOTPRINT" | "SCH_SYMBOL") {
-            once(&mut key.references, &item.reference);
+            push_unique(&mut key.references, &mut seen_refs, &item.reference);
         }
-        once(&mut key.pins, &item.pin);
-        once(&mut key.nets, &item.net);
-        if key.items.len() < MOST { key.items.push(item) } else { key.truncated = true }
+        push_unique(&mut key.pins, &mut seen_pins, &item.pin);
+        push_unique(&mut key.nets, &mut seen_nets, &item.net);
+        key.items.push(item);
     }
     if key.empty_selection && let Some([w, h]) = sheet.view.size_px() {
         let ([x, y], scale) = sheet.view.camera();

@@ -18,8 +18,7 @@ pub(super) fn told_on(mode: EditorMode, sheet: &Sheet, sheets: &HierarchyNavStat
 
 /// The names in what is chosen, each once.
 fn names(sheet: &mut Sheet, known: bool) -> (Names, bool) {
-    let (key, left_out) = comment::collect(sheet, known);
-    (Names { references: key.references, nets: key.nets, pins: key.pins }, left_out)
+    comment::collect_names(sheet, known)
 }
 
 impl KicadBloodPane {

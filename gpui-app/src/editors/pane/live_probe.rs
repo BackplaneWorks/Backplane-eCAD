@@ -116,6 +116,11 @@ impl ProbeEvent {
         self.nets.clear();
         let mut seen = HashSet::new();
         let ids = if self.hover.is_some() { self.hover.as_slice() } else { &self.selection };
+        // Cross-probing tens of thousands of marquee-selected items into another view is meaningless
+        // and would run thousands of per-item S-expr property lookups on the UI thread.
+        if self.hover.is_none() && ids.len() > 256 {
+            return false;
+        }
         for &id in ids {
             let Ok(owner) = doc.owner(id) else { continue };
             if is_pad(id) || (owner != id && doc.kind(id).is_ok_and(|k| k.0 == "pin")) {

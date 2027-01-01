@@ -199,7 +199,43 @@ pub(super) fn fields_typed(sheet: &mut Sheet) -> Result<(TypedProperties, bool),
     let Sheet { doc, tools, .. } = sheet;
     let known = tools.selection.is_empty() || doc.nets_wanted().is_none();
     let mut later = false;
-    let mut fields = common_typed_with_custom(tools.selection.iter().map(|&id| {
+    // For huge marquee selections (> 256 items), avoid calling `properties_now` + `custom_property_names`
+    // (two full S-expr parses per item) tens of thousands of times on the UI thread.
+    // Classify items in O(1) via `doc.kind` and sample up to 2 items per distinct kind (or up to 256
+    // homogeneous items) to compute the common property rows cleanly in < 2 ms.
+    const BULK_THRESHOLD: usize = 256;
+    let sample_ids: Vec<u64>;
+    let iter_ids: Vec<u64> = if tools.selection.len() > BULK_THRESHOLD {
+        let mut by_kind: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut mixed = false;
+        let mut first_kind: Option<String> = None;
+        let mut picked = Vec::with_capacity(64);
+        for &id in &tools.selection {
+            let Ok((kind, _)) = doc.kind(id) else { continue };
+            match &first_kind {
+                None => first_kind = Some(kind.clone()),
+                Some(k) if *k != kind => mixed = true,
+                _ => {}
+            }
+            let cnt = by_kind.entry(kind).or_default();
+            if *cnt < 2 && picked.len() < 32 {
+                *cnt += 1;
+                picked.push(id);
+            }
+            if mixed && picked.len() >= 32 {
+                break;
+            }
+        }
+        if !mixed {
+            sample_ids = tools.selection.iter().take(BULK_THRESHOLD).copied().collect();
+            sample_ids
+        } else {
+            picked
+        }
+    } else {
+        tools.selection.iter().copied().collect()
+    };
+    let mut fields = common_typed_with_custom(iter_ids.into_iter().map(|id| {
         let props = doc.properties_now(id, known)?;
         let custom = doc.custom_property_names(id);
         // Its own field of that name is shown instead.

@@ -21053,11 +21053,26 @@ mod editor_for_tests {
         let t_pub_sel = std::time::Instant::now();
         let _ = sheet.publish();
         let d_pub_sel = t_pub_sel.elapsed();
+        let t_props = std::time::Instant::now();
+        let _ = several::fields_typed(&mut sheet);
+        let d_props = t_props.elapsed();
+        let t_names = std::time::Instant::now();
+        let (ev_names, _) = comment::collect_names(&mut sheet, true);
+        let d_names = t_names.elapsed();
+        let t_comm = std::time::Instant::now();
+        let (ck, _) = comment::collect(&mut sheet, true);
+        let d_comm = t_comm.elapsed();
         eprintln!(
-            "2. SELECTED FRAME: show_tools={:.1}ms overlays={:.1}ms ({sel_paths}p, {sel_verts}v) publish={:.1}ms",
+            "2. SELECTED FRAME: show_tools={:.1}ms overlays={:.1}ms ({sel_paths}p, {sel_verts}v) publish={:.1}ms props={:.1}ms event_names={:.1}ms (r={} n={}) comment_collect={:.1}ms (items={})",
             d_show_sel.as_secs_f64() * 1000.0,
             d_over_sel.as_secs_f64() * 1000.0,
             d_pub_sel.as_secs_f64() * 1000.0,
+            d_props.as_secs_f64() * 1000.0,
+            d_names.as_secs_f64() * 1000.0,
+            ev_names.references.len(),
+            ev_names.nets.len(),
+            d_comm.as_secs_f64() * 1000.0,
+            ck.items.len(),
         );
 
         // 3. Start Move (M) on entire selection and move mouse by (5.0, 2.0) mm
