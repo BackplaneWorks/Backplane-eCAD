@@ -38,7 +38,8 @@ fn library(mut b: kicad_import.Board, board: str, source: str, kept: [kicad_impo
         if end > 0 { end -= 1 }
         // KiCad keeps the table as it was beside the new one.
         if !table.is_empty() { kicad_cli.paths.save_bytes("$here.bak", std.bytes.of_str(table)) catch { _ => {} } }
-        kicad_cli.paths.save_bytes(here, std.bytes.of_str("${rows[0..end]}\t$row\n)\n")) catch { _ => { wrong = "Error saving project footprint library table; imported footprints left unresolved." } }
+        let kept_rows = rows[0..end].clone().replace("\r\n", "\n")
+        kicad_cli.paths.save_bytes(here, std.bytes.of_str(kicad_cli.paths.text_mode("$kept_rows\t$row\n)\n"))) catch { _ => { wrong = "Error saving project footprint library table; imported footprints left unresolved." } }
     }
     let out: Vec<kicad_import.Note> = []
     for n in notes { if n.weight == 0 || wrong.is_empty() { out.push(n.clone()) } }
@@ -61,7 +62,7 @@ fn cleared(home: str) -> bool needs { std.sys.Fs } {
 /// Writes a file of a library that is not in its place yet, without waiting for the disk: another import makes it again.
 fn written(path: str, text: str) -> bool needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path, .Truncate) catch { _ => return false }
-    let whole = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text))).is_ok()
+    let whole = (try std.sys.Fs.write_all(fd, std.bytes.of_str(kicad_cli.paths.text_mode(text)))).is_ok()
     (try std.sys.Fs.close(move fd)).is_ok() && whole
 }
 

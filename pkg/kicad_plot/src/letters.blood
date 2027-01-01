@@ -66,7 +66,8 @@ pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces, p
 pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places: FontPlaces, path: str = "", world: Option<kicad_doc.text_math.World> = .None, defines: Vec<(str, str)> = [], hidden: bool = false, alone: bool = false, asks: str = "", anew: bool = false, bars: bool = true) -> Option<str> needs { std.sys.Fs } {
     // Most boards have no such text, and saved ones have the letters of each.
     let faces = count_of(text, "(face ")
-    if faces == 0 { return .None }
+    // KiCad's own pen font has no outlines to save, and reading a board draws every line of every text.
+    if faces == count_of(text, "(face \"$STROKE_NAME\"") { return .None }
     if !anew && count_of(text, "(render_cache ") >= faces && !text.contains("_text_box ") && !text.contains("(table_cell") { return .None }
     let b = pcbnew.board.parse_variant(text, variant) catch { _ => return .None }
     if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => return .None } }

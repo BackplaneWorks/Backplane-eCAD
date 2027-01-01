@@ -7,24 +7,26 @@ fn leg_name(s: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..s.len() {
         let c = s.byte(i)
-        match c { '\\' | '/' | ':' | '"' | '<' | '>' | '|' | '*' | '?' => { out.push_byte('%'); out.push_str("0123456789abcdef"[(c >> 4).to_u64()..(c >> 4).to_u64() + 1]); out.push_str("0123456789abcdef"[(c & 15).to_u64()..(c & 15).to_u64() + 1]) }, _ => out.push_byte(c) }
+        match c { '\t' => out.push_byte('_'), '\\' | '/' | ':' | '"' | '<' | '>' | '|' | '*' | '?' => { out.push_byte('%'); out.push_str("0123456789abcdef"[(c >> 4).to_u64()..(c >> 4).to_u64() + 1]); out.push_str("0123456789abcdef"[(c & 15).to_u64()..(c & 15).to_u64() + 1]) }, _ => out.push_byte(c) }
     }
     (move out).into_str_lossy()
 }
 
 /// An angle over minus and up to half a turn.
 fn leg_turn(a: f64) -> f64 {
-    let v = a
+    let v = kicad_plot.folded(a)
     while v <= -180.0 { v += 360.0 }
     while v > 180.0 { v -= 360.0 }
     v
 }
 
 fn Leg.part(mut g: Leg) fails { Broken } {
-    let name = std.text.from_utf8_slice(g.t.purged(7)?) ?? fail broken("")
-    for i in 0..name.len() { if name.byte(i) < 32 { fail broken("") } }
+    // KiCad has no name from one that is no text.
+    let name = std.text.from_utf8_slice(g.t.purged(7)) ?? ""
     let f = Foot { lib: "", name: leg_name(name), back: false, at: pt(0, 0), angle: 0.0, reference: plain_words("", F_SILK, pt(0, 0), FIELD_SIZE, 0), value: plain_words("", F_FAB, pt(0, 0), FIELD_SIZE, 0) }
-    let (placed, named, valued) = (false, false, false)
+    let (named, valued) = (false, false)
+    // What the footprint has where it says itself, from when it was first put down with anything in it.
+    let home = LegHome { names: [.None, .None] }
     while g.t.next()? {
         let second = g.t.line[1]
         if small(g.t.line[0]) == 'd' && (second == 'S' || second == 'C' || second == 'A' || second == 'P' || second == 0) {
@@ -32,58 +34,52 @@ fn Leg.part(mut g: Leg) fails { Broken } {
         } else if g.t.is("$$PAD") {
             g.part_pad(mut f)?
         } else if small(g.t.line[0]) == 't' {
-            let (kind, _) = g.t.int(1)?
+            let (kind, _) = g.t.int(1)
             let w = g.part_text(f)?
-            if kind == 0 { f.reference = w; named = true } else if kind == 1 { f.value = w; valued = true }
+            if kind == 0 { f.reference = w; named = true; home.names[0] = .None } else if kind == 1 { f.value = w; valued = true; home.names[1] = .None }
             else if w.hidden { f.more.push(("", w)) } else { f.texts.push(w) }
         } else if g.t.is("Po") {
-            if placed || !f.pads.is_empty() || !f.shapes.is_empty() { fail broken("") }
             let (at, a) = g.spot(2)?
-            let (turn, b) = g.t.int(a)?
-            let (n, c) = g.t.int(b)?
+            let (turn, b) = g.t.int(a)
+            let (n, c) = g.t.int(b)
             // The time of the last change comes next.
-            let save: u64 = c
-            while leg_space(g.t.byte(save)?) { save += 1 }
-            if g.t.byte(save)? == '-' || g.t.byte(save)? == '+' { fail broken("") }
-            let from = save
-            while hex_digit(g.t.byte(save)?) { save += 1 }
-            if save - from > 16 || small(g.t.byte(save)?) == 'x' { fail broken("") }
-            if save == from { save = c }
-            let word = g.t.token(save, mut save)?
-            let flags = g.t.token(save + 1, mut save)?
+            let save = g.t.hex_on(c).1
+            let word = g.t.token(save, mut save)
+            let flags = g.t.token(save + 1, mut save)
             if flags is .Some(k) {
-                f.locked = g.t.byte(k)? == 'F'
-                f.placed = g.t.byte(k)? != 0 && g.t.byte(k + 1)? == 'P'
+                if g.t.byte(k) == 'F' { f.locked = true }
+                if g.t.byte(k) != 0 && g.t.byte(k + 1) == 'P' { f.placed = true }
             }
             let layer = g.layer(n)
             f.back = layer == B_CU
             f.layer = if layer != F_CU && layer != B_CU { .Some(layer) } else { .None }
-            if turn > 1000000 || turn < -1000000 { fail broken("") }
-            f.at = at
-            f.angle = leg_turn(turn.to_f64() / 10.0)
+            home.carry(mut f, at, leg_turn(turn.to_f64() / 10.0))
             f.stamp = g.t.stamp(word)?
-            placed = true
         } else if g.t.is("Sc") {
             let save: u64 = 0
-            let word = g.t.token(2, mut save)?
+            let word = g.t.token(2, mut save)
             f.stamp = g.t.stamp(word)?
         } else if g.t.is("At") {
-            let s = leg_letters(g.t.rest(2)?)
+            let s = leg_letters(g.t.rest(2))
             f.kinds = if s.contains("SMD") { "smd" } else if s.contains("VIRTUAL") { "exclude_from_pos_files exclude_from_bom" } else { "through_hole exclude_from_pos_files" }
         } else if g.t.is("AR") {
             let save: u64 = 0
-            if g.t.token(2, mut save)? is .Some(at) {
+            if g.t.token(2, mut save) is .Some(at) {
                 f.path = ""
-                for step in leg_text(g.t.rest(at)?).split("/") { if !step.is_empty() { f.path.push("/${id_of_text(step)}") } }
+                for step in leg_text(g.t.rest(at)).split("/") { if !step.is_empty() { f.path.push("/${id_of_text(step)}") } }
             }
         } else if g.t.is("$$SHAPE3D") { g.part_model(mut f)? }
-        else if g.t.is("Cd") { f.about = leg_text(g.t.purged(2)?) }
-        else if g.t.is("Kw") { f.tags = leg_text(g.t.purged(2)?) }
-        else if g.t.is(".SolderPasteRatio") { f.share = .Some(std.f64.min(0.0, std.f64.max(-0.5, g.t.lead_real(17)?))) }
+        else if g.t.is("Cd") { f.about = leg_text(g.t.purged(2)) }
+        else if g.t.is("Kw") { f.tags = leg_text(g.t.purged(2)) }
+        else if g.t.is(".SolderPasteRatio") {
+            // What is no number stays.
+            let v = g.t.lead_real(17)
+            f.share = .Some(if v < -0.5 { -0.5 } else if v > 0.0 { 0.0 } else { v })
+        }
         else if g.t.is(".SolderPaste") { f.paste = .Some(g.t.size(12)?.0) }
         else if g.t.is(".SolderMask") { f.mask = .Some(g.t.size(11)?.0) }
         else if g.t.is(".LocalClearance") { f.clear = .Some(g.t.size(15)?.0) }
-        else if g.t.is(".ZoneConnection") { let v = g.t.int(15)?.0; if v < -1 { fail broken("") }; f.join = if v == -1 { .None } else { .Some(v) } }
+        else if g.t.is(".ZoneConnection") { let v = g.t.int(15).0; f.join = if v == -1 { .None } else { .Some(v) } }
         else if g.t.is(".ThermalWidth") { let _ = g.t.size(13)? }
         else if g.t.is(".ThermalGap") { let _ = g.t.size(11)? }
         else if g.t.is("$$EndMODULE") {
@@ -95,6 +91,53 @@ fn Leg.part(mut g: Leg) fails { Broken } {
         }
     }
     fail broken("Missing '$$EndMODULE' for MODULE '${f.name}'.")
+}
+
+/// The places and angles of a footprint's parts as it says them itself. They stay when it is put down elsewhere.
+struct LegHome {
+    drawn: Vec<Drawn> = [], pads: Vec<(kicad_plot.P, f64)> = [], texts: Vec<(kicad_plot.P, f64)> = [], more: Vec<(kicad_plot.P, f64)> = []
+    /// The reference and the value.
+    names: Vec<Option<(kicad_plot.P, f64)>>
+}
+
+fn Foot.home_of(f: Foot, at: kicad_plot.P, angle: f64) -> (kicad_plot.P, f64) { (f.seen_from(at), angle - f.angle) }
+
+/// Puts the footprint down elsewhere, with all that it has by now.
+fn LegHome.carry(mut h: LegHome, mut f: Foot, to: kicad_plot.P, angle: f64) {
+    while h.drawn.len() < f.drawn.len() { let d = f.drawn[h.drawn.len()].clone(); d.reframe(f, false); if d.c is .Some(c) { d.c = .Some(f.seen_from(c)) }; h.drawn.push(d) }
+    while h.pads.len() < f.pads.len() { let p = h.pads.len(); h.pads.push(f.home_of(f.pads[p].at, f.pads[p].angle)) }
+    while h.texts.len() < f.texts.len() { let p = h.texts.len(); h.texts.push(f.home_of(f.texts[p].at, f.texts[p].angle)) }
+    while h.more.len() < f.more.len() { let p = h.more.len(); h.more.push(f.home_of(f.more[p].1.at, f.more[p].1.angle)) }
+    if h.names[0].is_none() { h.names[0] = .Some(f.home_of(f.reference.at, f.reference.angle)) }
+    if h.names[1].is_none() { h.names[1] = .Some(f.home_of(f.value.at, f.value.angle)) }
+    f.at = to
+    f.angle = angle
+    for i in 0..h.drawn.len() { let d = h.drawn[i].clone(); d.reframe(f, true); if d.c is .Some(c) { d.c = .Some(f.outside(c)) }; f.drawn[i] = d }
+    f.kept = h.drawn.clone()
+    for i in 0..h.pads.len() { let (at, a) = h.pads[i]; f.pads[i].at = f.outside(at); f.pads[i].angle = a + angle }
+    for i in 0..h.texts.len() { let (at, a) = h.texts[i]; f.texts[i].at = f.outside(at); f.texts[i].angle = a + angle }
+    for i in 0..h.more.len() { let (at, a) = h.more[i]; f.more[i].1.at = f.outside(at); f.more[i].1.angle = a + angle }
+    if h.names[0] is .Some(n) { f.reference.at = f.outside(n.0); f.reference.angle = n.1 + angle }
+    if h.names[1] is .Some(n) { f.value.at = f.outside(n.0); f.value.angle = n.1 + angle }
+}
+
+/// The angle of a text or a pad. KiCad keeps it as the footprint sees it, where one that is far too large loses the footprint's.
+fn Foot.held_angle(f: Foot, angle: f64) -> f64 {
+    if std.f64.abs(angle) < 1000000000000.0 { return angle }
+    if !std.f64.is_finite(angle) { return f.angle }
+    (angle - f.angle) % 360.0 + f.angle
+}
+
+/// Brings all places to what 32 bits hold: around their ends, or to the nearest.
+fn Drawn.in_32_bits(mut d: Drawn, around: bool) {
+    let all: Vec<kicad_plot.P> = [d.a, d.m, d.b]
+    if d.c is .Some(c) { all.push(c) }
+    for r in d.rings { for n in r.nodes { all.push(n.p) } }
+    for i in 0..all.len() { all[i] = if around { wrapped(all[i]) } else { pt(held(-2147483648, all[i].x, 2147483647), held(-2147483648, all[i].y, 2147483647)) } }
+    d.a = all[0]; d.m = all[1]; d.b = all[2]
+    let k: u64 = 3
+    if d.c is .Some(_) { d.c = .Some(all[3]); k = 4 }
+    for r in 0..d.rings.len() { for i in 0..d.rings[r].nodes.len() { let p = all[k]; k += 1; if !d.rings[r].nodes[i].round { d.rings[r].nodes[i] = Node { p, m: p, e: p, round: false } } } }
 }
 
 /// Texts that were hidden become fields, after the two that every footprint has.
@@ -114,23 +157,23 @@ fn Leg.part_shape(mut g: Leg, mut f: Foot, kind: u8) fails { Broken } {
             let (v, a) = g.t.sizes(2, 4)?
             let (angle, b) = g.t.angle(a)?
             let (width, e) = g.t.size(b)?
-            layer = g.t.int(e)?.0
+            layer = g.t.int(e).0
             let (c, from) = (pt(v[0], v[1]), pt(v[2], v[3]))
             let to = leg_arc_end(from, c, angle)
             d = if angle < 0.0 { leg_arc(c, to, from, width, 0) } else { leg_arc(c, from, to, width, 0) }
         }
         'S' | 'C' => {
             let (v, end) = g.t.sizes(2, 5)?
-            layer = g.t.int(end)?.0
+            layer = g.t.int(end).0
             d = line(pt(v[0], v[1]), pt(v[2], v[3]), v[4], 0)
             if kind == 'C' { d.form = Form.Circle }
         }
         'P' => {
             let (_, a) = g.t.sizes(2, 4)?
-            let (n, b) = g.t.int(a)?
+            let (n, b) = g.t.int(a)
             let (width, e) = g.t.size(b)?
-            layer = g.t.int(e)?.0
-            if n < 0 || n > 1000000 { fail broken("") }
+            layer = g.t.int(e).0
+            if n < 0 { fail broken("Invalid number of points in file: '${g.t.name}'\nline: ${g.t.n}") }
             let ring = Ring.new()
             for i in 0..n {
                 if !g.t.next()? { fail broken("S_POLGON point count mismatch.") }
@@ -141,38 +184,40 @@ fn Leg.part_shape(mut g: Leg, mut f: Foot, kind: u8) fails { Broken } {
             d.width = width
             d.rings = [ring]
         }
-        _ => fail broken("")
+        _ => fail broken("Unknown PCB_SHAPE type:'${leg_letters([kind])}=0x${leg_two(kind)}' on line ${g.t.n} of footprint '${f.name}'.")
     }
     d.layer = g.layer(if layer < 0 || layer > 28 { 21 } else { layer })
     d.turn(pt(0, 0), f.angle)
+    d.in_32_bits(f.angle % 90.0 == 0.0)
     d.shift(f.at)
-    if d.form == Form.Arc { if d.c is .Some(c) { d.m = kicad_plot.spin_about(d.a, c, -sweep_of(d.a, d.b, c) / 2.0) } }
+    d.in_32_bits(true)
+    if d.form == Form.Arc { if d.c is .Some(c) { d.m = leg_middle(d.a, d.b, c) } }
     f.drawn.push(d)
 }
 
 fn Leg.part_text(mut g: Leg, f: Foot) -> Words fails { Broken } {
-    let (_, a) = g.t.int(1)?
+    let (_, a) = g.t.int(1)
     let (pos, a1) = g.t.sizes(a, 2)?
     let (raw_sz, b) = g.t.reals(a1, 2)?
     let (angle, c) = g.t.angle(b)?
     let (pen, data) = g.t.size(c)?
-    let (said, after) = g.t.quoted(data, 0)?
+    let (said, after) = g.t.quoted(data, 0)
     let save: u64 = 0
-    let mirror = g.t.token(data, mut save)?
-    let hide = g.t.token(save, mut save)?
-    let layer = g.t.token(save, mut save)?
-    let n = if layer is .Some(at) { g.t.int(at)?.0 } else { 21 }
-    let slant = g.t.token(save, mut save)?
-    let across = g.t.token(after, mut save)?
-    let down = g.t.token(save, mut save)?
+    let mirror = g.t.token(data, mut save)
+    let hide = g.t.token(save, mut save)
+    let layer = g.t.token(save, mut save)
+    let n = if layer is .Some(at) { g.t.int(at).0 } else { 21 }
+    let slant = g.t.token(save, mut save)
+    let across = g.t.token(after, mut save)
+    let down = g.t.token(save, mut save)
     let w = plain_words(new_bars(leg_text(said).replace("%V", "$${VALUE}").replace("%R", "$${REFERENCE}")), F_SILK, f.outside(pt(pos[0], pos[1])), FIELD_SIZE, 0)
     w.high = nearest(std.f64.min(250000000.0, std.f64.max(1000.0, raw_sz[0] * g.t.unit)))
     w.wide = nearest(std.f64.min(250000000.0, std.f64.max(1000.0, raw_sz[1] * g.t.unit)))
-    w.angle = angle
+    w.angle = f.held_angle(angle)
     w.pen = std.num.max(0, pen)
-    if mirror is .Some(at) { w.mirror = g.t.byte(at)? == 'M' }
-    if hide is .Some(at) { w.hidden = g.t.byte(at)? == 'I' }
-    if slant is .Some(at) { w.italic = g.t.byte(at)? == 'I' }
+    if mirror is .Some(at) { w.mirror = g.t.byte(at) == 'M' }
+    if hide is .Some(at) { w.hidden = g.t.byte(at) == 'I' }
+    if slant is .Some(at) { w.italic = g.t.byte(at) == 'I' }
     w.across = g.justified(across, "L", "R")?
     w.down = g.justified(down, "T", "B")?
     w.layer = if n < 0 { B_CU } else if n > 28 { EDGE } else if n == 0 { B_SILK } else if n <= 15 { F_SILK } else { g.layer(n) }
@@ -183,15 +228,21 @@ fn Leg.part_model(mut g: Leg, mut f: Foot) fails { Broken } {
     let m = Shape3 { file: "", offset: P3 { x: 0.0, y: 0.0, z: 0.0 }, turn: P3 { x: 0.0, y: 0.0, z: 0.0 }, opacity: 1.0, outside: true, scale: .Some(P3 { x: 1.0, y: 1.0, z: 1.0 }) }
     while g.t.next()? {
         if g.t.is("Na") {
-            let name = g.t.quoted(2, 512)?.0
-            for c in name { if c >= 0x80 { fail broken("") } }
-            m.file = leg_text(name)
-        } else if g.t.is("Sc") { m.scale = .Some(g.t.three(2)? ?? fail broken("Invalid scale values in 3D model")) }
-        else if g.t.is("Of") { m.offset = g.t.three(2)? ?? fail broken("Invalid offset values in 3D model") }
-        else if g.t.is("Ro") { m.turn = g.t.three(2)? ?? fail broken("Invalid rotation values in 3D model") }
+            let name = g.t.quoted(2, 512).0
+            m.file = std.text.from_utf8_slice(name) ?? ""
+        } else if g.t.is("Sc") { m.scale = .Some(g.t.three(2) ?? fail broken("Invalid scale values in 3D model")) }
+        else if g.t.is("Of") { m.offset = g.t.three(2) ?? fail broken("Invalid offset values in 3D model") }
+        else if g.t.is("Ro") { m.turn = g.t.three(2) ?? fail broken("Invalid rotation values in 3D model") }
         else if g.t.is("$$EndSHAPE3D") { if !m.file.is_empty() { f.shapes.push(m) }; return }
     }
     fail broken("Missing '$$EndSHAPE3D'")
+}
+
+/// A byte in two hexadecimal digits.
+fn leg_two(c: u8) -> str {
+    let all = "0123456789abcdef"
+    let (high, low) = ((c >> 4).to_u64(), (c & 15).to_u64())
+    "${all[high..high + 1]}${all[low..low + 1]}"
 }
 
 /// A name of which KiCad knew no letter outside ASCII.
@@ -216,46 +267,39 @@ fn Leg.part_pad(mut g: Leg, mut f: Foot) fails { Broken } {
     let p = Pad { name: "", net: 0, at: f.at, angle: f.angle, mount: Mount.Plated, drill: pt(762000, 762000), slot: false, layers, mode: 0, lands: [] }
     while g.t.next()? {
         if g.t.is("Sh") {
-            let (name, end) = g.t.quoted(3, 50)?
+            let (name, end) = g.t.quoted(3, 50)
             let i = end + 1
-            // Match KiCad's `while( isSpace( *data ) ) ++data;`: NUL is not a space.
-            while leg_gap(g.t.byte(i)?) { i += 1 }
-            let shape = g.t.byte(i)?
+            // The end of a line counts as a gap here, after which KiCad reads on in what an earlier line left.
+            while i < g.t.line.len() && (g.t.byte(i) == 0 || leg_gap(g.t.byte(i))) { i += 1 }
+            let shape = g.t.byte(i)
             let (raw_v, on) = g.t.reals(i + 1, 4)?
             let (angle, _) = g.t.angle(on)?
             let v: Vec<i64> = []
-            for rv in raw_v {
-                let scaled = rv * g.t.unit
-                if std.f64.abs(scaled) > LEG_MOST { fail broken("") }
-                v.push(nearest(scaled))
-            }
+            for rv in raw_v { v.push(g.t.length(rv)) }
             l.look = match shape { 'C' => Look.Circle, 'O' => Look.Oval, 'R' | 'T' => Look.Box, _ => {
-                if shape < 32 || shape > 126 { fail broken("") }
-                let low = "0123456789abcdef"
-                let (hi, lo) = ((shape >> 4).to_u64(), (shape & 15).to_u64())
-                fail broken("Unknown padshape '${leg_letters([shape])}=0x${low[hi..hi + 1]}${low[lo..lo + 1]}' on line: ${g.t.n} of footprint: '${f.name}'.")
+                fail broken("Unknown padshape '${leg_letters([shape])}=0x${leg_two(shape)}' on line: ${g.t.n} of footprint: '${f.name}'.")
             } }
             l.slant = shape == 'T'
             p.name = if g.old { leg_marks(name) } else { leg_text(name) }
             l.size = pt(v[0], v[1])
             l.lean = if v[2] != 0 || v[3] != 0 { .Some(pt(v[2], v[3])) } else { .None }
-            p.angle = angle
+            p.angle = f.held_angle(angle)
         } else if g.t.is("Dr") {
             let (v, end) = g.t.sizes(2, 3)?
             let save: u64 = 0
             p.drill = pt(v[0], v[0])
             p.slot = false
-            if g.t.token(end, mut save)? is .Some(k) { if g.t.byte(k)? == 'O' {
+            if g.t.token(end, mut save) is .Some(k) { if g.t.byte(k) == 'O' {
                 p.slot = true
-                p.drill.x = g.t.size(g.t.token(save, mut save)? ?? fail broken(""))?.0
-                p.drill.y = g.t.size(g.t.token(save, mut save)? ?? fail broken(""))?.0
+                p.drill.x = g.t.size(g.t.token(save, mut save) ?? fail g.t.lacks("word"))?.0
+                p.drill.y = g.t.size(g.t.token(save, mut save) ?? fail g.t.lacks("word"))?.0
             } }
             l.offset = pt(v[1], v[2])
         } else if g.t.is("At") {
             let save: u64 = 0
-            let word = leg_text(g.t.rest(g.t.token(2, mut save)? ?? fail broken(""))?)
-            let _ = g.t.token(save, mut save)?
-            p.layers = g.layers(g.t.hex(g.t.token(save, mut save)? ?? fail broken(""))?)
+            let word = leg_text(g.t.rest(g.t.token(2, mut save) ?? fail g.t.lacks("kind")))
+            let _ = g.t.token(save, mut save)
+            p.layers = g.layers(g.t.hex(g.t.token(save, mut save) ?? fail g.t.lacks("word")))
             let to: u64 = match word { "SMD" => 1, "CONN" => 2, "HOLE" => 3, _ => 0 }
             if to == kind { continue }
             kind = to
@@ -272,14 +316,14 @@ fn Leg.part_pad(mut g: Leg, mut f: Foot) fails { Broken } {
             if kind == 3 { p.name = ""; p.net = 0 }
             p.mount = match kind { 0 => Mount.Plated, 3 => Mount.Bare, _ => Mount.Smd }
             p.contact = kind == 2
-        } else if g.t.is("Ne") { let (code, end) = g.t.int(2)?; if !g.known(code) { fail broken("") }; p.net = if p.on_copper(l) { g.net(code) } else { 0 }; let _ = g.t.quoted(end, 1024)? }
+        } else if g.t.is("Ne") { let (code, end) = g.t.int(2); if !g.known(code) { fail broken("The pad is on net $code, which the board does not have.\nfile: '${g.t.name}'\nline: ${g.t.n}") }; p.net = if p.on_copper(l) { g.net(code) } else { 0 }; let _ = g.t.quoted(end, 1024) }
         else if g.t.is("Po") { p.at = f.outside(g.spot(2)?.0) }
         else if g.t.is("Le") { p.die = g.t.size(2)?.0 }
         else if g.t.is(".SolderMask") { p.mask = .Some(g.t.size(11)?.0) }
-        else if g.t.is(".SolderPasteRatio") { p.share = .Some(g.t.lead_real(17)?) }
+        else if g.t.is(".SolderPasteRatio") { p.share = .Some(g.t.lead_real(17)) }
         else if g.t.is(".SolderPaste") { p.paste = .Some(g.t.size(12)?.0) }
         else if g.t.is(".LocalClearance") { p.clear = .Some(g.t.size(15)?.0) }
-        else if g.t.is(".ZoneConnection") { let v = g.t.int(15)?.0; if v < -1 { fail broken("") }; l.join = if v == -1 { .None } else { .Some(v) } }
+        else if g.t.is(".ZoneConnection") { let v = g.t.int(15).0; l.join = if v == -1 { .None } else { .Some(v) } }
         else if g.t.is(".ThermalWidth") { l.bridge = .Some(g.t.size(13)?.0) }
         else if g.t.is(".ThermalGap") { l.gap = .Some(g.t.size(11)?.0) }
         else if g.t.is("$$EndPAD") {

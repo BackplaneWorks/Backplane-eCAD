@@ -88,7 +88,7 @@ pub fn layer_text(id: i64) -> str {
     match id {
         1 => "F.Mask", 3 => "B.Mask", 5 => "F.SilkS", 7 => "B.SilkS", 9 => "F.Adhes", 11 => "B.Adhes", 13 => "F.Paste", 15 => "B.Paste",
         17 => "Dwgs.User", 19 => "Cmts.User", 21 => "Eco1.User", 23 => "Eco2.User", 25 => "Edge.Cuts", 27 => "Margin",
-        29 => "B.CrtYd", 31 => "F.CrtYd", 33 => "B.Fab", 35 => "F.Fab", 37 => "Rescue", _ => "",
+        29 => "B.CrtYd", 31 => "F.CrtYd", 33 => "B.Fab", 35 => "F.Fab", 37 => "Rescue", LOST => "UNDEFINED", _ => "",
     }
 }
 
@@ -102,6 +102,8 @@ pub enum Form { Line, Box, Arc, Circle, Poly, Curve }
 pub struct Drawn {
     layer: i64 = -1, form: Form, a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P, c: Option<kicad_plot.P> = .None, width: i64 = 0, filled: bool = false, pen: u64 = 0
     rings: Vec<Ring> = [], net: u64 = 0, widened: bool = false, rim: i64 = 0, stamp: u64 = 0, lines: u64 = 0, locked: bool = false
+    /// 1 for an ellipse that has no size, 2 for an arc of one.
+    hollow: u64 = 0
 }
 
 fn line(a: kicad_plot.P, b: kicad_plot.P, width: i64, layer: i64) -> Drawn { Drawn { layer, form: Form.Line, a, m: a, b, width } }
@@ -195,6 +197,8 @@ pub struct Foot {
     refused: Vec<str> = []
     /// Whether nothing moved it since its parts got their places. KiCad turns what was moved over the board and back, which can shift a place by a nanometre. Texts it turns so in any case.
     at_rest: bool = false
+    /// The first of `drawn` as the footprint had them before it was put down again, which KiCad keeps to the nanometre.
+    kept: Vec<Drawn> = []
     own_frame: bool = false, baked: bool = false, about: str = "", more: Vec<(str, Words)> = [], groups: Vec<Group> = [], ties: Vec<str> = [], stamp: u64 = 0
     /// Whether KiCad follows the arcs of its outlines in the footprint's own coordinates, and not in the board's.
     arcs_at_home: bool = false
@@ -250,7 +254,7 @@ fn Foot.box_angle(f: Foot, angle: f64) -> f64 { turned(angle) - (if f.angle > 18
 
 fn Foot.outside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     let v = kicad_plot.spin(kicad_plot.PF { x: p.x.to_f64(), y: p.y.to_f64() }, f.angle)
-    pt(nearest(v.x + f.at.x.to_f64()), nearest(v.y + f.at.y.to_f64()))
+    pt(fit_number(v.x + f.at.x.to_f64()), fit_number(v.y + f.at.y.to_f64()))
 }
 
 /// The angle of a point seen from another, 0 up to a whole turn, as KiCad measures it.

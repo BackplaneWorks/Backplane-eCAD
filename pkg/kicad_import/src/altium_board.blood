@@ -48,8 +48,10 @@ pub struct Board {
     mask: i64 = 0, paste: i64 = 0, tunings: Vec<Tuning>, groups: Vec<Group> = [], grid_too: bool = true, tinted: bool = false, said: Vec<str> = [], bundles: Vec<Bundle> = [], clusters: Vec<Cluster> = [], page: Option<(f64, f64)> = .None, plies: Vec<Ply> = []
     /// `paper` is KiCad's word for the sheet when it is not A4, `title` what its title block says. `bare` when only the enabled layers are listed.
     /// `plot` are settings for plotting other than the usual ones, `grid` the origin of the grid when it is one of its own.
-    paper: str = "", title: Vec<(str, str)> = [], bare: bool = false, plot: Vec<(str, str)> = [], tents: bool = true, mask_least: i64 = 0, share: f64 = 0.0, grid: Option<kicad_plot.P> = .None, targets: Vec<Target> = []
+    paper: str = "", title: Vec<(str, str)> = [], bare: bool = false, counted: bool = false, plot: Vec<(str, str)> = [], tents: bool = true, mask_least: i64 = 0, share: f64 = 0.0, grid: Option<kicad_plot.P> = .None, targets: Vec<Target> = []
     pro: ProSettings = ProSettings {}
+    /// Ids that the file had in full, for the things whose `stamp` is a place in here.
+    ids: Vec<str> = []
 }
 
 fn Board.new() -> Board {
@@ -434,17 +436,28 @@ fn resized(v: kicad_plot.P, long: i64) -> kicad_plot.P {
     if long < 0 { pt(-to.x, -to.y) } else { to }
 }
 
+/// A number with its decimals. One that takes more room than KiCad gives a number is nothing at all.
+fn fixed_or_none(v: f64, digits: u64) -> str {
+    let most: u64 = 134217728
+    if digits > most || (digits > 1000 && digits + kicad_plot.fixed_text(v, 1).len() > most) { return "" }
+    kicad_plot.fixed_text(v, digits)
+}
+
+test "a number too long for KiCad is none" {
+    assert fixed_or_none(0.5, 300000000) == "" && fixed_or_none(0.5, 134217726) == "" && fixed_or_none(0.5, 2000).len() == 2002 && fixed_or_none(12.5, 1) == "12.5"
+}
+
 /// What a dimension reads, and where.
 fn Dimension.settle(mut d: Dimension) {
     if d.kind >= 2 { return }
-    let v = minus(d.b, d.a)
+    let v = wrapped(minus(d.b, d.a))
     let long = nearest(length(v))
     let size = long.to_f64()
     let value = match d.unit { 0 => size / 25400000.0, 1 => size / 25400.0, _ => size / 1000000.0 }
     let digits = d.precision
     if digits >= 6 { digits = match d.unit { 0 => digits - 4, 1 => std.num.max(0, digits - 7), _ => digits - 5 } }
     let unit = if d.unit_text == 0 { "" } else { match d.unit { 0 => " in", 1 => " mils", _ => " mm" } }
-    d.words.text = "${d.prefix}${kicad_plot.fixed_text(value, digits.to_u64())}$unit${d.suffix}"
+    d.words.text = "${d.prefix}${if digits < 0 { "%.0${digits}f" } else { fixed_or_none(value, digits.to_u64()) }}$unit${d.suffix}"
     if d.kind == 1 {
         if !d.along { return }
         let to = minus(d.words.at, plus(d.b, resized(v, d.leader)))
@@ -453,12 +466,12 @@ fn Dimension.settle(mut d: Dimension) {
         d.words.angle = nearest(angle).to_f64()
         return
     }
-    let out = if d.height > 0 { pt(-v.y, v.x) } else { pt(v.y, -v.x) }
-    let start = plus(d.a, resized(out, size_of(d.height)))
-    let half = pt(v.x / 2, v.y / 2)
+    let out = wrapped(if d.height > 0 { pt(-v.y, v.x) } else { pt(v.y, -v.x) })
+    let start = wrapped(plus(d.a, resized(out, size_of(d.height))))
+    let half = pt(nearest(v.x.to_f64() / 2.0), nearest(v.y.to_f64() / 2.0))
     let turn = if half.x == 0 { if half.y < 0 { 90.0 } else if half.y > 0 { -90.0 } else { 0.0 } } else if half.x < 0 { -90.0 } else { 90.0 }
     let off = kicad_plot.spin_about(half, pt(0, 0), turn)
-    d.words.at = plus(start, plus(half, resized(off, pen_of(d.words) + d.words.high)))
+    d.words.at = wrapped(plus(start, plus(half, resized(off, pen_of(d.words) + d.words.high))))
     let angle = turned(360.0 - bearing_of(half))
     if angle > 90.0 && angle <= 270.0 { angle -= 180.0 }
     d.words.angle = angle

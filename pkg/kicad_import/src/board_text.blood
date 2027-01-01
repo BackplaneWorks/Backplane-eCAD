@@ -2,7 +2,11 @@ namespace kicad_import
 
 // Writes a board as KiCad does, except for ids and the order of the items, which come after.
 
-struct Sheet { out: std.bytes.Bytes }
+struct Sheet {
+    out: std.bytes.Bytes
+    /// Those of the board's `ids`.
+    ids: Vec<str> = []
+}
 
 fn Sheet.put(mut s: Sheet, t: str) { s.out.push_str(t) }
 
@@ -23,6 +27,8 @@ fn without_zeros(s: str) -> str {
 pub fn real_text(v: f64) -> str {
     let a = std.f64.abs(v)
     if a == 0.0 { return if std.f64.to_bits(v) >> 63 == 1 { "-0" } else { "0" } }
+    if !std.f64.is_finite(v) { return "${if std.f64.to_bits(v) >> 63 == 1 { "-" } else { "" }}${if v != v { "nan" } else { "inf" }}" }
+    if a >= 9999999999.5 { return large_text(v) }
     let digits: u64 = 9
     if a <= 0.0001 {
         let small = without_zeros(kicad_plot.fixed_text(a, 16))
@@ -32,6 +38,15 @@ pub fn real_text(v: f64) -> str {
     while k >= 10.0 && digits > 0 { k /= 10.0; digits -= 1 }
     while k < 1.0 { k *= 10.0; digits += 1 }
     without_zeros(kicad_plot.fixed_text(v, digits))
+}
+
+/// A number of more than ten digits, which has an exponent.
+fn large_text(v: f64) -> str {
+    let (a, n): (f64, u64) = (std.f64.abs(v), 0)
+    while a >= 10.0 { a /= 10.0; n += 1 }
+    let digits = without_zeros(kicad_plot.fixed_text(a, 9))
+    if digits == "10" { digits = "1"; n += 1 }
+    "${if v < 0.0 { "-" } else { "" }}${digits}e+$n"
 }
 
 /// An angle with ten digits that count; a tiny one has an exponent.
@@ -82,7 +97,9 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
     // Only the corners of a polygon go by the board.
     if f is .Some(o) { if !o.own_frame { a = o.inside(d.a); m = o.inside(d.m); e = o.inside(d.b) } }
     let kind = if f is .Some(_) { "fp" } else { "gr" }
-    match d.form {
+    if d.hollow > 0 {
+        s.put("(${kind}_ellipse${if d.hollow == 2 { "_arc" } else { "" }} (center 0 0) (major_radius 0) (minor_radius 0) (rotation_angle 0)${if d.hollow == 2 { "(start_angle 0) (end_angle 0)" } else { "" }}")
+    } else { match d.form {
         .Line => s.put("(${kind}_line (start ${mm2(a)}) (end ${mm2(e)})"),
         .Box => s.put("(${kind}_rect (start ${mm2(a)}) (end ${mm2(e)})${if d.rim > 0 { " (radius ${mm(d.rim)})" } else { "" }}"),
         .Circle => s.put("(${kind}_circle (center ${mm2(a)}) (end ${mm2(e)})"),
@@ -93,8 +110,8 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
             if f is .Some(o) { if !o.own_frame { c2 = o.inside(c2) } }
             s.put("(${kind}_curve (pts (xy ${mm2(a)}) (xy ${mm2(m)}) (xy ${mm2(c2)}) (xy ${mm2(e)}))")
         }
-    }
-    let filled = if d.form == Form.Line || d.form == Form.Arc || d.form == Form.Curve { "" } else { "(fill ${match d.lines { 1 => "hatch", 2 => "reverse_hatch", _ => yes_no(d.filled) }})" }
+    } }
+    let filled = if d.hollow == 2 { "" } else if d.hollow == 1 { "(fill no)" } else if d.form == Form.Line || d.form == Form.Arc || d.form == Form.Curve { "" } else { "(fill ${match d.lines { 1 => "hatch", 2 => "reverse_hatch", _ => yes_no(d.filled) }})" }
     if part { s.put("(width ${mm(d.width)})$filled)"); return }
     s.put("(stroke (width ${mm(std.num.max(0, d.width))}) (type ${match d.pen { 0 => "solid", 1 => "default", 3 => "dot", 4 => "dash_dot", 5 => "dash_dot_dot", _ => "dash" }}))$filled${if d.locked { "(locked yes)" } else { "" }}(layer ${quoted(layer_text(d.layer))})")
     if d.net > 0 { s.put("(net ${quoted(nets[d.net])})") }
@@ -103,7 +120,12 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
 }
 
 /// An id, when the thing has one.
-fn Sheet.put_id(mut s: Sheet, id: str, stamp: u64) { if stamp != 0 { s.put("(uuid ${quoted(stamp_id(stamp))})") } else if !id.is_empty() { s.put("(uuid ${quoted(id)})") } }
+fn Sheet.put_id(mut s: Sheet, id: str, stamp: u64) { if stamp != 0 { s.put("(uuid ${quoted(id_in(s.ids, stamp))})") } else if !id.is_empty() { s.put("(uuid ${quoted(id)})") } }
+
+/// The id for a stamp, which may be one of those that the file had in full.
+fn id_in(ids: [str], stamp: u64) -> str { if stamp >> 32 == LEG_ID >> 32 { ids[stamp & 0xffffffff].clone() } else { stamp_id(stamp) } }
+
+fn Board.full_id(b: Board, stamp: u64) -> str { id_in(b.ids, stamp) }
 
 /// The id of a drawn thing in a group; `place` tells one part from another.
 fn member_id(place: str, i: u64) -> str { id_of("drawn $i of $place") }
@@ -111,6 +133,20 @@ fn member_id(place: str, i: u64) -> str { id_of("drawn $i of $place") }
 fn Sheet.drawings(mut s: Sheet, all: [Drawn], groups: [Group], f: Option<Foot>, nets: [str], place: str) {
     let held: Set<u64> = Set.new()
     for g in groups { for m in g.members { held.insert(m) } }
+    if f is .Some(o) { if !o.kept.is_empty() {
+        let home = o.clone()
+        home.own_frame = true
+        home.baked = false
+        for i in 0..all.len() {
+            let id = if held.contains(i) { member_id(place, i) } else { "" }
+            // The corners of a polygon go by the board.
+            if i >= o.kept.len() || all[i].form == Form.Poly { s.drawing(all[i], f, false, nets, id); continue }
+            let d = all[i].clone()
+            d.a = o.kept[i].a; d.m = o.kept[i].m; d.b = o.kept[i].b
+            s.drawing(d, .Some(home.clone()), false, nets, id)
+        }
+        return
+    } }
     for i in 0..all.len() { s.drawing(all[i], f, false, nets, if held.contains(i) { member_id(place, i) } else { "" }) }
 }
 
@@ -134,7 +170,7 @@ fn Board.bundled(b: Board) -> Map<(u64, u64), str> {
         for i in g.tracks { out.insert((1, i), track_id(b, i)) }
         for i in g.vias { out.insert((2, i), id_of("via $i ${mm2(b.vias[i].at)} ${b.nets[b.vias[i].net]}")) }
     }
-    for c in b.clusters { for m in c.members { out.insert(m, if m.0 == 3 && b.drawn[m.1].stamp != 0 { stamp_id(b.drawn[m.1].stamp) } else if m.0 == 4 && b.words[m.1].stamp != 0 { stamp_id(b.words[m.1].stamp) } else { id_of("${match m.0 { 0 => "part", 1 => "track", 2 => "via", 3 => "drawing", 4 => "text", 5 => "zone", _ => "cluster" }} ${m.1}") }) } }
+    for c in b.clusters { for m in c.members { out.insert(m, if m.0 == 3 && b.drawn[m.1].stamp != 0 { b.full_id(b.drawn[m.1].stamp) } else if m.0 == 4 && b.words[m.1].stamp != 0 { b.full_id(b.words[m.1].stamp) } else { id_of("${match m.0 { 0 => "part", 1 => "track", 2 => "via", 3 => "drawing", 4 => "text", 5 => "zone", _ => "cluster" }} ${m.1}") }) } }
     out
 }
 
@@ -172,7 +208,7 @@ fn effects(w: Words) -> str {
     if !w.face.is_empty() { out.push("(face ${quoted(w.face)})") }
     out.push("(size ${mm(w.high)} ${mm(w.wide)})")
     if w.spacing != 1.0 { out.push("(line_spacing ${real_text(w.spacing)})") }
-    if w.pen > 0 { out.push("(thickness ${mm(w.pen)})") }
+    if w.pen != 0 { out.push("(thickness ${mm(w.pen)})") }
     if w.bold { out.push("(bold yes)") }
     if w.italic { out.push("(italic yes)") }
     out.push(")")
@@ -301,7 +337,7 @@ fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, 
     if p.paste is .Some(v) { s.put("(solder_paste_margin ${mm(v)})") }
     if p.share is .Some(v) { s.put("(solder_paste_margin_ratio ${real_text(v)})") }
     if p.clear is .Some(v) { s.put("(clearance ${mm(v)})") }
-    if l.full { s.put("(zone_connect 2)") } else if l.join is .Some(v) { if v >= 0 { s.put("(zone_connect $v)") } }
+    if l.full { s.put("(zone_connect 2)") } else if l.join is .Some(v) { if v != -1 { s.put("(zone_connect $v)") } }
     if l.bridge is .Some(v) { s.put("(thermal_bridge_width ${mm(v)})") }
     s.put(spokes_text(l))
     if l.gap is .Some(v) { s.put("(thermal_gap ${mm(v)})") }
@@ -342,7 +378,7 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], i
             let k = all[0]
             if k == B_CU { for i in all { if i > B_CU && i & 1 == 0 { k = i; break } } }
             s.put("(layer ${quoted(layer_text(k))})")
-        }
+        } else { s.put("(layer \"UNDEFINED\")") }
     }
     s.put_id(id, z.stamp)
     if !z.name.is_empty() { s.put("(name ${quoted(z.name)})") }
@@ -558,6 +594,12 @@ fn Sheet.page(mut s: Sheet, b: Board) {
 fn Board.plotting(b: Board, usual: str) -> str {
     if b.plot.is_empty() { return usual.clone() }
     let t = kicad_sexpr.tree(usual) catch { _ => return usual.clone() }
+    for p in b.plot { if p.0 == "gerberprecision" && t.find(p.0).is_none() {
+        // KiCad says it only when it is not the usual one.
+        let all: Vec<kicad_sexpr.Tree> = []
+        for x in t.parts() { all.push(x.clone()); if x.is("creategerberjobfile") { all.push(.List([kicad_sexpr.atom(p.0), kicad_sexpr.atom(p.1)])) } }
+        t = .List(all)
+    } }
     for p in b.plot { t = t.with(p.0, .List([kicad_sexpr.atom(p.0), kicad_sexpr.atom(p.1)])) }
     t.pretty()
 }
@@ -574,9 +616,10 @@ fn usual_name(k: i64) -> str {
 fn Sheet.layers(mut s: Sheet, b: Board) {
     s.put("(layers")
     // A layer beyond the board's own is there too when something was sent to it.
-    let copper: Vec<i64> = if b.copper > 0 { [F_CU] } else { [] }
-    for k in (if b.bare || b.copper == 0 { b.enabled } else { b.enabled.either(layers_of(copper_of(b.copper))) }).list() { if is_inner(k) { copper.push(k) } }
-    if b.copper > 1 { copper.push(B_CU) }
+    let none = b.counted && !b.enabled.list().any({ k => is_copper(k) })
+    let copper: Vec<i64> = if b.copper > 0 && !none { [F_CU] } else { [] }
+    for k in (if b.bare || b.counted || b.copper == 0 { b.enabled } else { b.enabled.either(layers_of(copper_of(b.copper))) }).list() { if is_inner(k) { copper.push(k) } }
+    if b.copper > 1 && !none { copper.push(B_CU) }
     for k in copper {
         let name = b.names.lookup(k) ?? layer_text(k)
         s.put("($k ${quoted(layer_text(k))} ${b.kinds.lookup(k) ?? "signal"}${if name != layer_text(k) { " ${quoted(name)}" } else { "" }})")
@@ -609,7 +652,7 @@ fn Sheet.plies(mut s: Sheet, b: Board) {
         for n in 0..b.plies[i].under.len() {
             let u = b.plies[i].under[n].clone()
             s.put("${if n > 0 { " addsublayer " } else { "" }}(thickness ${mm(u.0)})")
-            if !u.1.is_empty() { s.put("(material ${quoted(u.1)}) (epsilon_r ${real_text(u.2)}) (loss_tangent ${real_text(u.3)}) (spec_frequency 1000000000) (dielectric_model constant)") }
+            if !u.1.is_empty() { s.put("(material ${quoted(u.1)}) (epsilon_r ${real_text(u.2)}) (loss_tangent ${real_text(u.3)}) (spec_frequency ${if n > 0 { "0" } else { "1000000000" }}) (dielectric_model constant)") }
         }
         s.put(")")
     }
@@ -636,7 +679,7 @@ fn Sheet.stack(mut s: Sheet, b: Board) {
 
 /// The whole board as one list. `plot` are KiCad's usual plot settings, `kept` the files of its models.
 pub fn Board.text(b: Board, plot: str, kept: [Kept]) -> str {
-    let s = Sheet { out: std.bytes.Bytes.new() }
+    let s = Sheet { out: std.bytes.Bytes.new(), ids: b.ids.clone() }
     s.put("(kicad_pcb (version 20261031) (generator \"pcbnew\") (generator_version \"10.99\") (general (thickness ${mm(b.thick)}) (legacy_teardrops no))")
     s.page(b)
     s.layers(b)

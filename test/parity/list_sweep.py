@@ -25,7 +25,7 @@ def changes(bases, skip=(), each=1):
     """(name, text) of every change, made in the shortest of `bases` that has the list; `each` is how many lists of a name are tried.
 
     >>> [n for n, _ in changes({'b': '(A 1(B x))'})]
-    ['A-0-none', 'A-0-twice', 'A-0-bare', 'A-0-0-gone', 'A-0-0-0', 'A-0-0--1', 'A-0-0-7', 'A-0-0-300000000', 'B-0-none', 'B-0-twice', 'B-0-bare', 'B-0-0-gone', 'B-0-0-ZZ']
+    ['A-0-none', 'A-0-twice', 'A-0-bare', 'A-0-0-gone', 'A-0-0-0', 'A-0-0--1', 'A-0-0-7', 'A-0-0-300000000', 'A-0-0-ZZ', 'B-0-none', 'B-0-twice', 'B-0-bare', 'B-0-0-gone', 'B-0-0-ZZ']
     """
     first = {}
     for k in sorted(bases, key=lambda k: (len(bases[k]), k)):
@@ -42,7 +42,7 @@ def changes(bases, skip=(), each=1):
             yield t + 'bare', s[:a] + '(' + ' '.join([name] + [s[p:q] for p, q in words]) + ')' + s[b:]
             for j, (p, q) in enumerate(words[:10]):
                 yield f'{t}{j}-gone', s[:p] + s[q:]
-                for w in (['0', '-1', '1', '7', '300000000'] if re.fullmatch(r'-?\d+', s[p:q]) else ['ZZ']):
+                for w in (['0', '-1', '1', '7', '300000000', 'ZZ'] if re.fullmatch(r'-?\d+', s[p:q]) else ['ZZ']):
                     if w != s[p:q]: yield f'{t}{j}-{w}', s[:p] + ('"ZZ"' if s[p] == '"' else w) + s[q:]
 
 

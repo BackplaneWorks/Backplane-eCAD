@@ -102,6 +102,60 @@ if SEED == 1:
     for i, r in enumerate(['ZAux 4 X', 'ZAux 4', 'ZSmoothing 5 0', 'ZSmoothing 3 0', 'ZClearance 5 Q', 'ZClearance 5', 'ZPriority -3', 'ZInfo 0 1 "' + 'x' * 1100 + '"', 'ZCorner 5', '$POLYSCORNERS\nx\n$endPOLYSCORNERS', 'ZLayer 40', 'ZLayer -3', 'ZOptions 0 32 S']): c(f'zone{i}', zone(r))
     c('told', zone('ZOptions 1 16 F 1 2'), part(T0, pad(shape='"1" C 0 0 0 0 0'))); c('toldbad', zone('ZOptions 1 16 F 1 2'), draw('0 x'))
 
+    # Numbers that are not usual, in each place that has one
+    REALS = ['inf', '-inf', 'nan', '-nan', 'Infinity', 'nan(12)x', 'NaN(', 'infinite', '1e5', '99999999', '-99999999', '1e-3', '.', '-', '- 5', '+5', '5.', '-.5', '1' * 400, '0.' + '0' * 400 + '1', '0x10', '1.5.2', '\v5', '5\f', '846.5', '-0', '123456789012345678901234567890']
+    WHOLE = ['99999999999', '-99999999999', '4294967296', '4294967297', '4294967317', '1' * 30, '-' + '1' * 30, '+3', '- 3', '-3', '2147483647', '-2147483648', '0x12', '', 'inf']
+    BITS = ['-1', '+8000', '-8000', '0x8000', '0x', '100000000008000', '11111111111111111', '1FFFFFFFFFFFFFFFF', '-FFFFFFFFFFFFFFFFF', 'x8000', '00888000G']
+    def parts(x): return part(T0, x)
+    SPOTS = {
+        'thick': lambda v: dict(gen=general(f'LayerCount 2\nBoardThickness {v}\n')), 'set': lambda v: dict(sets=f'TrackWidth {v}\nViaMinSize {v}\nGridOrigin 5 {v}\nTextPcbSize {v} 600\n'), 'ratio': lambda v: dict(sets=f'Pad2PasteClearanceRatio {v}\n'),
+        'line': lambda v: [parts(f'DS {v} 2 3 4 5 21')], 'line2': lambda v: [parts(f'DS 1 2 3 {v} 5 21')], 'pen': lambda v: [parts(f'DS 1 2 3 4 {v} 21')], 'ring': lambda v: [parts(f'DC 0 0 {v} 0 5 21')], 'arc': lambda v: [parts(f'DA 0 0 300 0 {v} 5 21')], 'arcat': lambda v: [parts(f'DA 0 {v} 300 0 900 5 21')], 'area': lambda v: [parts(f'DP 0 0 0 0 3 5 21\nDl 0 0\nDl {v} 0\nDl 0 9')],
+        'high': lambda v: [parts(f'T2 0 0 {v} 500 0 80 N V 21 N"a"')], 'wide': lambda v: [parts(f'T2 0 0 500 {v} 0 80 N V 21 N"a"')], 'turn': lambda v: [parts(f'T2 0 0 500 500 {v} 80 N V 21 N"a"')], 'ink': lambda v: [parts(f'T2 0 0 500 500 0 {v} N V 21 N"a"')], 'at': lambda v: [parts(f'T2 0 {v} 500 500 0 80 N V 21 N"a"')],
+        'size': lambda v: [parts(pad(shape=f'"1" R {v} 550 0 0 900'))], 'lean': lambda v: [parts(pad(shape=f'"1" T 550 550 {v} 0 900'))], 'padturn': lambda v: [parts(pad(shape=f'"1" R 550 350 0 0 {v}'))], 'hole': lambda v: [parts(pad(f'Dr {v} 0 0'))], 'slot': lambda v: [parts(pad(f'Dr 300 0 0 O 300 {v}'))], 'off': lambda v: [parts(pad(f'Dr 300 {v} 0'))], 'padat': lambda v: [parts(pad(f'Po {v} 0'))],
+        'bits': lambda v: [parts(pad(f'Le {v}', f'.SolderMask {v}', f'.LocalClearance {v}', f'.ThermalGap {v}', f'.ThermalWidth {v}'))], 'share': lambda v: [parts(pad(f'.SolderPasteRatio {v}')), parts(f'.SolderPasteRatio {v}')], 'mask': lambda v: [parts(f'.SolderMask {v}\n.SolderPaste {v}\n.LocalClearance {v}')], 'put': lambda v: [part(T0, T1, at=f'Po {v} 20000 900 15 4A0B1C2D 4A0B1C2E ~~')],
+        'draw': lambda v: [draw(f'0 {v} 0 1000 0 100')], 'drawpen': lambda v: [draw(f'0 0 0 1000 0 {v}')], 'drawarc': lambda v: [draw('2 0 0 1000 0 100', f'24 0 {v} 0 0')], 'bend': lambda v: [draw('5 0 0 5000 5000 100', f'21 0 0 1A 0 {v} 5000 4000 -1000')],
+        'text': lambda v: [text('Te "a"', f'Po {v} 0 600 800 120 0')], 'textwide': lambda v: [text('Te "a"', f'Po 0 0 {v} 800 120 0')], 'textink': lambda v: [text('Te "a"', f'Po 0 0 600 800 {v} 0')], 'textturn': lambda v: [text('Te "a"', f'Po 0 0 600 800 120 {v}')],
+        'track': lambda v: [track(f'Po 0 0 0 {v} 0 80 -1', 'De 15 0 1 0 0')], 'trackpen': lambda v: [track(f'Po 0 0 0 1000 0 {v} -1', 'De 15 0 1 0 0')], 'via': lambda v: [track(f'Po 3 0 0 0 0 600 {v}', 'De 15 1 1 0 0')], 'zone': lambda v: [zone(f'ZCorner {v} 100 0')], 'zonegap': lambda v: [zone(f'ZClearance {v} I', f'ZOptions 0 32 F {v} 200')], 'zoneink': lambda v: [zone(f'ZMinThickness {v}')], 'ease': lambda v: [zone(f'ZSmoothing 2 {v}')],
+        'mark': lambda v: [f'$PCB_TARGET\nPo 1 20 35000 {v} 3000 {v} 4B\n$EndPCB_TARGET'], 'model': lambda v: [parts(f'$SHAPE3D\nNa "x"\nSc 1 {v} 1\n$EndSHAPE3D')], 'modelat': lambda v: [parts(f'$SHAPE3D\nNa "x"\nOf 1 2 {v}\n$EndSHAPE3D')],
+        'dim': lambda v: [dim(f'0 0 9000 0', f'0 {v}', '9000 1000')], 'dimpen': lambda v: [dim(f'0 0 9000 0', f'0 1000', '9000 1000', po=f'Po 40000 41500 600 800 {v} 0 1')],
+    }
+    INTS = {
+        'count': lambda v: dict(gen=general(nets=v)), 'net': lambda v: dict(nets=NETS + f'$EQUIPOT\nNa {v} "Z"\n$EndEQUIPOT\n'), 'layers': lambda v: dict(gen=general(f'LayerCount {v}\n')), 'named': lambda v: dict(sets=f'Layer[{v}] Neu signal\n'),
+        'shape': lambda v: [parts(f'DS 1 2 3 4 5 {v}')], 'points': lambda v: [parts(f'DP 0 0 0 0 {v} 5 21\nDl 0 0\nDl 5 0\nDl 0 9')], 'kind': lambda v: [parts(f'T{v} 0 0 500 500 0 80 N V 21 N"a"')], 'on': lambda v: [parts(f'T2 0 0 500 500 0 80 N V {v} N"a"')], 'turned': lambda v: [part(T0, T1, pad(), at=f'Po 0 20000 {v} 15 4A0B1C2D 4A0B1C2E ~~')], 'side': lambda v: [part(T0, T1, pad(), at=f'Po 0 20000 0 {v} 4A0B1C2D 4A0B1C2E ~~')],
+        'padnet': lambda v: [parts(pad(f'Ne {v} "GND"'))], 'joined': lambda v: [parts(pad(f'.ZoneConnection {v}')), parts(f'.ZoneConnection {v}')], 'drawn': lambda v: [draw(f'{v} 0 0 1000 0 100')], 'drawnon': lambda v: [draw('0 0 0 1000 0 100', f'{v} 0 0 0 0')], 'texton': lambda v: [text('Te "a"', 'Po 0 0 600 800 120 0', f'De {v} 1 0 Normal')], 'textway': lambda v: [text('Te "a"', 'Po 0 0 600 800 120 0', f'De 21 {v} 0 Normal')],
+        'run': lambda v: [track('Po 0 0 0 1000 0 80 -1', f'De {v} 0 1 0 0')], 'runnet': lambda v: [track('Po 0 0 0 1000 0 80 -1', f'De 15 0 {v} 0 0')], 'runkind': lambda v: [track('Po 3 0 0 1000 0 80 -1', f'De 15 {v} 1 0 0')], 'reach': lambda v: [track(f'Po {v} 0 0 0 0 600 -1', 'De 240 1 1 0 0')], 'zonenet': lambda v: [zone(f'ZInfo 5 {v} "GND"')], 'zoneon': lambda v: [zone(f'ZLayer {v}')], 'rank': lambda v: [zone(f'ZPriority {v}')], 'eased': lambda v: [zone(f'ZSmoothing {v} 100')],
+        'end': lambda v: [zone(f'ZCorner 200 100 {v}')], 'markon': lambda v: [f'$PCB_TARGET\nPo {v} {v} 35000 100 3000 50 4B\n$EndPCB_TARGET'], 'dimon': lambda v: [dim('0 0 9000 0', '0 1000', '9000 1000', ge=f'Ge 1 {v} 7')],
+    }
+    HEX = {'ly': lambda v: dict(gen=general(f'Ly {v}\n')), 'enabled': lambda v: dict(gen=general(f'LayerCount 4\nEnabledLayers {v}\n')), 'padon': lambda v: [parts(pad(f'At SMD N {v}')), parts(pad(f'At STD N {v}'))], 'edited': lambda v: [part(T0, at=f'Po 1 2 0 15 {v} 4B00AA11 FP')]}
+    for spots, all_ in ((SPOTS, REALS), (INTS, WHOLE), (HEX, BITS)):
+        for k, f in spots.items():
+            for i, v in enumerate(all_):
+                x = f(v)
+                # Room for two thousand million nets is more than the memory KiCad gets here.
+                if k in ('count', 'net') and v == '2147483647': continue
+                if k == 'layers' and v[:1] in '123456789' and v != '4294967297': continue
+                c(f'odd_{k}_{i}', **x) if isinstance(x, dict) else c(f'odd_{k}_{i}', *x)
+    for n in (18, 24, 30, 31, 32, 33, 34, 40, 47, 64): c(f'deep{n}', *marks, *lines, *runs, part(T0, T1, pad('At STD N 00E0FFFF'), pad('At SMD N 00888000'), pad('At SMD N 00880002')), zone(layer=1), zone(layer=3), zone(layer=15), gen=general(f'LayerCount {n}\n'))
+    # Ids: whole ones in every way to write them, and none
+    U = '68183921-93a5-49ac-91b0-49d05a0e1647'
+    for i, u in enumerate([U, U.upper(), U.replace('-', ''), '{' + U + '}', '{' + U.replace('-', '') + '}', '{' + U, U + '}', U[:-1], U + '0', U[:-1] + 'g', U.replace('-', '_'), '00000000-0000-0000-0000-000000000000', '4B00AA1', '123456789', '', '~~']):
+        c(f'id{i}_part', part(T0, at=f'Po 1 2 0 15 0 {u} ~~').replace('Sc 4A0B1C2E\n', '')); c(f'id{i}_sc', part(T0).replace('Sc 4A0B1C2E', f'Sc {u}')); c(f'id{i}_run', track('Po 0 0 0 1000 0 80 -1', f'De 15 0 1 {u}')); c(f'id{i}_via', track('Po 3 0 0 0 0 600 -1', f'De 15 1 1 {u}')); c(f'id{i}_zone', zone(f'ZInfo {u} 1 "GND"'))
+        c(f'id{i}_draw', draw('0 0 0 9 9 10', f'24 0 0 {u}')); c(f'id{i}_text', text('Te "a"', f'De 21 1 {u} Normal')); c(f'id{i}_mark', f'$PCB_TARGET\nPo 1 20 35000 100 3000 50 {u}\n$EndPCB_TARGET'); c(f'id{i}_dim', dim('0 0 9000 0', '0 1000', '9000 1000', ge=f'Ge 1 24 {u}')); c(f'id{i}_path', part(T0, f'AR /{u}/4B'))
+    # Words that are missing, and lines that end early or go on and on
+    for i, x in enumerate([pad('At'), pad('At SMD'), pad('At SMD N'), pad('Dr 300 0 0 O'), pad('Dr 300 0 0 O 300'), pad('Dr 300 0 0 Q'), pad('Ne 77 "x"'), pad('Ne -1 ""'), pad(shape='"1"'), pad(shape='"1" \xe9 5 5 0 0 0'), pad(shape='"1" \x01 5 5 0 0 0'), pad(shape='"1" \x7f 5 5 0 0 0'), 'D', 'D\t1 2 3 4 5 21', 'DZ 1 2', '$SHAPE3D\nNa "\xe9\u20ac.wrl"\n$EndSHAPE3D',
+                          '$SHAPE3D\nNa "x"\nSc 1 2 3 \xe9\n$EndSHAPE3D', '$SHAPE3D\nNa "x"\nSc 1 2 \xe93\n$EndSHAPE3D', '$SHAPE3D\nNa "x"\nSc 1e1 0x10 .5e1\nRo 1\t2\v3 4\n$EndSHAPE3D', '$SHAPE3D\nNa "x"\nSc 1e999 1 1\n$EndSHAPE3D', '$SHAPE3D\nNa "x"\nSc 1e-320 1 1\n$EndSHAPE3D', '$SHAPE3D\nNa "x"\n Sc 1 1 1\nOf 1 1 1 1e999\n$EndSHAPE3D']): c(f'bare{i}', part(T0, x))
+    c('latin', part(T0, '$SHAPE3D\nNa "\xe9.wrl"\n$EndSHAPE3D', name='\xe9 \xff'), head=HEAD); put('latin1', (HEAD + general() + NETS + part('T0 0 0 5 5 0 5 N V 21 N"\xe9"', '$SHAPE3D\nNa "\xe9.wrl"\nSc 1 1 1 \xe9\n$EndSHAPE3D', 'Cd \xe9', 'Kw \xe9', pad(shape='"\xe9" C 5 5 0 0 0'), name='a\xe9\xff') + '\n$EndBOARD\n').encode('latin1'))
+    for i, n in enumerate(['a\tb', 'a\x01b', 'a\x7f', '\u20ac', '\v\f', 'a\x1f']): c(f'nameodd{i}', part(T0, name=n))
+    for i, x in enumerate(['$GENERAL\nUnits\n$EndGENERAL', '$SETUP\nTrackWidth 5\n', '$SETUP\nTrackWidthList 5\nTrackWidthList 7\nViaSizeList 5\nViaSizeList 9\n', text('De 21 1'), text('De 21 1 0'), text('De 21'), zone('ZClearance 5'), zone('ZInfo'), zone('ZInfo 5'), '$CZONE_OUTLINE\n' + FILL + '\n$endCZONE_OUTLINE', '$CZONE_OUTLINE\n$endCZONE_OUTLINE', '$CZONE_OUTLINE\nZCorner 0 0 0\nZCorner 900 0 0\nZCorner 900 900 1\n$endCZONE_OUTLINE', '$CZONE_OUTLINE\nZMinThickness 0\nZCorner 0 0 0\nZCorner 900 0 0\nZCorner 900 900 1\n$endCZONE_OUTLINE', '$CZONE_OUTLINE\nZLayer 0\nZCorner 0 0 0\nZCorner 900 0 0\nZCorner 900 900 1\n$endCZONE_OUTLINE',
+                          draw('2 0 0 1000 0 100', '24 0'), draw('2 0 0 1000 0 100', '24'), '$DRAWSEGMENT\nPo 2 0 0 1000 0 100\n$EndDRAWSEGMENT', '$DRAWSEGMENT\nDe 24 0 900 0 0\nPo 2 0 0 1000 0 100\n$EndDRAWSEGMENT', *[draw(f'{k} 0 0 1000 500 100', f'24 0 {a} 0 0') for k in (-2, -1, 4, 6, 7, 8, 9, 77) for a in (0, 900)], '$COTATION\nGe 1 24\n$endCOTATION', '$COTATION\nPo 1 2 3 4 -5 6\nSb 0 1 2 3 4 -5\n$endCOTATION', '$PCB_TARGET\nPo 1 20 35000 100 3000 50\n$EndPCB_TARGET', '$TRACK\nPo 0 0 0 1000 0 80 -1\nDe 15 0 1\n$EndTRACK', '$TRACK\nPo 3 0 0 1000 0 80 -1\nDe 15 1 1\n$EndTRACK', '$ZONE\nPo 0 0 0 1000 0 80 -1\nDe 15 0 1\n$EndZONE']): c(f'miss{i}', x)
+    for n in (4990, 4998, 4999, 5000, 5001, 9999, 10000, 10001, 70000, 300000): c(f'long{n}', text('Te "' + 'x' * (n - 5) + '"', 'Po 0 0 600 800 120 0'), '# ' + 'y' * (n - 3) + '\n' + part(T0, 'Cd ' + 'z' * n, 'Po 5 5', name='N' * n))
+    # A part that is put down again after what it has
+    ALL = [T0, T1, 'T2 100 200 400 300 450 60 M V 20 I "a"', 'T3 100 300 400 300 0 60 N I 20 N "hid"', 'DS -500 0 501 100 60 21', 'DC 0 0 300 0 60 21', 'DA 0 0 300 7 900 60 21', 'DP 0 0 0 0 4 60 0\nDl 0 0\nDl 500 0\nDl 500 3\nDl 0 500', pad('Dr 320 10 0', 'Po 100 33'), pad(shape='"2" R 500 300 0 0 450')]
+    for i, (a, b) in enumerate([(a, b) for a in ('Po 0 0 0 15 0 1', 'Po 10000 20000 900 15 0 1', 'Po 777 -333 1234 0 0 1') for b in ('Po 5000 5000 0 15 0 2', 'Po 1000 2000 900 0 0 2', 'Po -1001 2003 -450 15 0 2', 'Po 3 4 333 15 0 2')]): c(f'again{i}', part(*ALL, b, *ALL, at=a)); c(f'later{i}', part(*ALL, a, b, at='Li x'))
+    # Settings for plotting, in which KiCad takes some words apart its own way
+    for i, x in enumerate(['(mirror true) (mirror', '(mirror "true")', '(mirror)', '(mirror true false)', '(nothing 1 2 (a b) 3)', 'mirror true', '(pcbplotparams (mirror true))', '((mirror true))', '(mirror true))', '(mode x)', '(mode 1.5)', '(mode 99999999999)', '(hpglpendiameter 15.5)', '(pscolor)', '(pscolor 5)', '(outputdirectory)', '(outputdirectory 5)', '(outputdirectory a\\b)', '(outputdirectory "a\\\\b")', '(outputdirectory "a\\x41")', '(outputdirectory "a)', '(layerselection x)', '(layerselection 0x00000000_00000001)', '(layerselection 0x1)', '(layerselection 1 2)', '(outputformat 9)', '(outputformat -1)', '(outputformat x)', '(drillshape 1.5)', '(scaleselection -3)', '(gerberprecision 5)', '(gerberprecision 99)', '(dashed_line_dash_ratio 12.5)', '(dashed_line_gap_ratio x)', '(svgprecision 9)', '(pngdpi 300)', '(pngantialias no)', '(plot_on_all_layers_selection 0x0000030_80000001)', '(plot_on_all_layers_selection 5)', '(mirror true) # x', '(mirror true) ; x', '(mirror \xe9)', '(\xe9 1)', '(excludeedgelayer false) (excludeedgelayer false)', '(mirror true) x', '(viasonmask maybe)', '()', '(1 2)', '(linewidth)', '(linewidth (mirror true))']):
+        for j, w in enumerate(('(pcbplotparams {})', '{}')): c(f'plotodd{i}-{j}', sets='PcbPlotParams ' + w.format(x) + '\n')
+
 # KiCad fills the computer's memory over some damaged files.
 resource.setrlimit(resource.RLIMIT_AS, (6 << 30, 6 << 30))
 
@@ -168,12 +222,12 @@ if reopen_only or (SEED == 1 and not ONLY):
 
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 
-# The ids that come of times in the file, which the comparison above leaves out.
+# The ids that come of times in the file, which the comparison above leaves out. Their order is that of KiCad 11.
 OLD = re.compile(r'\(uuid "(00000000-0000-0000-0000-[0-9a-f]{12})"\)')
 def ids(f, which):
     out = f + '.' + str(which)
     subprocess.run([sys.argv[1 + which], 'pcb', 'import', '-o', out, f], capture_output=True)
-    return OLD.findall(open(out).read()) if os.path.exists(out) else None
+    return sorted(OLD.findall(open(out).read())) if os.path.exists(out) else None
 def same_ids(f):
     a = ids(f, 0)
     return a is None or a == ids(f, 1)

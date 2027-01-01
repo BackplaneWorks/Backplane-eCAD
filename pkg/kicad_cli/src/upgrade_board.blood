@@ -1056,8 +1056,17 @@ priv fn with_ids(move t: kicad_sexpr.Tree, path: str) -> kicad_sexpr.Tree {
     if head == "footprint" || head == "kicad_pcb" {
         for i in 0..out.len() { if has_id(out[i]) { let x = taken(mut out, i); out[i] = with_ids(move x, "$path/$i") } }
     }
+    let own: Option<kicad_sexpr.Tree> = .None
+    for x in out { if x.is("uuid") { own = .Some(x.clone()) } }
+    let id = own ?? made_id(path)
+    if head == "dimension" {
+        // A dimension is its own text for KiCad, so both have one id.
+        for i in 0..out.len() {
+            if !out[i].is("gr_text") || out[i].find("uuid") is .Some(_) { continue }
+            out[i] = id_after(taken(mut out, i), id.clone(), ["at", "unlocked", "layer", "hide"])
+        }
+    }
     if !bare { return .List(move out) }
-    let id = made_id(path)
     let before: [str] = match head {
         "footprint" => ["layer"],
         "model" => ["type"],
@@ -1066,8 +1075,16 @@ priv fn with_ids(move t: kicad_sexpr.Tree, path: str) -> kicad_sexpr.Tree {
         "image" => ["at", "layer", "scale", "data"],
         "barcode" => ["locked", "at", "layer", "size", "text", "text_height", "type", "ecc_level", "hide", "knockout", "margins"],
         "gr_text_box" | "fp_text_box" => ["locked", "start", "end", "pts", "angle", "margins", "layer"],
+        "dimension" => ["locked", "type", "layer"],
+        "group" => [],
         _ => BEFORE_ID,
     }
+    id_after(.List(move out), move id, before)
+}
+
+/// A list with its id behind the last of the kinds in `before`.
+priv fn id_after(move t: kicad_sexpr.Tree, move id: kicad_sexpr.Tree, before: [str]) -> kicad_sexpr.Tree {
+    let out = opened(move t)
     let at: u64 = 0
     for i in 0..out.len() { if i == 0 || out[i] is .Atom(_) || before.any({ b => out[i].is(b) }) { at = i + 1 } }
     let whole: Vec<kicad_sexpr.Tree> = []
@@ -2711,6 +2728,23 @@ test "upgrading a board omits empty embedded file blocks" {
     let part = board.find("footprint") ?? .List([])
     assert part.head() == "footprint"
     assert part.find("embedded_files").is_none()
+}
+
+test "a dimension and its text share one id, each after its layer" {
+    let t = with_ids(kicad_sexpr.tree("(dimension (type aligned) (layer \"Dwgs.User\") (pts (xy 0 0) (xy 9 0)) (height 1) (gr_text \"9\" (at 4 1 0) (layer \"Dwgs.User\") (effects (font (size 1 1)))))")?, "1")
+    let says = t.find("gr_text") ?? .List([])
+    assert t.parts()[3].is("uuid")
+    assert says.parts()[4].is("uuid")
+    assert t.value("uuid", 0) == says.value("uuid", 0)
+    // One the dimension had stays, and its text gets it.
+    let old = with_ids(kicad_sexpr.tree("(dimension (type aligned) (layer \"F.Fab\") (uuid \"a\") (gr_text \"9\" (at 4 1 0) (layer \"F.Fab\")))")?, "1")
+    assert old.value("uuid", 0) == "a"
+    assert (old.find("gr_text") ?? .List([])).value("uuid", 0) == "a"
+}
+
+test "the id of a locked group comes right after its name" {
+    let t = with_ids(kicad_sexpr.tree("(group \"g\" (locked yes) (members \"a\"))")?, "1")
+    assert t.parts()[2].is("uuid")
 }
 
 test "the id of a text box comes after its layer" {

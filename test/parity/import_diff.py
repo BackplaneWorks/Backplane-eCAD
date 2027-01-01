@@ -5,7 +5,7 @@
 
 Set KICAD_IMPORT_COMPARE_11=1 for the 20261217 KiCad 11 oracle. It checks both file headers separately,
 and leaves out the settings of rule areas that KiCad 11 no longer writes.
-Ids are new on every import, so they do not count, nor does the packing of the files kept in the board (their checksums do).
+Ids are new on every import, so only where they stand counts; the packing of the files kept in the board does not count (their checksums do).
 Items are matched as sets; --order also wants the same order. Beside each board, the footprint library made with it and its
 table are compared too. Exit code 0 when all is the same, 1 when not.
 """
@@ -41,7 +41,8 @@ def plain(t):
     if t and t[0] == "data" and len(t) > 1:
         return None
     if t and t[0] in ("uuid", "tstamp"):
-        return None
+        # The id itself is new each time, but it has its place.
+        return f"({t[0]})"
     if t and t[0] == "members":
         # Compare member counts because imports assign fresh IDs.
         return f"(members {len(t) - 1})"

@@ -359,8 +359,9 @@ fn parse_attr_val(c: Cadstar, k: u64) -> CadSchAttrVal {
 }
 
 fn parse_sch_shape(c: Cadstar, k: u64) -> CadSchShape fails { Broken } {
-    let s = CadSchShape { kind: c.nodes[k].name.clone(), vertices: c.corners(k)? }
-    for h in c.holes(k) { s.cutouts.push(c.corners(h)?) }
+    c.take_outline(k)?
+    let s = CadSchShape { kind: c.nodes[k].name.clone(), vertices: c.corners(k) }
+    for h in c.holes(k) { s.cutouts.push(c.corners(h)) }
     s
 }
 
@@ -651,7 +652,7 @@ fn parse_sch_net(c: Cadstar, k: u64) -> CadSchNet fails { Broken } {
             n.danglers.insert(move id, move d)
         } else if nm == "CONN" {
             let conn = CadSchConn { start_node: c.s(ch, 0), end_node: c.s(ch, 1), route_code: c.s(ch, 2), layer: c.s(ch, 3) }
-            if c.first(ch, "PATH") is .Some(pa) { conn.path = c.corners(pa)? }
+            if c.first(ch, "PATH") is .Some(pa) { c.take_outline(pa)?; conn.path = c.corners(pa) }
             if c.first(ch, "CONLINECODE") is .Some(lc) { conn.line_code = c.s(lc, 0) }
             n.conns.push(move conn)
         }

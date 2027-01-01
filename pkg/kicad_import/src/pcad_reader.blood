@@ -225,28 +225,26 @@ fn trimmed_start(s: str) -> str {
     s[k..s.len()].clone()
 }
 
-/// A whole number, .None for what is not only that.
+/// The whole number that C reads at the start of a text, .None where there is none or it is too large for it.
 fn pcad_whole(s: str) -> Option<i64> {
-    let w = trimmed_start(s)
-    let bare = if w.starts_with("-") || w.starts_with("+") { w[1..w.len()].clone() } else { w.clone() }
-    if bare.is_empty() || bare.len() > 9 { return .None }
-    let v: i64 = 0
-    for i in 0..bare.len() { let c = bare.byte(i); if c < '0' || c > '9' { return .None }; v = v * 10 + (c - '0').to_i64() }
-    .Some(if w.starts_with("-") { -v } else { v })
+    let i: u64 = 0
+    while i < s.len() && gap(s.byte(i)) { i += 1 }
+    let minus = i < s.len() && s.byte(i) == '-'
+    if i < s.len() && (minus || s.byte(i) == '+') { i += 1 }
+    let (v, n): (i64, u64) = (0, 0)
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        // Reckoned below zero, where there is one more.
+        let c = (s.byte(i) - '0').to_i64()
+        if v < (-9223372036854775807 + c) / 10 && v * -1 > (9223372036854775807 - c) / 10 { return .None }
+        v = v * 10 - c
+        i += 1
+        n += 1
+    }
+    if n == 0 { .None } else { .Some(if minus { v } else { -v }) }
 }
 
-/// A real number as C reads it. KiCad goes on with whatever it finds after a word that is none, so that is left to it.
-fn pcad_real(s: str) -> f64 fails { Broken } {
-    let w = trimmed_start(s)
-    let digits = false
-    for i in 0..w.len() {
-        let c = w.byte(i)
-        if c >= '0' && c <= '9' { digits = true } else if !(c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { fail broken("") }
-    }
-    if !digits { fail broken("") }
-    let bare = if w.starts_with("+") { w[1..w.len()].clone() } else { w }
-    (try std.num.parse_f64(bare)).ok() ?? fail broken("")
-}
+/// A real number as C reads it, 0 for what is none.
+fn pcad_real(s: str) -> f64 { c_real(s) ?? 0.0 }
 
 /// The next length in `s` from `at` on, with `unit` when it has none of its own.
 fn pcad_measure(s: str, mut at: u64, unit: str) -> str {
@@ -263,18 +261,15 @@ fn pcad_measure(s: str, mut at: u64, unit: str) -> str {
 fn pcad_ends(c: u8) -> bool { c == '.' || c == ',' || (c >= '0' && c <= '9') }
 
 /// A length in KiCad's units: millimetres when its last letter is an m, else mils.
-fn pcad_length(word: str) -> f64 fails { Broken } {
+fn pcad_length(word: str) -> f64 {
     let s = trimmed(word)
     if s.is_empty() { return 0.0 }
     let metric = s.byte(s.len() - 1) == 'm'
     let (from, to): (u64, u64) = (0, s.len())
     while to > 0 && !pcad_ends(s.byte(to - 1)) { to -= 1 }
     while from < to && !(pcad_ends(s.byte(from)) || s.byte(from) == '-' || s.byte(from) == '+') { from += 1 }
-    let v = pcad_real(s[from..to])?
-    let nm = if metric { std.f64.round(v * 1000000.0) } else { v * 25400.0 }
-    // Places KiCad still reckons with in whole numbers.
-    if !(nm > -1000000000.0 && nm < 1000000000.0) { fail broken("") }
-    nm
+    let v = pcad_real(s[from..to])
+    if metric { in_32_bits(v * 1000000.0 + (if v > 0.0 { 0.5 } else { -0.5 })).to_f64() } else { v * 25400.0 }
 }
 
 /// Letters made small, Cyrillic ones too.
@@ -306,6 +301,8 @@ test "P-CAD's brackets" {
     let t = read_pcad_tree(d, "x.PCB") catch { _ => PcadTree { all: [] } }
     assert t.all.len() == 3 && (t.all[1].word ?? "") == "a b\nc" && t.all[2].text == " 1.5 2mm 7"
     let at: u64 = 0
-    assert pcad_measure(t.all[2].text, mut at, "mil") == "1.5mil" && (pcad_length(pcad_measure(t.all[2].text, mut at, "mil")) catch { _ => 0.0 }) == 2000000.0
-    assert pcad_small("ABЯЁҐ") == "abяёґ" && pcad_whole(" -12") == .Some(-12) && pcad_whole("1x") is .None
+    assert pcad_measure(t.all[2].text, mut at, "mil") == "1.5mil" && pcad_length(pcad_measure(t.all[2].text, mut at, "mil")) == 2000000.0
+    assert pcad_small("ABЯЁҐ") == "abяёґ" && pcad_whole(" -12") == .Some(-12) && pcad_whole("1x") == .Some(1) && pcad_whole("x1") is .None
+    assert pcad_whole("9223372036854775807") == .Some(9223372036854775807) && pcad_whole("9223372036854775808") is .None && pcad_whole("-92233720368547758070") is .None
+    assert pcad_length("3000mm") == -2147483648.0 && pcad_length("-0.0000015mm") == -2.0 && pcad_length("xmil") == 0.0
 }

@@ -10,6 +10,19 @@ struct PcSch {
     fields: Map<str,str>
 }
 
+/// A length as KiCad's boards have it. What is no plain number, or too far for a sheet, is left to KiCad.
+fn pc_length(word: str) -> f64 fails { Broken } {
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c >= '0' && c <= '9' {
+            let v = pcad_length(word)
+            if !(v > -1000000000.0 && v < 1000000000.0) { fail broken("") }
+            return v
+        }
+    }
+    if trimmed(word).is_empty() { 0.0 } else { fail broken("") }
+}
+
 fn PcSch.child(o: PcSch, i: u64, name: str) -> u64 { o.t.find(i,name) ?? 0 }
 fn PcSch.word(o: PcSch, i: u64) -> str { trimmed(o.t.all[i].word ?? "") }
 fn PcSch.val(o: PcSch, i: u64, name: str) -> str { o.t.word_in(i,name) ?? "" }
@@ -20,12 +33,12 @@ fn PcSch.angle(o: PcSch, i: u64) -> i64 {
 fn PcSch.mils(o: PcSch, i: u64, name: str, fallback: f64) -> f64 fails { Broken } {
     let k = o.t.find(i,name) ?? return fallback
     let pos: u64 = 0
-    pcad_length(pcad_measure(o.t.all[k].text,mut pos,o.unit))? / 25400.0
+    pc_length(pcad_measure(o.t.all[k].text,mut pos,o.unit))? / 25400.0
 }
 fn PcSch.pair(o: PcSch, i: u64) -> (f64,f64) fails { Broken } {
     let pos: u64 = 0
-    let x = pcad_length(pcad_measure(o.t.all[i].text,mut pos,o.unit))?
-    let y = pcad_length(pcad_measure(o.t.all[i].text,mut pos,o.unit))?
+    let x = pc_length(pcad_measure(o.t.all[i].text,mut pos,o.unit))?
+    let y = pc_length(pcad_measure(o.t.all[i].text,mut pos,o.unit))?
     (x / 25400.0, y / 25400.0)
 }
 fn PcSch.points(o: PcSch, i: u64, lib: bool) -> Vec<kicad_plot.P> fails { Broken } {

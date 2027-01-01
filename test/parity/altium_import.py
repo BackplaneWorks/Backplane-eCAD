@@ -12,6 +12,8 @@ import math, os, random, re, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.stdout.reconfigure(errors='backslashreplace')  # names of files need not be UTF-8
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from orcad_design import compound, streams

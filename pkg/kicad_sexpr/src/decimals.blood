@@ -1,0 +1,38 @@
+namespace kicad_sexpr
+
+/// More decimals than a whole number holds, all of them exact.
+pub fn push_long(mut out: std.bytes.Bytes, a: f64, digits: u64) {
+    let whole = std.f64.floor(a)
+    let rest = a - whole
+    // What comes after the point in 32 bits at a time, which is enough for the smallest number there is.
+    let parts: Vec<u64> = []
+    for _ in 0..34u64 { rest *= 4294967296.0; let n = std.f64.floor(rest); parts.push(n.to_u64()); rest -= n }
+    let said: Vec<u64> = []
+    for _ in 0..digits {
+        // A number ends at some point; what follows are zeroes, however many.
+        if !parts.any({ n => n != 0 }) { break }
+        let over: u64 = 0
+        for k in 0..34u64 { let i = 33 - k; let n = parts[i] * 10 + over; parts[i] = n & 4294967295; over = n >> 32 }
+        said.push(over)
+    }
+    let half: u64 = 2147483648
+    let more = false
+    for i in 1..34u64 { if parts[i] != 0 { more = true } }
+    let up = parts[0] > half || (parts[0] == half && (more || said[said.len() - 1] % 2 == 1))
+    let i = said.len()
+    while up && i > 0 { i -= 1; if said[i] == 9 { said[i] = 0 } else { said[i] += 1; up = false } }
+    out.push_u64(whole.to_u64() + if up { 1 } else { 0 })
+    out.push_byte('.')
+    for d in said { out.push_byte('0' + d.to_u8()) }
+    for _ in said.len()..digits { out.push_byte('0') }
+}
+
+test "exact decimals" {
+    let b = std.bytes.Bytes.new()
+    push_long(mut b, 0.1, 20)
+    push_long(mut b, 2.5, 19)
+    assert b.into_str_lossy() == "0.100000000000000005552.5000000000000000000"
+    let long = std.bytes.Bytes.new()
+    push_long(mut long, 0.5, 3000000)
+    assert long.len() == 3000002
+}
