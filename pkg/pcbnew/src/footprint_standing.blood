@@ -4,16 +4,27 @@ namespace pcbnew.footprint_library;
 // barcodes and pictures in board coordinates, so they have to be carried along; tables, text boxes and points stand in
 // the footprint's own frame and change only when it is turned over.
 
+/// A point of a footprint that goes from one place to another, and to the other side if `over`. Before 20260616 it was kept in
+/// board coordinates in the file.
+pub fn point_along(x: kicad_sexpr.Tree, from: Spot, to: Spot, over: bool, version: i64) -> kicad_sexpr.Tree {
+    if version >= OWN_FRAME { return if over { mirror_point(x) } else { x.clone() } }
+    let .Some(at) = x.find("at") else { return x.clone() }
+    let p = local(Frame { x: from.x, y: from.y, angle: from.angle, back: false, absolute: true }, num(at, 0), num(at, 1))
+    let own: kicad_sexpr.Tree = .List([kicad_sexpr.atom("at"), dec(p.0), dec(if over { -p.1 } else { p.1 })])
+    x.with("at", onto(Spot { x: to.x, y: to.y, angle: to.angle, back: false }, own, "at"))
+}
+
 /// Whether `turned_over` knows this child.
 pub fn turns_over(kind: str) -> bool { kind is "dimension" | "barcode" | "image" | "table" | "fp_text_box" | "point" }
 
-/// A dimension or picture of a footprint that goes from one place to another on the same side.
+/// A dimension, barcode or picture of a footprint that goes from one place to another on the same side.
 pub fn carried(x: kicad_sexpr.Tree, from: Spot, to: Spot, version: i64) -> kicad_sexpr.Tree {
     let f = Frame { x: from.x, y: from.y, angle: from.angle, back: false, absolute: version < OWN_FRAME }
     let g = Frame { x: to.x, y: to.y, angle: to.angle, back: false, absolute: f.absolute }
     let s = Spot { x: to.x, y: to.y, angle: to.angle, back: false }
     match x.head() {
         "dimension" => lay_dimension(dimension(x, f), s, g),
+        "barcode" => lay_barcode(barcode(x, f), s, g),
         "image" => {
             try { lay_picture(picture(x, f, version, |_: str| .None)?, s, g, version, |_: str| .None)? } catch { _ => x.clone() }
         },
@@ -36,4 +47,11 @@ pub fn turned_over(x: kicad_sexpr.Tree, from: Spot, to: Spot, version: i64, over
         "point" => mirror_point(x),
         _ => x.clone(),
     }
+}
+
+/// The packed picture of an image, in one piece.
+pub fn packed_picture(image: kicad_sexpr.Tree) -> str {
+    let whole = ""
+    if image.find("data") is .Some(data) { for i in 1..data.items().len() { whole.push(data.arg(i - 1)) } }
+    whole
 }

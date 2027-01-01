@@ -5,7 +5,7 @@ all of them, and every child must be as in its own. KICAD is a KiCad 17.5 folder
 that this one wrote is opened, too, and opening the result again must change nothing. Needs Pillow."""
 import base64, collections, hashlib, io, os, re, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
-here = os.path.dirname(os.path.abspath(__file__)); V = "-v" in sys.argv; old187 = ([x for x in sys.argv[1:] if x != "-v"] + [""])[2]; pkg, kic = map(os.path.abspath, [x for x in sys.argv[1:] if x != "-v"][:2])
+here = os.path.dirname(os.path.abspath(__file__)); V = "-v" in sys.argv; old187 = ([x for x in sys.argv[1:] if not x.startswith("-")] + [""])[2]; pkg, kic = map(os.path.abspath, [x for x in sys.argv[1:] if not x.startswith("-")][:2])
 # The footprints, the layers and the reader are those of the test for saving drawings.
 exec(compile(open(here + "/library_drawings_live.py").read().split("bad = 0; T0")[0].replace("only = a[2]", "only = None and a[2]"), "drawings", "exec"))
 from PIL import Image

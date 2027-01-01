@@ -150,7 +150,7 @@ priv fn in_format_of(newest: i64, text: str, name: str, version: i64) -> Result<
 }
 
 /// A picture turned top to bottom, as KiCad saves it: always a PNG.
-priv fn picture_over(packed: str) -> Option<pcbnew.footprint_library.Over> {
+pub fn picture_over(packed: str) -> Option<pcbnew.footprint_library.Over> {
     let raw = std.enc.base64_decode_vec(std.bytes.of_str(packed), std.enc.Base64.Standard) catch { _ => return .None }
     let p = kicad_plot.turned_over(kicad_plot.read_loose(raw) ?? return .None, false, true)
     let grown = match kicad_plot.png_facts(raw) { .Some(x) => if x.3 > 0 { x.2.to_f64() / x.3.to_f64() } else { 1.0 }, .None => 1.0 }
@@ -328,7 +328,7 @@ pub fn replicate_layout(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.s
         create_rule_areas: uint(body, 13) != 0, anchor_reference: text(body, 14),
         anchor_id: text(part(body, 15), 1), dry_run: uint(body, 16) != 0, seed: fresh_id(),
     }
-    let r = pcbnew.replicate.replicate(move req) catch { pcbnew.replicate.Refused { why } => return refuse(BAD, why) }
+    let r = pcbnew.replicate.replicate_with(move req, |packed: str| picture_over(packed)) catch { pcbnew.replicate.Refused { why } => return refuse(BAD, why) }
     if !r.dry_run && !r.board.is_empty() {
         if apply_replication(mut d, c, r.board) is .Some(err) { return move err }
     }

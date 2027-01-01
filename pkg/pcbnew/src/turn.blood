@@ -413,14 +413,17 @@ priv fn flip_pad(t: kicad_sexpr.Tree, copper: u64) -> kicad_sexpr.Tree {
 }
 
 /// Footprint `to` placed the way `from` is, both turned and moved by `m`: same side, angle, texts,
-/// pad settings and 3D models. `copper` is the number of copper layers.
-pub fn placed(from: kicad_sexpr.Tree, to: kicad_sexpr.Tree, m: Motion, copper: u64) -> kicad_sexpr.Tree {
+/// pad settings and 3D models. `copper` is the number of copper layers, `version` the format of the
+/// board, and `pictures` holds those of `to` turned over. One that is not there stays as it is, in its new place.
+pub fn placed(from: kicad_sexpr.Tree, to: kicad_sexpr.Tree, m: Motion, copper: u64, version: i64, pictures: Map<str, pcbnew.footprint_library.Over>) -> kicad_sexpr.Tree {
     let src = pose(from)
     let old = pose(to)
     let side = from.find("layer") ?? kicad_sexpr.strings("layer", ["F.Cu"])
     let over = side.arg(0) != to.value("layer", 0)
     let deg = half(src.deg + m.deg)
     let spot_ = spot(m, src.at)
+    let was = pcbnew.footprint_library.spot_of(to)
+    let now = pcbnew.footprint_library.Spot { x: spot_.x, y: spot_.y, angle: pcbnew.geom.round(deg * 1000000.0), back: side.arg(0) == "B.Cu" }
     let texts: Vec<kicad_sexpr.Tree> = []
     let pads: Vec<kicad_sexpr.Tree> = []
     for x in from.items() {
@@ -503,7 +506,15 @@ pub fn placed(from: kicad_sexpr.Tree, to: kicad_sexpr.Tree, m: Motion, copper: u
                 x = all(back, Motion { deg: deg, by: spot_ })
             }
             out.push(move x)
-        } else if h.starts_with("fp_") || h == "dimension" || h == "table" || h == "barcode" || h == "image" || h == "point" {
+        } else if h == "point" {
+            out.push(pcbnew.footprint_library.point_along(x, was, now, over, version))
+        } else if pcbnew.footprint_library.turns_over(h) {
+            out.push(if over {
+                try {
+                    pcbnew.footprint_library.turned_over(x, was, now, version, |packed: str| .Some(pictures.lookup(packed) ?? pcbnew.footprint_library.Over { packed: packed.clone(), grown: 1.0 }))?
+                } catch { _ => x.clone() }
+            } else { pcbnew.footprint_library.carried(x, was, now, version) })
+        } else if h.starts_with("fp_") {
             if over { x = flip_drawing(x, copper) }
             out.push(move x)
         } else { out.push(move x) }
@@ -513,23 +524,7 @@ pub fn placed(from: kicad_sexpr.Tree, to: kicad_sexpr.Tree, m: Motion, copper: u
 }
 
 priv fn flip_drawing(t: kicad_sexpr.Tree, copper: u64) -> kicad_sexpr.Tree {
-    let out = mirrored(t)
-    if t.head() != "point" { out = flip_layers(out, copper) }
+    let out = flip_layers(mirrored(t), copper)
     if t.find("at") is .Some(a) { out = out.with("at", located(a, pcbnew.geom.pt(at_of(a).x, -at_of(a).y))) }
-    if t.head() == "fp_text_box" {
-        out = set(out, kicad_sexpr.atoms("angle", [angle_text(wrap(180.0 - number(t.value("angle", 0))))]))
-        if out.find("effects") is .Some(e) {
-            let words: Vec<str> = []
-            let was = false
-            if e.find("justify") is .Some(j) { for w in j.items() {
-                if w.raw() == "mirror" { was = true } else if w.raw() != "justify" { words.push(w.raw()) }
-            } }
-            if !was { words.push("mirror") }
-            let fx = e.without(["justify"])
-            if !words.is_empty() { fx = set(fx, kicad_sexpr.atoms("justify", words)) }
-            out = out.with("effects", move fx)
-        }
-    }
-    if t.head() == "dimension" { if t.find("height") is .Some(h) { out = out.with("height", kicad_sexpr.atoms("height", [mm(-pcbnew.board.nm(h.arg(0)))])) } }
     out
 }

@@ -210,7 +210,7 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
     if pcbnew.pcb_sync.dispatch(op, input) is .Some(res) {
         return .Some(move res)
     }
-    if pcbnew.replicate.dispatch(op, input)? is .Some(res) {
+    if pcbnew.replicate.dispatch(op, input, |packed: str| kicad_ipc.picture_over(packed))? is .Some(res) {
         return .Some(move res)
     }
     if eeschema.hierarchy.dispatch(op, input) is .Some(res) {
