@@ -143,16 +143,16 @@ fn Made.undo(m: Made) needs { std.sys.Fs } {
 struct LibraryCopy { from: str = "", to: str = "", wrong: str = "", folders: Vec<str> = [], files: Vec<(str, Vec<u8>)> = [] }
 
 /// The library folder `from`, copied into the folder `into`; nowhere when that is empty.
-fn LibraryCopy.of(from: str, into: str) -> LibraryCopy needs { std.sys.Fs } {
+fn LibraryCopy.of(from: str, into: str, standalone: bool = false) -> LibraryCopy needs { std.sys.Fs } {
     if from.is_empty() { return LibraryCopy {} }
     let real = std.sys.Fs.resolve(from) catch { _ => return LibraryCopy { wrong: "The library folder is not accessible." } }
     let why = uncopyable(real)
     if !why.is_empty() { return LibraryCopy { wrong: why } }
     if into.is_empty() { return LibraryCopy { from: real } }
-    let to = kicad_cli.paths.join(into, kicad_cli.paths.leaf(real))
-    if (try std.sys.Fs.lstat(to)).is_ok() { return LibraryCopy { wrong: TAKEN.clone() } }
+    let to = if standalone { into.clone() } else { kicad_cli.paths.join(into, kicad_cli.paths.leaf(real)) }
+    if (try std.sys.Fs.lstat(to)).is_ok() { return LibraryCopy { from: real, wrong: TAKEN.clone() } }
     let there = real_path(to)
-    if there == real || there.starts_with("$real/") { return LibraryCopy { wrong: "The library output must be outside the source library folder." } }
+    if there == real || there.starts_with("$real/") { return LibraryCopy { from: real, wrong: "The library output must be outside the source library folder." } }
     LibraryCopy { from: real, to: to }
 }
 
@@ -232,29 +232,24 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     if design_file(a.report) { std.sys.Stdio.eprintln("The report file must not be a design or library file."); return BAD_ARGS }
     let .Some(target) = find_target(a.target) else { std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: ${target_names()}"); return BAD_ARGS }
     let losses: Vec<Loss> = []
-    let files: Vec<(str, Vec<u8>)> = []
+    let symbol_text = ""
+    let copy = LibraryCopy {}
     let blocked = false
     if sym {
-        let src = std.sys.Fs.read_text(input) catch { _ => fail refuse("a file that cannot be read") }
+        // A directory of symbols is a single library. Load it together so
+        // a symbol can derive from a parent stored in a different file.
+        let src = if led_kind(input) == .Some(.Dir) {
+            let all = eeschema.library.load_symbols(input) catch { _ => fail refuse("a symbol folder that cannot be read") }
+            eeschema.symbol_format.write(all)
+        } else { read_file(input)? }
         let done = downgrade_symbols(src, target, a.omit, false, reading_here("", ""))?
         losses = done.losses.clone()
-        files.push(("", std.bytes.of_str(done.text)))
+        symbol_text = done.text.clone()
     } else {
-        let entries = std.sys.Fs.list(input) catch { _ => { std.sys.Stdio.eprintln("The library folder '$input' does not exist."); return BAD_ARGS } }
-        let at = reading_here("", "")
-        for e in entries {
-            if working_file(e.name) { continue }
-            let path = "$input/${e.name}"
-            if (try std.sys.Fs.list(path)).is_ok() { fail refuse("a folder in a footprint library") }
-            if !e.name.ends_with(".kicad_mod") {
-                files.push((e.name.clone(), std.sys.Fs.read(path) catch { _ => fail refuse("a file that cannot be read") }))
-                continue
-            }
-            let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a file that cannot be read") }
-            let done = downgrade_footprint(src, target, a.omit, at)?
-            merge_losses(mut losses, done.losses)
-            files.push((e.name.clone(), std.bytes.of_str(done.text)))
-        }
+        if led_kind(input) != .Some(.Dir) { std.sys.Stdio.eprintln("The library folder '$input' does not exist."); return BAD_ARGS }
+        copy = LibraryCopy.of(input, if a.dry { "" } else { from_root(output) }, true)
+        // Even a taken output gets the compatibility report.
+        copy.lower(false, target, a, mut losses, reading_here("", ""))?
     }
     for l in losses {
         if l.fate is .Block { blocked = true }
@@ -263,7 +258,7 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     let code = if a.dry { 0 }
         else if blocked { std.sys.Stdio.eprintln("Cannot export: the library uses features the target cannot represent."); REFUSED }
         else if !losses.is_empty() && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); REFUSED }
-        else { save_library(sym, input, output, files) }
+        else { save_library(sym, output, symbol_text, copy) }
     if !a.report.is_empty() {
         kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, losses))) catch { _ => {
             std.sys.Stdio.eprintln("Could not write the report to '${a.report}'.")
@@ -273,14 +268,15 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     code
 }
 
-priv fn save_library(sym: bool, input: str, output: str, files: [(str, Vec<u8>)]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if (try std.sys.Fs.lstat(output)).is_ok() { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
-    if !sym && from_root(output).starts_with("${from_root(input)}/") { std.sys.Stdio.eprintln("The library output must be outside the source library folder."); return BAD_ARGS }
+priv fn save_library(sym: bool, output: str, text: str, copy: LibraryCopy) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if sym {
-        if !kicad_cli.paths.ensure_parent(output) { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
-    } else { std.sys.Fs.make_dir_all(output) catch { _ => { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS } } }
-    for f in files {
-        kicad_cli.paths.save_bytes(if sym { output.clone() } else { "$output/${f.0}" }, f.1) catch { _ => { std.sys.Stdio.eprintln("Could not export the downgraded library."); return REFUSED } }
+        if (try std.sys.Fs.lstat(output)).is_ok() || !kicad_cli.paths.ensure_parent(output) { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
+        kicad_cli.paths.save_bytes(output, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.eprintln("Could not export the downgraded library."); return REFUSED } }
+    } else {
+        if !copy.wrong.is_empty() { std.sys.Stdio.eprintln(copy.wrong); return BAD_ARGS }
+        let made = Made {}
+        let wrong = copy.save(mut made)
+        if !wrong.is_empty() { made.undo(); std.sys.Stdio.eprintln(wrong); return BAD_ARGS }
     }
     say("Downgraded ${if sym { "symbol" } else { "footprint" }} library\n")
     0
