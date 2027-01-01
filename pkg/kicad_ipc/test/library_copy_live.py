@@ -83,8 +83,8 @@ CASES = {
 WANT = {"sym_new": {"R": 4, "KEEP": 2, "Q": 6}, "sym_exists": None, "sym_overwrite": {"R": 2, "KEEP": 2}, "sym_rename": {"R": 4, "KEEP": 2, "R2": 2},
  "sym_rename_units": {"R": 4, "KEEP": 2, "Q9": 6}, "sym_rename_overwrite": {"R": 6, "KEEP": 2}, "sym_derived": {"R": 4, "KEEP": 2, "RX": 2}, "sym_derived_empty": {"RX": 2},
  "sym_derived_rename": {"RY": 2}, "sym_broken": None, "fp_new": {"P": 2}, "fp_exists": None, "fp_overwrite": {"P": 2, "K": 2}, "fp_rename": {"K": 2, "P2": 2}, "fp_rename_overwrite": {"K": 2}, "brd_exists": None,
- "sym_all": {"R": 2, "Q": 6, "RX": 2}, "sym_missing": None, "del_parent": {"KEEP": 2}, "del_one": {"KEEP": 2}, "del_broken": None, "del_fp": {"K": 2}, "brd_dimback": None}
-REFUSED = {"sym_broken", "del_broken", "brd_dimback"}; SAYS = {"sym_missing": ["LIS_NOT_FOUND"], "sym_all": ["LIS_SAVED"] * 3, "sym_exists": ["LIS_EXISTS"], "fp_exists": ["LIS_EXISTS"], "brd_exists": ["already_exists: true"]}
+ "sym_all": {"R": 2, "Q": 6, "RX": 2}, "sym_missing": None, "del_parent": {"KEEP": 2}, "del_one": {"KEEP": 2}, "del_broken": None, "del_fp": {"K": 2}}
+REFUSED = {"sym_broken", "del_broken"}; SAYS = {"sym_missing": ["LIS_NOT_FOUND"], "sym_all": ["LIS_SAVED"] * 3, "sym_exists": ["LIS_EXISTS"], "fp_exists": ["LIS_EXISTS"], "brd_exists": ["already_exists: true"]}
 def raw(p): return {f: open(f"{p}/{f}", "rb").read() for f in sorted(os.listdir(p))} if os.path.isdir(p) else open(p, "rb").read()
 def tree(t, i=0):
     out = []
@@ -173,8 +173,8 @@ for n, (k, old, _) in CASES.items():
     if WANT.get(n, 0) is None and not a["same"]: faults.append("the library changed")
     if isinstance(now, str): faults += [] if n in ("sym_broken", "del_broken") else [now]
     elif k == 3:
-        if b["says"] != ["saved: true"] and n not in ("brd_exists", "brd_dimback"): faults.append(f"KiCad itself did not save it: {b['says']} {b['why']}")
-        elif n in ("brd_exists", "brd_dimback"): pass
+        if b["says"] != ["saved: true"] and n != "brd_exists": faults.append(f"KiCad itself did not save it: {b['says']} {b['why']}")
+        elif n == "brd_exists": pass
         elif not a["whole"] or not b["whole"]: faults.append("no footprint N")
         else:
             mine, theirs = missing(a["whole"], b["whole"])

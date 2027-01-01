@@ -149,6 +149,14 @@ priv fn in_format_of(newest: i64, text: str, name: str, version: i64) -> Result<
     }
 }
 
+/// A picture turned top to bottom, as KiCad saves it: always a PNG.
+priv fn picture_over(packed: str) -> Option<pcbnew.footprint_library.Over> {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(packed), std.enc.Base64.Standard) catch { _ => return .None }
+    let p = kicad_plot.turned_over(kicad_plot.read_loose(raw) ?? return .None, false, true)
+    let grown = match kicad_plot.png_facts(raw) { .Some(x) => if x.3 > 0 { x.2.to_f64() / x.3.to_f64() } else { 1.0 }, .None => 1.0 }
+    .Some(pcbnew.footprint_library.Over { packed: pcbnew.embedded_codec.base64(kicad_plot.picture_file(p)), grown })
+}
+
 /// Handle `kiapi.backplane.SaveFootprintToLibrary`.
 pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8], config: Option<eeschema.erc.LibraryHome> = .None) -> Reply needs { std.sys.Fs } {
     if d.kind != DOC_PCB { return refuse(BAD, "SaveFootprintToLibrary requires a PCB document") }
@@ -182,8 +190,8 @@ pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8], config: Optio
     let files = board_files(d)
     let store: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("embedded_files")]
     for f in files { store.push(f.clone()) }
-    let mod_text = pcbnew.footprint_library.entry(fp_sexpr, d.version, "10.0", entry_name, if files.is_empty() { .None } else { .Some(.List(move store)) }) catch {
-        pcbnew.footprint_library.Refused.Unsupported { what } => return refuse(BAD, "footprint '$entry_name' has a $what on the back of the board, which this server cannot turn to the front yet; nothing was saved"),
+    let mod_text = pcbnew.footprint_library.entry_with(fp_sexpr, d.version, "10.0", entry_name, if files.is_empty() { .None } else { .Some(.List(move store)) }, |packed: str| picture_over(packed)) catch {
+        pcbnew.footprint_library.Refused.Unsupported { what } => return refuse(BAD, "footprint '$entry_name' has a $what on the back of the board that this server cannot read; nothing was saved"),
         pcbnew.footprint_library.Refused.Name { name } => return refuse(BAD, "invalid footprint name '$name'"),
         _ => return refuse(BAD, "item $fp_id is not a valid footprint"),
     }
