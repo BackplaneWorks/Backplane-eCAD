@@ -269,6 +269,14 @@ pub fn Canvas.chain(mut c: Canvas, move pts: Vec<P>, fill: bool, width: i64) {
     if pts.len() > 1 { c.push(fill, .Chain(pts)) }
 }
 
+/// An outline of a letter. Some fonts have single points beside a letter, which KiCad writes to PDF files alone.
+fn Canvas.letter(mut c: Canvas, move pts: Vec<P>, pdf: bool) {
+    if pdf && pts.len() == 1 {
+        c.pen.width = 0
+        c.push(true, .Chain(pts))
+    } else { c.chain(pts, true, 0) }
+}
+
 pub fn Canvas.trace(mut c: Canvas, move pts: Vec<P>, fill: bool, width: i64) {
     c.pen.width = width
     if pts.len() > 1 { c.push(fill, .Trace(pts)) }

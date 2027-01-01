@@ -1312,7 +1312,7 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
                 c.pen.width = pen
                 c.push(false, .Said(l, wide))
             }
-            for r in rings { if r.bar { c.segment(r.pts[0], r.pts[1], b.pen_of(i)) } else { c.chain(r.pts.clone(), true, 0) } }
+            for r in rings { if r.bar { c.segment(r.pts[0], r.pts[1], b.pen_of(i)) } else { c.letter(r.pts.clone(), b.o.pdf) } }
             if told { c.push(false, .Hush) }
             return
         }

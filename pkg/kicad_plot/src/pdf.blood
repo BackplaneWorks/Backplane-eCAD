@@ -1205,6 +1205,11 @@ pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.B
 test "an outline of one point is drawn as an edge to itself" {
     let p = new_pdf(false, 0)
     p.chain([P { x: 0, y: 0 }], 0, true)
+    let c = Canvas.new(1000000.0)
+    c.letter([P { x: 0, y: 0 }], false)
+    assert c.ops.is_empty()
+    c.letter([P { x: 0, y: 0 }], true)
+    assert c.ops.len() == 1
     let q = new_pdf(false, 0)
     q.chain([P { x: 0, y: 0 }, P { x: 1000, y: 0 }, P { x: 0, y: 1000 }, P { x: 0, y: 0 }], 0, true)
     let (one, three) = (p.page.into_str_lossy(), q.page.into_str_lossy())
