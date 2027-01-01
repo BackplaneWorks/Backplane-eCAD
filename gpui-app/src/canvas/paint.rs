@@ -119,6 +119,18 @@ impl CaptureSurface {
     }
 }
 
+/// How what is selected looks while it is carried, kept beside its vertices: these are drawn in yellow where it is, and in
+/// this colour where it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Own {
+    /// Opaque. `GHOST` makes it transparent.
+    color: u32,
+    /// The copper of a pour that has a line around it, which tells enough of it in a bulk.
+    is_zone_fill: bool,
+}
+/// How much of a colour shows of what is carried: the same as the `0xb0` of the shapes that are made on the CPU.
+const GHOST: f32 = 0xb0 as f32 / 0xff as f32;
+
 /// Batches consecutive same-colour convex shapes without a Lyon tessellation
 /// per wire, glyph or grid dot. Preserve painter order across colour changes.
 #[derive(Default, Debug)]
@@ -126,9 +138,14 @@ pub(super) struct Batch {
     capture: Option<CaptureSurface>,
     paths: Vec<(Path<Pixels>, u32)>,
     fills: Vec<bool>,
+    /// None for what is not carried along.
+    owns: Vec<Option<Own>>,
     color: u32,
     fill: bool,
     preserve_fill: bool,
+    own: Option<Own>,
+    /// That of what is drawn next.
+    next_own: Option<Own>,
     path: Option<Path<Pixels>>,
     /// With these, what has one colour is kept apart by where it is: in `open`, and then with its cell in `cells`.
     tiles: Option<Tiles>,
@@ -151,6 +168,7 @@ impl Batch {
     fn clear_paths(&mut self) {
         self.paths.clear();
         self.fills.clear();
+        self.owns.clear();
         self.cells.clear();
     }
     fn flush(&mut self) {
@@ -159,6 +177,7 @@ impl Batch {
             path.outset(px(1.));
             self.paths.push((path, self.color));
             self.fills.push(self.fill);
+            self.owns.push(self.own);
             self.cells.push(cell);
         }
     }
@@ -166,11 +185,13 @@ impl Batch {
     fn go_on(&mut self, color: u32) {
         if color != self.color
             || self.preserve_fill != self.fill
+            || self.next_own != self.own
             || self.path.as_ref().is_some_and(|path| path.vertex_count() >= FULL)
         {
             self.flush();
             self.color = color;
             self.fill = self.preserve_fill;
+            self.own = self.next_own;
         }
     }
     /// Where the next triangles in this box go. One colour over itself is the same in any order, so those of one cell
@@ -434,13 +455,14 @@ fn assemble<'a>(parts: impl IntoIterator<Item = &'a Batch>, workers: usize) -> B
     let parts: Vec<&Batch> = parts.into_iter().collect();
     let tiles = parts.iter().find_map(|b| b.tiles);
     let enough = tiles.map_or(FULL, |t| t.enough());
-    // One for each path that will be: its colour, whether it is of an area, its cell and what goes in it.
-    let mut out: Vec<(u32, bool, u16, Vec<&Path<Pixels>>)> = vec![];
-    let mut all = parts.iter().flat_map(|b| b.paths.iter().zip(&b.fills).zip(&b.cells)).map(|(((path, color), fill), cell)| (path, *color, *fill, *cell)).peekable();
+    // One for each path that will be: its look, its cell and what goes in it.
+    type Look = (u32, bool, Option<Own>);
+    let mut out: Vec<(Look, u16, Vec<&Path<Pixels>>)> = vec![];
+    let mut all = parts.iter().flat_map(|b| b.paths.iter().zip(&b.fills).zip(&b.owns).zip(&b.cells)).map(|((((path, color), fill), own), cell)| (path, (*color, *fill, *own), *cell)).peekable();
     let mut alike = vec![];
-    while let Some((path, color, fill, cell)) = all.next() {
+    while let Some((path, look, cell)) = all.next() {
         alike.push((cell, path));
-        while let Some((path, _, _, cell)) = all.next_if(|n| (n.1, n.2) == (color, fill)) {
+        while let Some((path, _, cell)) = all.next_if(|n| n.1 == look) {
             alike.push((cell, path));
         }
         // Without cells everything is in one.
@@ -450,12 +472,12 @@ fn assemble<'a>(parts: impl IntoIterator<Item = &'a Batch>, workers: usize) -> B
         for (cell, path) in alike.drain(..) {
             let most = if few { FULL } else { enough };
             if count >= most || !few && cell == tiles::WIDE && last != cell {
-                out.push((color, fill, cell, vec![]));
+                out.push((look, cell, vec![]));
                 count = 0;
             }
             count += path.vertex_count();
             last = cell;
-            out.last_mut().unwrap().3.push(path);
+            out.last_mut().unwrap().2.push(path);
         }
     }
     let join = |of: &[&Path<Pixels>]| match of {
@@ -467,7 +489,7 @@ fn assemble<'a>(parts: impl IntoIterator<Item = &'a Batch>, workers: usize) -> B
         }
     };
     let paths: Vec<Path<Pixels>> = if workers <= 1 || out.len() < 2 {
-        out.iter().map(|o| join(&o.3)).collect()
+        out.iter().map(|o| join(&o.2)).collect()
     } else {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let made: Vec<std::sync::OnceLock<Path<Pixels>>> = out.iter().map(|_| Default::default()).collect();
@@ -485,9 +507,10 @@ fn assemble<'a>(parts: impl IntoIterator<Item = &'a Batch>, workers: usize) -> B
         made.into_iter().map(|p| p.into_inner().expect("every path is made")).collect()
     };
     Batch {
-        fills: out.iter().map(|o| o.1).collect(),
-        cells: out.iter().map(|o| o.2).collect(),
-        paths: paths.into_iter().zip(out.iter().map(|o| o.0)).collect(),
+        fills: out.iter().map(|o| o.0.1).collect(),
+        owns: out.iter().map(|o| o.0.2).collect(),
+        cells: out.iter().map(|o| o.1).collect(),
+        paths: paths.into_iter().zip(out.iter().map(|o| o.0.0)).collect(),
         tiles,
         ..Batch::default()
     }
@@ -555,9 +578,9 @@ fn apply_light_overlay_colors(batch: &mut Batch, light: bool) {
     }
 }
 
-/// GPU-resident cached selection/highlight mesh plus lazy zero-copy carry ghost mesh.
-/// Rebuilds in parallel only when selection, highlight, document, visibility, or zoom octave
-/// changes; every pan, zoom-in-band, and 120 Hz carry mouse_move costs 0.00 ms CPU.
+/// What stands out, as it lies on the GPU. What is carried is drawn with the same vertices: only its colour, and where it
+/// is and how far it is turned, differ. Made again in parallel only when the selection, the highlight, the document or how
+/// it is shown changes, or the view leaves what was drawn.
 #[derive(Debug)]
 pub(super) struct SelectionCache {
     document_ptr: usize,
@@ -574,32 +597,22 @@ pub(super) struct SelectionCache {
     keep_fills: bool,
     high_contrast: super::HighContrastMode,
     active_layer: Option<i32>,
+    /// What gives shapes their own colours. The net colours are empty unless they are shown.
+    colors: std::collections::HashMap<i32, u32>,
+    part_colors: [Option<u32>; 2],
+    net_colors: IdMap<u64, u32>,
     transform: Transform,
-    size: XY,
-    margin: f64,
-    /// All that stands out, when it was last shown. What is dragged in bulk is not.
-    sel_batch: Option<Batch>,
-    carry_batch: Option<Batch>,
-    /// It is being made on another thread. Until then what stands out is shown where the pointer has it.
-    making: Option<std::sync::mpsc::Receiver<Batch>>,
-    /// What is in these: the place of each shape among the items, and whether it is lit and whether it is chosen.
-    entries: std::sync::Arc<Vec<(usize, bool, bool)>>,
+    /// What of the plane that it was drawn on is in it.
+    clip: Rect,
+    /// All that stands out, and what of it is carried.
+    sel_batch: Batch,
 }
 type Ids = crate::tracked::Tracked<IdSet>;
 
-/// How shapes are drawn that are carried along with the pointer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ghost {
-    No,
-    /// In their own colours, a little transparent.
-    Whole,
-    /// The same with only the outline of a pour: its copper has most of a board's vertices, and is poured anew anyway.
-    Light,
-}
 /// Above this many items what is carried is drawn with as little as tells what it is.
 pub(crate) const BULK: usize = 256;
 fn bulk_carry(scene: &Scene) -> bool {
-    scene.carry_offset.is_some() && scene.selected.len() > BULK
+    scene.carry.is_some() && scene.selected.len() > BULK
 }
 /// Whether what stands out is drawn where it is. A bulk of items that is carried is seen where it goes, and the board
 /// still shows where it was.
@@ -652,22 +665,83 @@ fn standing(scene: &Scene) -> Vec<(usize, bool, bool)> {
         parts.into_iter().flat_map(|part| part.join().expect("looking at shapes does not fail")).collect()
     })
 }
-/// What is carried, out of `standing`. In bulk without the copper of zones that have a line around them.
-fn carried(scene: &Scene, standing: &[(usize, bool, bool)], ghost: Ghost) -> Vec<(usize, bool, bool)> {
-    let chosen = || standing.iter().filter(|e| e.2 && !scene.veils_chosen(e.0)).map(|e| e.0);
-    let outlined: IdSet = if ghost == Ghost::Light {
-        let zone = |i: &usize| scene.classes.get(*i).is_some_and(|c| c & super::class::ZONES != 0) && !is_pour(scene, *i);
-        chosen().filter(zone).map(|i| scene.items[i].id).collect()
-    } else {
-        Default::default()
+/// Whether an entry of `standing` goes along with what is carried.
+fn is_carried(scene: &Scene, &(i, _, chosen): &(usize, bool, bool)) -> bool {
+    chosen && !scene.veils_chosen(i) && scene.items[i].color != super::pictures::FRAME
+}
+/// The carried zones that have a line around them.
+fn outlined(scene: &Scene, standing: &[(usize, bool, bool)]) -> IdSet {
+    let of_zone = |i: usize| scene.classes.get(i).is_some_and(|c| c & super::class::ZONES != 0);
+    standing.iter().filter(|e| of_zone(e.0) && !is_pour(scene, e.0) && is_carried(scene, e)).map(|e| scene.items[e.0].id).collect()
+}
+/// How an entry of `standing` looks while it is carried.
+fn own(scene: &Scene, entry: &(usize, bool, bool), outlined: &IdSet, light: bool) -> Option<Own> {
+    if !is_carried(scene, entry) {
+        return None;
+    }
+    let item = &scene.items[entry.0];
+    let color = own_color(scene, item).0 | 0xff;
+    let color = match light {
+        false => color,
+        true if keeps_fill(scene, item) => paper_fill(color),
+        true => paper_ink(color),
     };
-    chosen().filter(|&i| outlined.is_empty() || !is_pour(scene, i) || !outlined.contains(&scene.items[i].id)).map(|i| (i, false, false)).collect()
+    Some(Own { color, is_zone_fill: is_pour(scene, entry.0) && outlined.contains(&item.id) })
+}
+fn shown_net_colors(scene: &Scene) -> Option<&IdMap<u64, u32>> {
+    Some(&scene.net_colors).filter(|_| scene.net_color_mode == super::NetColorMode::All)
+}
+
+/// How what is carried goes over the screen: turned about `pivot` by this cosine and sine, and then moved.
+#[derive(Clone, Copy, Debug)]
+struct Going {
+    by: XY,
+    turn: XY,
+    pivot: XY,
+}
+impl Going {
+    fn new(carry: &super::GpuCarryTransform, t: Transform) -> Self {
+        let (s, c) = carry.angle_deg.to_radians().sin_cos();
+        // Counterclockwise is against the way in which the screen counts, whose y goes down. Seen from behind it is not.
+        let (sx, s) = if t.flipped { (-t.scale, s) } else { (t.scale, -s) };
+        Self { by: [carry.delta[0] * sx, carry.delta[1] * t.scale], turn: [c, s], pivot: t.project(carry.pivot_world) }
+    }
+    /// A box around all that gets into `frame`.
+    fn back(&self, [x, y, w, h]: Rect) -> Rect {
+        let [c, s] = self.turn;
+        let corner = |[a, b]: XY| {
+            let d = [a - self.by[0] - self.pivot[0], b - self.by[1] - self.pivot[1]];
+            [d[0] * c + d[1] * s + self.pivot[0], d[1] * c - d[0] * s + self.pivot[1]]
+        };
+        let all = [[x, y], [x + w, y], [x, y + h], [x + w, y + h]].map(corner);
+        let low: XY = std::array::from_fn(|i| all.iter().fold(f64::MAX, |v, p| v.min(p[i])));
+        let high: XY = std::array::from_fn(|i| all.iter().fold(f64::MIN, |v, p| v.max(p[i])));
+        [low[0], low[1], high[0] - low[0], high[1] - low[1]]
+    }
+}
+/// What `Window::paint_path_transformed` takes for a path that was drawn elsewhere on the plane.
+#[derive(Clone, Copy, Debug)]
+struct Put {
+    offset: XY,
+    zoom: f64,
+    turn: XY,
+    pivot: XY,
 }
 
 impl SelectionCache {
-    /// What to draw where the pointer has the carried items.
-    fn in_hand(&self) -> Option<&Batch> {
-        self.carry_batch.as_ref().or(self.sel_batch.as_ref().filter(|_| self.making.is_some()))
+    /// The paths of what is carried, in its own colours.
+    fn in_hand(&self, bulk: bool) -> impl Iterator<Item = (&Path<Pixels>, u32)> {
+        self.sel_batch.paths.iter().zip(&self.sel_batch.owns).filter_map(move |((path, _), own)| own.filter(|o| !(bulk && o.is_zone_fill)).map(|o| (path, o.color)))
+    }
+    /// Where its paths go with the camera at `t`, also those that are carried.
+    fn put(&self, t: Transform, going: Option<&Going>) -> Put {
+        let zoom = t.scale / self.transform.scale;
+        let rest: XY = std::array::from_fn(|i| t.offset[i] - self.transform.offset[i] * zoom);
+        match going {
+            None => Put { offset: rest, zoom, turn: [1., 0.], pivot: [0.; 2] },
+            // The pivot is where the paths have it, before they are zoomed.
+            Some(g) => Put { offset: [rest[0] + g.by[0], rest[1] + g.by[1]], zoom, turn: g.turn, pivot: std::array::from_fn(|i| (g.pivot[i] - rest[i]) / zoom) },
+        }
     }
     fn matches(
         &self,
@@ -689,25 +763,16 @@ impl SelectionCache {
             || self.high_contrast != scene.high_contrast
             || (self.high_contrast != super::HighContrastMode::Normal && self.active_layer != scene.active_layer)
             || self.hidden != scene.hidden
+            || self.colors != scene.colors
+            || self.part_colors != [scene.via_color, scene.th_pad_color]
+            || shown_net_colors(scene).map_or(!self.net_colors.is_empty(), |c| *c != self.net_colors)
             || self.transform.flipped != t.flipped
         {
             return false;
         }
-        let z = t.scale / self.transform.scale;
-        if !(ZOOM_MIN..=ZOOM_MAX).contains(&z) {
-            return false;
-        }
-        if self.margin.is_infinite() {
-            return true;
-        }
-        let [x, y, w, h] = frame;
-        let a = t.offset[0] - self.transform.offset[0] * z;
-        let b = t.offset[1] - self.transform.offset[1] * z;
-        let m = self.margin;
-        a - m * z <= x
-            && b - m * z <= y
-            && a + (self.size[0] + m) * z >= x + w
-            && b + (self.size[1] + m) * z >= y + h
+        let Put { offset: [a, b], zoom: z, .. } = self.put(t, None);
+        let ([x, y, w, h], [l, u, r, d]) = (frame, self.clip);
+        (ZOOM_MIN..=ZOOM_MAX).contains(&z) && a + l * z <= x && b + u * z <= y && a + r * z >= x + w && b + d * z >= y + h
     }
 }
 
@@ -716,25 +781,18 @@ fn build_parallel_overlay_batch(
     t: Transform,
     clip: Rect,
     entries: &[(usize, bool, bool)],
-    ghost: Ghost,
     light: bool,
 ) -> Batch {
     if entries.is_empty() {
         return Batch::default();
     }
     let tiles = Tiles::over(scene, t, clip, entries.len());
+    let outlined = outlined(scene, entries);
     let build_slice = |slice: &[(usize, bool, bool)]| -> Batch {
         let mut b = Batch::tiled(tiles);
-        for &(i, lit, chosen) in slice {
-            shapes_ex(
-                &mut b,
-                scene,
-                t,
-                clip,
-                (lit, chosen),
-                ghost,
-                std::iter::once((&scene.items[i], scene.boxes[i])),
-            );
+        for entry @ &(i, lit, chosen) in slice {
+            b.next_own = own(scene, entry, &outlined, light);
+            shapes(&mut b, scene, t, clip, (lit, chosen), std::iter::once((&scene.items[i], scene.boxes[i])));
         }
         b.flush();
         b
@@ -788,16 +846,8 @@ fn build_parallel_overlay_batch(
     batch
 }
 
-/// Makes what `paint_selection_and_carry` draws, if it is not there. Unless it is to `wait` for it, a bulk that was just
-/// picked up is made meanwhile: some twenty milliseconds on a large board, which would hold up the first frame of a drag.
-fn ensure_selection_cache(
-    view: &Viewport,
-    scene: &Scene,
-    t: Transform,
-    frame: Rect,
-    light: bool,
-    wait: bool,
-) -> bool {
+/// Makes what `paint_selection_and_carry` draws, if it is not there. It is when something selected is picked up.
+fn ensure_selection_cache(view: &Viewport, scene: &Scene, t: Transform, frame: Rect, light: bool) -> bool {
     let any = !scene.selected.is_empty()
         || !scene.highlighted.is_empty()
         || !scene.lit_nets.is_empty();
@@ -806,76 +856,45 @@ fn ensure_selection_cache(
         return false;
     }
     let [x, y, width, height] = frame;
+    // What is carried into the frame may come from outside of it.
+    let need = scene.carry.as_ref().map_or(frame, |carry| {
+        let [l, u, w, h] = Going::new(carry, t).back(frame);
+        let (x0, y0) = (l.min(x), u.min(y));
+        [x0, y0, (l + w).max(x + width) - x0, (u + h).max(y + height) - y0]
+    });
     let mut slot = view.selection.borrow_mut();
-    let hit = slot
-        .as_ref()
-        .is_some_and(|c| c.matches(scene, t, frame, light));
-    if !hit {
-        let transform = Transform {
-            scale: t.scale,
-            offset: [t.offset[0] - x, t.offset[1] - y],
-            flipped: t.flipped,
-        };
-        let size = [width, height];
-        let margin = choose_margin(scene, t, size);
-        *slot = Some(SelectionCache {
-            document_ptr: std::sync::Arc::as_ptr(&scene.document) as usize,
-            revisions_ptr: scene.revisions.as_ptr() as usize,
-            selected: scene.selected.clone(),
-            highlighted: scene.highlighted.clone(),
-            lit_nets: scene.lit_nets.clone(),
-            hidden: scene.hidden.clone(),
-            veiled: scene.veiled & !super::class::OVER,
-            light,
-            zone_display: scene.zone_display,
-            sketch: scene.sketch,
-            keep_fills: scene.keep_fills,
-            high_contrast: scene.high_contrast,
-            active_layer: scene.active_layer,
-            transform,
-            size,
-            margin,
-            sel_batch: None,
-            carry_batch: None,
-            making: None,
-            entries: std::sync::Arc::new(standing(scene)),
-        });
+    if let Some(cache) = slot.as_mut().filter(|c| c.matches(scene, t, need, light)) {
+        // The same ids in another set need not be compared again.
+        (cache.selected, cache.highlighted, cache.lit_nets) = (scene.selected.clone(), scene.highlighted.clone(), scene.lit_nets.clone());
+        return true;
     }
-    let cache = slot.as_mut().unwrap();
-    // The same ids in another set need not be compared again.
-    (cache.selected, cache.highlighted, cache.lit_nets) = (scene.selected.clone(), scene.highlighted.clone(), scene.lit_nets.clone());
-    let m = cache.margin;
-    let clip = [-m, -m, cache.size[0] + m, cache.size[1] + m];
-    if cache.sel_batch.is_none() && shows_standing(scene) {
-        let mut span = crate::profiler::scope("paint", "sel_cache_build");
-        span.arg("selected", scene.selected.len());
-        cache.sel_batch = Some(build_parallel_overlay_batch(scene, cache.transform, clip, &cache.entries, Ghost::No, light));
-    }
-    if let Some(rx) = &cache.making {
-        match rx.try_recv() {
-            Ok(batch) => (cache.carry_batch, cache.making) = (Some(batch), None),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => cache.making = None,
-        }
-    }
-    if scene.carry_offset.is_some() && cache.carry_batch.is_none() && (wait || cache.making.is_none()) {
-        let ghost = if bulk_carry(scene) { Ghost::Light } else { Ghost::Whole };
-        let (entries, transform, selected) = (cache.entries.clone(), cache.transform, scene.selected.len());
-        let make = move |scene: &Scene| {
-            let mut span = crate::profiler::scope("paint", "carry_cache_build");
-            span.arg("selected", selected);
-            build_parallel_overlay_batch(scene, transform, clip, &carried(scene, &entries, ghost), ghost, light)
-        };
-        // What is on the GPU already takes its place, if that is all of it and nothing else.
-        if !wait && !shows_standing(scene) && cache.sel_batch.is_some() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let scene = scene.clone();
-            std::thread::spawn(move || _ = tx.send(make(&scene)));
-            cache.making = Some(rx);
-        } else {
-            (cache.carry_batch, cache.making) = (Some(make(scene)), None);
-        }
-    }
+    let mut span = crate::profiler::scope("paint", "sel_cache_build");
+    span.arg("selected", scene.selected.len());
+    let transform = Transform { offset: [t.offset[0] - x, t.offset[1] - y], ..t };
+    let m = choose_margin(scene, t, [width, height]);
+    let (l, u) = (need[0] - x, need[1] - y);
+    let clip = [l - m, u - m, l + need[2] + m, u + need[3] + m];
+    *slot = Some(SelectionCache {
+        document_ptr: std::sync::Arc::as_ptr(&scene.document) as usize,
+        revisions_ptr: scene.revisions.as_ptr() as usize,
+        selected: scene.selected.clone(),
+        highlighted: scene.highlighted.clone(),
+        lit_nets: scene.lit_nets.clone(),
+        hidden: scene.hidden.clone(),
+        veiled: scene.veiled & !super::class::OVER,
+        light,
+        zone_display: scene.zone_display,
+        sketch: scene.sketch,
+        keep_fills: scene.keep_fills,
+        high_contrast: scene.high_contrast,
+        active_layer: scene.active_layer,
+        colors: scene.colors.clone(),
+        part_colors: [scene.via_color, scene.th_pad_color],
+        net_colors: shown_net_colors(scene).cloned().unwrap_or_default(),
+        transform,
+        clip,
+        sel_batch: build_parallel_overlay_batch(scene, transform, clip, &standing(scene), light),
+    });
     true
 }
 
@@ -887,39 +906,34 @@ fn paint_selection_and_carry(
     frame: Rect,
     light: bool,
 ) -> (usize, usize) {
-    if !ensure_selection_cache(view, scene, t, frame, light, false) {
+    if !ensure_selection_cache(view, scene, t, frame, light) {
         return (0, 0);
     }
-    // What is out of sight is not worth a call.
-    let draw = |w: &mut Window, batch: &Batch, z: f64, delta: XY| {
-        let (sight, mut seen) = (sight(frame, z, delta), Seen::default());
-        for (path, color) in batch.paths.iter().filter(|p| in_sight(&p.0, sight)) {
+    let slot = view.selection.borrow();
+    let cache = slot.as_ref().unwrap();
+    let rest = cache.put(t, None);
+    // What is out of `frame` is not worth a call.
+    let draw = |w: &mut Window, paths: &mut dyn Iterator<Item = (&Path<Pixels>, u32)>, frame: Rect, put: Put, alpha: f32| {
+        let (sight, mut seen) = (sight(frame, rest.zoom, rest.offset), Seen::default());
+        for (path, color) in paths.filter(|p| in_sight(p.0, sight)) {
             seen = Seen { paths: seen.paths + 1, vertices: seen.vertices + path.vertex_count() };
-            w.paint_path_zoomed(path, screen(delta), z as f32, rgba(*color));
+            w.paint_path_transformed(path, rgba(color), screen(put.offset), put.zoom as f32, put.turn.map(|v| v as f32), screen(put.pivot), alpha);
         }
         seen
     };
-    let slot = view.selection.borrow();
-    let cache = slot.as_ref().unwrap();
-    let mut span = crate::profiler::scope("paint", "sel_paint");
-    let z = t.scale / cache.transform.scale;
-    let delta = std::array::from_fn(|i| t.offset[i] - cache.transform.offset[i] * z);
     let (mut paths, mut verts) = (0, 0);
-    if let Some(batch) = cache.sel_batch.as_ref().filter(|_| shows_standing(scene)) {
-        Seen { paths, vertices: verts } = draw(w, batch, z, delta);
+    let mut span = crate::profiler::scope("paint", "sel_paint");
+    if shows_standing(scene) {
+        let mut all = cache.sel_batch.paths.iter().map(|(path, color)| (path, *color));
+        Seen { paths, vertices: verts } = draw(w, &mut all, frame, rest, 1.);
     }
     span.arg("calls", paths);
     span.arg("verts", verts);
     drop(span);
-    if cache.making.is_some() && scene.carry_offset.is_some() {
-        // The pointer may stand still when it is done.
-        w.request_animation_frame();
-    }
-    if let (Some(carry_mm), Some(carry_batch)) = (scene.carry_offset, cache.in_hand()) {
+    if let Some(carry) = &scene.carry {
         let mut span = crate::profiler::scope("paint", "carry_paint");
-        let sx = if t.flipped { -t.scale } else { t.scale };
-        let carry_delta = [delta[0] + carry_mm[0] * sx, delta[1] + carry_mm[1] * t.scale];
-        let seen = draw(w, carry_batch, z, carry_delta);
+        let going = Going::new(carry, t);
+        let seen = draw(w, &mut cache.in_hand(bulk_carry(scene)), going.back(frame), cache.put(t, Some(&going)), GHOST);
         span.arg("calls", seen.paths);
         paths += seen.paths;
         verts += seen.vertices;
@@ -1167,6 +1181,7 @@ impl Parts {
             whole.tiles = b.tiles;
             whole.paths.extend(b.paths);
             whole.fills.extend(b.fills);
+            whole.owns.extend(b.owns);
             whole.cells.extend(b.cells);
         }
         Some(whole)
@@ -1768,18 +1783,18 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
 #[cfg(test)]
 pub(crate) fn profile_overlays(scene: &Scene, view: &Viewport, frame: Rect) -> (usize, usize) {
     let t = view.transform();
-    let cached = ensure_selection_cache(view, scene, t, frame, false, true);
+    let cached = ensure_selection_cache(view, scene, t, frame, false);
     let (mut paths, mut verts) = (0usize, 0usize);
     if cached {
         let slot = view.selection.borrow();
         let cache = slot.as_ref().unwrap();
-        if let Some(batch) = cache.sel_batch.as_ref().filter(|_| shows_standing(scene)) {
-            paths += batch.paths.len();
-            verts += batch.vertices();
+        if shows_standing(scene) {
+            paths += cache.sel_batch.paths.len();
+            verts += cache.sel_batch.vertices();
         }
-        if let Some(cb) = &cache.carry_batch && scene.carry_offset.is_some() {
-            paths += cb.paths.len();
-            verts += cb.vertices();
+        for (path, _) in cache.in_hand(bulk_carry(scene)).filter(|_| scene.carry.is_some()) {
+            paths += 1;
+            verts += path.vertex_count();
         }
     }
     let mut b = Batch::default();
@@ -2715,30 +2730,67 @@ fn item_sketched(scene: &Scene, item: &super::Item) -> bool {
 fn geometry<'a>(batch: &mut Batch, scene: &Scene, t: Transform, frame: Rect, lit: bool, items: impl Iterator<Item = (&'a super::Item, Rect)>) {
     shapes(batch, scene, t, frame, (lit, false), items);
 }
+/// The colour that an item has in the picture with nothing selected or dimmed, whether it is a hole, and whether it is one or
+/// the copper around one.
+fn own_color(scene: &Scene, item: &super::Item) -> (u32, bool, bool) {
+    let is_hole = item.layer == kicad_blood_sys::KB_LAYER_HOLE as i32 || matches!(item.color >> 8, 0x10161e | 0x0a0e14);
+    let is_via_copper = !is_hole && item_class(scene, item).is_some_and(|c| c & super::class::VIAS != 0);
+    let is_th_pad = !is_hole && item.color == super::TH_PAD_COLOR;
+    let mut base = if is_hole {
+        item.color
+    } else if is_via_copper && let Some(vc) = scene.via_color {
+        vc
+    } else if is_th_pad && let Some(pc) = scene.th_pad_color {
+        pc
+    } else if let Some(&override_c) = scene.colors.get(&item.layer) {
+        let item_a = item.color & 0xff;
+        let is_zone_fill = item_a < 0xff && item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0);
+        if is_zone_fill { (override_c & 0xffffff00) | item_a } else { override_c }
+    } else if is_th_pad {
+        (item.color & 0xffffff00) | 0xff
+    } else {
+        item.color
+    };
+    if scene.net_color_mode == super::NetColorMode::All && scene.copper_layers.contains(&item.layer) {
+        let net = item_net(scene, item);
+        if net != 0
+            && let Some(&nc) = scene.net_colors.get(&net)
+        {
+            base = (nc & 0xffffff00) | (base & 0xff);
+        }
+    }
+    (base, is_hole, is_hole || is_via_copper || is_th_pad)
+}
+/// Whether an item is an area whose colour the person chose, which stays on light paper. Only preserve user-chosen fill
+/// colours when opted in (schematics & symbols); boards, footprints, footprint previews, Gerber layers,
+/// highlights/selection, and synthetic editor handles/previews (`i32::MAX`) darken via paper_ink/paper_layer.
+fn keeps_fill(scene: &Scene, item: &super::Item) -> bool {
+    scene.keep_fills && item.layer != i32::MAX && item.layer != kicad_blood_sys::KB_LAYER_JUNCTION as i32 && match &item.shape {
+        Shape::Rect(..) => !item_sketched(scene, item),
+        Shape::Circle(_, _, w) => *w <= 0. && !item_sketched(scene, item),
+        Shape::Polygon(_, w) => {
+            *w == 0.
+                && !super::is_ink_fill(*w)
+                && !item_sketched(scene, item)
+                && (!item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0)
+                    || matches!(
+                        scene.zone_display,
+                        super::ZoneDisplayMode::Filled | super::ZoneDisplayMode::Triangulated
+                    ))
+        }
+        _ => false,
+    }
+}
+
 /// `lit` shapes stand out, `chosen` ones are selected.
 fn shapes<'a>(
     batch: &mut Batch,
     scene: &Scene,
     t: Transform,
-    frame: Rect,
-    state: (bool, bool),
-    items: impl Iterator<Item = (&'a super::Item, Rect)>,
-) {
-    shapes_ex(batch, scene, t, frame, state, Ghost::No, items);
-}
-
-/// `lit` shapes stand out, `chosen` ones are selected. A `ghost` has the item's original color
-/// tinted to `0xb0` alpha without cloning `Item` or `Shape`.
-fn shapes_ex<'a>(
-    batch: &mut Batch,
-    scene: &Scene,
-    t: Transform,
     [x, y, r, b]: Rect,
     (lit, chosen): (bool, bool),
-    ghost: Ghost,
     items: impl Iterator<Item = (&'a super::Item, Rect)>,
 ) {
-    let carry_ghost = ghost != Ghost::No;
     let s = t.scale;
     let width = |w: f64| (w * s).max(0.85);
     let bulk_sel = scene.selected.len() > 64;
@@ -2752,20 +2804,14 @@ fn shapes_ex<'a>(
         if x0 > r + 1. || x1 < x - 1. || y0 > b + 1. || y1 < y - 1. {
             continue;
         }
-        let standing_out = !carry_ghost && (lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id));
-        let inactive = !carry_ghost
-            && !standing_out
+        let standing_out = lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id);
+        let inactive = !standing_out
             && item.layer >= 0
             && scene.active_layer.is_some_and(|active| item.layer != active);
         if inactive && scene.high_contrast == super::HighContrastMode::Hidden {
             continue;
         }
-        let color = if carry_ghost {
-            if item.color == super::pictures::FRAME {
-                continue;
-            }
-            (item.color & !0xff) | 0xb0
-        } else if item.layer == super::PAD_NUMBER_LAYER && standing_out {
+        let color = if item.layer == super::PAD_NUMBER_LAYER && standing_out {
             0x10161eff
         } else if item.layer == super::PAD_HOLE_LAYER && (chosen || scene.selected.contains(&item.id)) {
             CHOSEN_HOLE
@@ -2780,40 +2826,8 @@ fn shapes_ex<'a>(
         } else if item.color == super::pictures::FRAME {
             continue;
         } else {
-            let is_hole = item.layer == kicad_blood_sys::KB_LAYER_HOLE as i32
-                || matches!(item.color >> 8, 0x10161e | 0x0a0e14);
-            let is_via_copper = !is_hole
-                && item_class(scene, item).is_some_and(|c| c & super::class::VIAS != 0);
-            let is_th_pad = !is_hole && item.color == super::TH_PAD_COLOR;
-            let mut base = if is_hole {
-                item.color
-            } else if is_via_copper && let Some(vc) = scene.via_color {
-                vc
-            } else if is_th_pad && let Some(pc) = scene.th_pad_color {
-                pc
-            } else if let Some(&override_c) = scene.colors.get(&item.layer) {
-                let item_a = item.color & 0xff;
-                let is_zone_fill = item_a < 0xff
-                    && item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0);
-                if is_zone_fill {
-                    (override_c & 0xffffff00) | item_a
-                } else {
-                    override_c
-                }
-            } else if is_th_pad {
-                (item.color & 0xffffff00) | 0xff
-            } else {
-                item.color
-            };
-            if scene.net_color_mode == super::NetColorMode::All && scene.copper_layers.contains(&item.layer) {
-                let net = item_net(scene, item);
-                if net != 0
-                    && let Some(&nc) = scene.net_colors.get(&net)
-                {
-                    base = (nc & 0xffffff00) | (base & 0xff);
-                }
-            }
-            if inactive && !is_hole && !is_via_copper && !is_th_pad && scene.high_contrast == super::HighContrastMode::Dimmed {
+            let (mut base, is_hole, apart) = own_color(scene, item);
+            if inactive && !apart && scene.high_contrast == super::HighContrastMode::Dimmed {
                 // KiCad default m_hiContrastFactor = 0.2 (80% dimmed); never brighten above input alpha.
                 let a = base & 0xff;
                 let dimmed = (a / 5).max(0x18.min(a));
@@ -2826,29 +2840,7 @@ fn shapes_ex<'a>(
             base
         };
         let sketched = item_sketched(scene, item);
-        let is_filled = match &item.shape {
-            Shape::Rect(..) => !sketched,
-            Shape::Circle(_, _, w) => *w <= 0. && !sketched,
-            Shape::Polygon(_, w) => {
-                *w == 0.
-                    && !super::is_ink_fill(*w)
-                    && !sketched
-                    && (!item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0)
-                        || matches!(
-                            scene.zone_display,
-                            super::ZoneDisplayMode::Filled | super::ZoneDisplayMode::Triangulated
-                        ))
-            }
-            _ => false,
-        };
-        // Only preserve user-chosen fill colours when opted in (schematics & symbols);
-        // boards, footprints, footprint previews, Gerber layers, highlights/selection,
-        // and synthetic editor handles/previews (`i32::MAX`) darken via paper_ink/paper_layer.
-        let preserve_fill = is_filled
-            && !standing_out
-            && item.layer != i32::MAX
-            && item.layer != kicad_blood_sys::KB_LAYER_JUNCTION as i32
-            && scene.keep_fills;
+        let preserve_fill = !standing_out && keeps_fill(scene, item);
         batch.preserve_fill = preserve_fill;
         let color = if matches!(batch.capture, Some(CaptureSurface::Rgba(_))) {
             if preserve_fill {
@@ -2932,9 +2924,6 @@ fn shapes_ex<'a>(
                     batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), pen);
                 } else if item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0) {
                     match scene.zone_display {
-                        super::ZoneDisplayMode::Filled | super::ZoneDisplayMode::Triangulated if ghost == Ghost::Light => {
-                            batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), 1.2);
-                        }
                         super::ZoneDisplayMode::Filled => {
                             let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
                             batch.area(color, &pts);
@@ -4525,43 +4514,150 @@ fn carried_board(count: u64) -> Scene {
     scene.selected = scene.items.iter().map(|i| i.id).collect();
     scene
 }
+/// What is drawn where it stands and what is where it goes, in vertices.
+#[cfg(test)]
+fn drawn(view: &Viewport, scene: &Scene, frame: Rect) -> (usize, usize) {
+    assert!(ensure_selection_cache(view, scene, view.transform(), frame, false));
+    let slot = view.selection.borrow();
+    let cache = slot.as_ref().unwrap();
+    let goes = cache.in_hand(bulk_carry(scene)).filter(|_| scene.carry.is_some()).map(|p| p.0.vertex_count()).sum();
+    (if shows_standing(scene) { cache.sel_batch.vertices() } else { 0 }, goes)
+}
+/// Tells one batch from another, as each has its own.
+#[cfg(test)]
+fn kept(view: &Viewport) -> *const (Path<Pixels>, u32) {
+    view.selection.borrow().as_ref().unwrap().sel_batch.paths.as_ptr()
+}
 #[test]
 fn a_bulk_that_is_carried_is_drawn_once_and_without_its_copper_pours() {
+    use super::GpuCarryTransform;
     let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
     view.measure(frame);
     let mut scene = carried_board(400);
-    let drawn = |scene: &Scene| {
-        assert!(ensure_selection_cache(&view, scene, view.transform(), frame, false, true));
-        let slot = view.selection.borrow();
-        let cache = slot.as_ref().unwrap();
-        let standing = cache.sel_batch.as_ref().filter(|_| shows_standing(scene)).map_or(0, |b| b.vertices());
-        (standing, cache.carry_batch.as_ref().filter(|_| scene.carry_offset.is_some()).map_or(0, |b| b.vertices()))
-    };
-    let (chosen, none) = drawn(&scene);
+    let colors = |bulk| view.selection.borrow().as_ref().unwrap().in_hand(bulk).map(|p| p.1).collect::<Vec<_>>();
+    let (chosen, none) = drawn(&view, &scene, frame);
     assert!(chosen > 0 && none == 0);
-    scene.carry_offset = Some([3., 4.]);
-    let (origin, ghost) = drawn(&scene);
-    assert!(origin == 0 && ghost > 0, "{origin} {ghost}");
+    let first = kept(&view);
+    // Where it stands all of it is yellow.
+    assert!(view.selection.borrow().as_ref().unwrap().sel_batch.paths.iter().all(|p| p.1 == 0xffe26aff));
+    // Picked up, moved on and turned where it was taken hold of, it is drawn with what the GPU has: nothing is made.
+    let held_at = view.transform().inverse([500., 200.]);
+    for (x, angle_deg) in [(3., 0.), (4., 0.), (4., 90.), (4., 180.), (5., -90.), (5., 33.)] {
+        scene.carry = Some(GpuCarryTransform { delta: [x, 4.], angle_deg, pivot_world: held_at });
+        let (origin, goes) = drawn(&view, &scene, frame);
+        assert!(origin == 0 && goes > 0 && goes < chosen, "{origin} {goes} {chosen}");
+        assert_eq!(kept(&view), first);
+    }
+    // In their own colours. The zone goes by its line, the copper that has none is drawn.
+    assert_eq!(colors(true), [0xc83434ff, 0xc83434ff, 0x112233ff]);
+    assert_eq!(colors(false), [0xc83434ff, 0xc83434ff, 0xc83434ff, 0x112233ff]);
+    let pour = |scene: &Scene| {
+        let slot = view.selection.borrow();
+        let all = &slot.as_ref().unwrap().sel_batch;
+        assert_eq!(all.owns.iter().filter(|o| o.is_some_and(|o| o.is_zone_fill)).count(), 1);
+        all.paths.iter().zip(&all.owns).filter(|(_, o)| bulk_carry(scene) && o.is_some_and(|o| o.is_zone_fill)).map(|(p, _)| p.0.vertex_count()).sum::<usize>()
+    };
+    assert!(pour(&scene) > 0);
+    assert_eq!(drawn(&view, &scene, frame).1, chosen - pour(&scene));
     // What is lit stays so while something else is carried.
     scene.highlighted.insert(10);
-    assert!(drawn(&scene).0 > 0);
+    assert!(drawn(&view, &scene, frame).0 > 0);
     scene.highlighted.clear();
     // Put down, it is as it was.
-    scene.carry_offset = None;
-    assert_eq!(drawn(&scene), (chosen, 0));
-    let entries = standing(&scene);
-    assert_eq!(entries.len(), 403);
-    // The zone goes by its line. The copper that has none is drawn as one.
-    let light = carried(&scene, &entries, Ghost::Light);
-    assert_eq!((light.len(), light.last().unwrap().0), (402, 402));
-    assert_eq!(carried(&scene, &entries, Ghost::Whole).len(), 403);
-    let colors = |ghost| build_parallel_overlay_batch(&scene, view.transform(), [-1e9, -1e9, 1e9, 1e9], &carried(&scene, &entries, ghost), ghost, false).paths.iter().map(|p| p.1).collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(colors(Ghost::Light), [0xc83434b0, 0x112233b0].into());
+    scene.carry = None;
+    assert_eq!(drawn(&view, &scene, frame), (chosen, 0));
+    assert_eq!(standing(&scene).len(), 403);
     // A few are shown in both places, whole.
     let mut few = carried_board(20);
-    few.carry_offset = Some([3., 4.]);
-    let (origin, ghost) = drawn(&few);
-    assert!(origin > 0 && ghost > 0);
+    few.carry = Some(GpuCarryTransform::shift([3., 4.]));
+    let (origin, goes) = drawn(&view, &few, frame);
+    assert!(origin > 0 && goes == origin);
+}
+#[test]
+fn what_is_carried_has_the_colours_of_the_board_and_what_is_only_lit_stays() {
+    use super::GpuCarryTransform;
+    let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
+    view.measure(frame);
+    let mut scene = carried_board(20);
+    scene.selected = [10, 11].into_iter().collect();
+    scene.highlighted = [12].into_iter().collect();
+    scene.carry = Some(GpuCarryTransform::shift([3., 4.]));
+    let colors = |scene: &Scene, light| {
+        ensure_selection_cache(&view, scene, view.transform(), frame, light);
+        view.selection.borrow().as_ref().unwrap().in_hand(false).map(|p| (p.1, p.0.vertex_count())).collect::<Vec<_>>()
+    };
+    let both = colors(&scene, false);
+    assert_eq!((both.len(), both[0].0), (1, 0xc83434ff));
+    let (stands, goes) = drawn(&view, &scene, frame);
+    assert_eq!(stands * 2, goes * 3);
+    // A theme says otherwise, and paper has its ink.
+    scene.colors.insert(0, 0xffcc80ff);
+    assert_eq!(colors(&scene, false)[0].0, 0xffcc80ff);
+    assert_eq!(colors(&scene, true)[0].0, 0x8d4500ff);
+}
+/// Each point of a path goes where the board has it once it is put down, on either side and at any zoom.
+#[test]
+fn the_gpu_turns_what_is_carried_as_the_board_does() {
+    use super::GpuCarryTransform;
+    let scene = carried_board(20);
+    for flipped in [false, true] {
+        let made = Transform { scale: 11., offset: [-300., 95.], flipped };
+        let cache = SelectionCache { transform: made, ..selection_of(&scene, made) };
+        for angle_deg in [0., 90., 180., 270., -90., 45., 12.5] {
+            let carry = GpuCarryTransform { delta: [3.25, -7.5], angle_deg, pivot_world: [41.3, 17.9] };
+            for t in [made, Transform { scale: 17., offset: [120., -40.], flipped }] {
+                let going = Going::new(&carry, t);
+                let put = cache.put(t, Some(&going));
+                for p in [[41.3, 17.9], [0., 0.], [100.5, -20.25], [-3., 88.]] {
+                    let want = t.project(carry.point(p));
+                    let v = made.project(p);
+                    // As in `Window::paint_path_transformed`.
+                    let (d, [c, s]) = ([v[0] - put.pivot[0], v[1] - put.pivot[1]], put.turn);
+                    let got = [(d[0] * c - d[1] * s + put.pivot[0]) * put.zoom + put.offset[0], (d[0] * s + d[1] * c + put.pivot[1]) * put.zoom + put.offset[1]];
+                    // A millionth of a millimetre.
+                    assert!((0..2).all(|i| (got[i] - want[i]).abs() < 1e-6 * t.scale), "{carry:?} {t:?} {p:?}: {got:?} {want:?}");
+                    // The renderer has it in `f32`.
+                    let (v, q, c, s) = (v.map(|v| v as f32), put.pivot.map(|v| v as f32), c as f32, s as f32);
+                    let d = [v[0] - q[0], v[1] - q[1]];
+                    let near = [(d[0] * c - d[1] * s + q[0]) * put.zoom as f32 + put.offset[0] as f32, (d[0] * s + d[1] * c + q[1]) * put.zoom as f32 + put.offset[1] as f32];
+                    assert!((0..2).all(|i| (f64::from(near[i]) - want[i]).abs() < 0.01), "{carry:?} {p:?}: {near:?} {want:?}");
+                    // And `back` finds it again.
+                    let [l, u, w, h] = going.back([want[0] - 1., want[1] - 1., 2., 2.]);
+                    let stood = t.project(p);
+                    assert!(l < stood[0] && stood[0] < l + w && u < stood[1] && stood[1] < u + h);
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+fn selection_of(scene: &Scene, t: Transform) -> SelectionCache {
+    let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
+    ensure_selection_cache(&view, scene, t, frame, false);
+    view.selection.take().unwrap()
+}
+#[test]
+fn what_is_carried_into_view_from_far_away_is_there() {
+    use super::GpuCarryTransform;
+    let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
+    let mut scene = carried_board(400);
+    // So near that only a part of the board is made.
+    let t = Transform { scale: 60., offset: [0., 0.], flipped: false };
+    let show = |scene: &Scene| ensure_selection_cache(&view, scene, t, frame, false);
+    show(&scene);
+    let near = kept(&view);
+    scene.carry = Some(GpuCarryTransform { delta: [0.; 2], angle_deg: 90., pivot_world: [6., 5.] });
+    show(&scene);
+    assert_eq!(kept(&view), near);
+    // The far end of the row.
+    scene.carry = Some(GpuCarryTransform::shift([-390., 0.]));
+    show(&scene);
+    assert!(kept(&view) != near);
+    let slot = view.selection.borrow();
+    let cache = slot.as_ref().unwrap();
+    let going = Going::new(scene.carry.as_ref().unwrap(), t);
+    let rest = cache.put(t, None);
+    assert!(cache.in_hand(true).any(|p| in_sight(p.0, sight(going.back(frame), rest.zoom, rest.offset))));
 }
 #[test]
 fn the_selection_is_drawn_again_only_when_it_is_another() {
@@ -4569,8 +4665,8 @@ fn the_selection_is_drawn_again_only_when_it_is_another() {
     view.measure(frame);
     let mut scene = carried_board(300);
     let built = |scene: &Scene| {
-        ensure_selection_cache(&view, scene, view.transform(), frame, false, true);
-        view.selection.borrow().as_ref().unwrap().entries.as_ptr()
+        ensure_selection_cache(&view, scene, view.transform(), frame, false);
+        kept(&view)
     };
     let first = built(&scene);
     assert_eq!(built(&scene.clone()), first);
@@ -4578,41 +4674,10 @@ fn the_selection_is_drawn_again_only_when_it_is_another() {
     scene.selected = scene.selected.iter().copied().collect();
     assert_eq!(built(&scene), first);
     assert_eq!(view.selection.borrow().as_ref().unwrap().selected.rev(), scene.selected.rev());
+    let all = drawn(&view, &scene, frame).0;
     scene.selected.remove(&10);
     built(&scene);
-    assert_eq!(view.selection.borrow().as_ref().unwrap().entries.len(), 302);
-}
-#[test]
-fn a_bulk_just_picked_up_is_shown_as_it_was_until_it_is_made() {
-    let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
-    view.measure(frame);
-    let mut scene = carried_board(400);
-    let show = |scene: &Scene, wait| _ = ensure_selection_cache(&view, scene, view.transform(), frame, false, wait);
-    let drawn = || view.selection.borrow().as_ref().unwrap().in_hand().map(|b| b.vertices());
-    show(&scene, false);
-    assert_eq!(drawn(), None);
-    let chosen = view.selection.borrow().as_ref().unwrap().sel_batch.as_ref().unwrap().vertices();
-    scene.carry_offset = Some([1., 1.]);
-    show(&scene, false);
-    assert_eq!(drawn(), Some(chosen));
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while view.selection.borrow().as_ref().unwrap().making.is_some() {
-        assert!(std::time::Instant::now() < until);
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        show(&scene, false);
-    }
-    let made = drawn().unwrap();
-    // The same as when it is waited for.
-    view.selection.borrow_mut().take();
-    show(&scene, true);
-    assert_eq!(drawn(), Some(made));
-    // Without a picture to show meanwhile it is made at once, as with something lit, which stays where it is.
-    view.selection.borrow_mut().take();
-    show(&scene, false);
-    assert_eq!(drawn(), Some(made));
-    scene.highlighted.insert(10);
-    show(&scene, false);
-    assert!(view.selection.borrow().as_ref().unwrap().making.is_none());
+    assert!(drawn(&view, &scene, frame).0 < all);
 }
 
 /// Layers over each other, each all over the board: one of one colour, one where two take turns, and a few long tracks.

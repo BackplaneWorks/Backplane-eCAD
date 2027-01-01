@@ -78,7 +78,7 @@ fn carry_in_a_window() {
                         })
                     })
                     .unwrap();
-                let offset = pane.update(cx, |p, _| p.sheet().unwrap().scene.carry_offset).unwrap();
+                let offset = pane.update(cx, |p, _| p.sheet().unwrap().scene.carry.map(|c| c.delta)).unwrap();
                 (drawn.get() - before, offset)
             };
             window
@@ -121,7 +121,7 @@ fn carry_in_a_window() {
                 .unwrap();
             pane.update(cx, |p, _| {
                 let sheet = p.sheet().unwrap();
-                assert!(sheet.scene.carry_offset.is_none(), "{:?}", p.message);
+                assert!(sheet.scene.carry.is_none(), "{:?}", p.message);
                 let after = sheet.scene.content_bounds().unwrap();
                 assert!((0..4).all(|i| (after[i] - before[i] - last[i % 2]).abs() < 1e-5), "{before:?} {after:?} {last:?}");
             })

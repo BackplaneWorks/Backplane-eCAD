@@ -438,7 +438,7 @@ type LitFor = (std::collections::BTreeSet<String>, std::collections::BTreeSet<u6
 /// the same, and none of them but the first needs another picture.
 #[derive(Clone, Debug, PartialEq)]
 struct CarryLook {
-    offset: Option<XY>,
+    carry: Option<canvas::GpuCarryTransform>,
     cursor: Option<XY>,
     camera: (XY, f64),
     snaps: Vec<snap_resolver::SnapGuide>,
@@ -1310,7 +1310,7 @@ impl Sheet {
         }
         let _span = crate::profiler::scope("edit", "mirror");
         // Something carried is claimed by what it is. Where it is over just now matters once that is where an agent works.
-        let moving = self.scene.carry_offset.is_some() || self.tools.carried().is_some();
+        let moving = self.scene.carry.is_some() || self.tools.carried().is_some();
         let others = &self.others;
         let free = |area: Rect| !others.iter().any(|(c, _)| c.areas.iter().any(|a| overlap(*a, area)));
         let gone: Vec<u64> = self.mirrored.iter().filter(|(id, (token, was))| {
@@ -1482,10 +1482,8 @@ impl Sheet {
         let mut area = self.held.2;
         // What is being drawn, or where a carried part would land.
         if editing && (area.is_some() || self.held.1.is_empty()) {
-            if let Some(d) = self.scene.carry_offset {
-                if let Some([x0, y0, x1, y1]) = area {
-                    area = Some([x0 + d[0], y0 + d[1], x1 + d[0], y1 + d[1]]);
-                }
+            if let Some(carry) = self.scene.carry {
+                area = area.map(|a| carry.rect(a));
             } else {
                 area = self.scene.overlay.iter().map(|i| i.bounds()).reduce(shared::union).or(area);
             }
@@ -1833,8 +1831,8 @@ impl Sheet {
         self.show_figure()?;
         self.show_ghost();
         let layers = &self.layers;
-        let carry = self.tools.gpu_carry_offset();
-        self.scene.carry_offset = carry;
+        let carry = self.tools.gpu_carry();
+        self.scene.carry = carry;
         if (self.marked.0, self.marked.1) != (self.tools.selection.rev(), self.scene.selected.rev()) || self.marked.2 != self.bright {
             let same = self.scene.selected.len() == self.tools.selection.len() + self.bright.len()
                 && self.tools.selection.iter().chain(&self.bright).all(|id| self.scene.selected.contains(id));
@@ -5613,7 +5611,7 @@ impl KicadBloodPane {
         let sheet = self.sheets.get(&EditorMode::Pcb).filter(|_| self.mode() == EditorMode::Pcb)?;
         let tools = &sheet.tools;
         let calm = !sheet.stale && !sheet.look && tools.left.is_empty() && sheet.sketch.is_none() && sheet.axis.is_none() && sheet.construction.is_none() && sheet.queue.is_none();
-        (calm && tools.selection.len() > canvas::BULK && tools.gpu_carry_offset().is_some()).then(|| Carrying {
+        (calm && tools.selection.len() > canvas::BULK && tools.gpu_carry().is_some()).then(|| Carrying {
             doc: sheet.doc.handle(),
             revisions: [sheet.doc.revision(), sheet.shown],
             selection: tools.selection.rev(),
@@ -5656,7 +5654,7 @@ impl KicadBloodPane {
     fn carry_look(&self) -> Option<CarryLook> {
         let sheet = self.sheets.get(&EditorMode::Pcb)?;
         Some(CarryLook {
-            offset: sheet.tools.gpu_carry_offset(),
+            carry: sheet.tools.gpu_carry(),
             cursor: sheet.view.display_cursor(),
             camera: sheet.view.camera(),
             snaps: self.active_snap_guides.clone(),
@@ -21436,6 +21434,24 @@ mod editor_for_tests {
             d_show_m2.as_secs_f64() * 1000.0,
             d_pub_m2.as_secs_f64() * 1000.0,
             d_over_m2.as_secs_f64() * 1000.0,
+        );
+
+        // 3r. R in the middle of it, and the mouse moves on
+        {
+            let (tools, mut pick) = sheet.picking(&filter);
+            assert!(tools.rotate(90., None, None, &mut pick).is_empty());
+        }
+        let t_r = std::time::Instant::now();
+        sheet.show_tools().unwrap();
+        let d_show_r = t_r.elapsed();
+        let t_ro = std::time::Instant::now();
+        let (r_paths, r_verts) = crate::canvas::profile_overlays(&sheet.scene, &sheet.view, frame);
+        let d_over_r = t_ro.elapsed();
+        eprintln!(
+            "3r. TURNED BY R: show_tools={:.2}ms (overlay_items={}) overlays={:.2}ms ({r_paths}p, {r_verts}v)",
+            d_show_r.as_secs_f64() * 1000.0,
+            sheet.scene.overlay.len(),
+            d_over_r.as_secs_f64() * 1000.0,
         );
 
         // 3b. Second mouse move with HALF the board selected (exercises loose() + show_guides!)

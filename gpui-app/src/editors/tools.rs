@@ -5,7 +5,7 @@ use super::arc_draw::{ArcDraw, Pen, Seed};
 use super::arc_edit::ArcEdit;
 use super::corners::{Figure, Grip, Left, Oval, spread};
 use crate::engine::{Dragged, Drawn, Held, PinSpot, Pulled, Ruled, Swing, dimensions::{self, Dimension, Kind}};
-use crate::canvas::{Item, Rect, Scene, Shape, XY};
+use crate::canvas::{GpuCarryTransform, Item, Rect, Scene, Shape, XY};
 use crate::editors::line_modes::Lines;
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::recut::Recut;
@@ -3648,16 +3648,16 @@ impl Tools {
         Some((*id, grip, at))
     }
 
-    /// Non-None when `Phase::Carry` is a pure rigid translation of `self.selection` that the GPU
-    /// can render via a 2-float uniform offset on the cached selection geometry instead of
-    /// cloning and shifting hundreds of thousands of `Item`s on the CPU every `mouse_move`.
-    pub fn gpu_carry_offset(&self) -> Option<XY> {
+    /// Where the selection is carried to, when that is a rigid move: a shift, and on a board also a turn by `R`. The canvas
+    /// then shows it with the vertices that the GPU has. None when its shapes have to be made on the CPU: what bends or
+    /// stretches, is turned over, changes places, or keeps its letters upright as on a sheet.
+    pub fn gpu_carry(&self) -> Option<GpuCarryTransform> {
         let Phase::Carry { from, to, drag, .. } = self.phase else {
             return None;
         };
         if self.selection.is_empty()
             || self.has_hold().is_some()
-            || self.twist.is_some()
+            || self.twist.is_some_and(|t| t.over || t.swaps > 0 || self.keeps_wires)
             || self.laid.is_some()
             || self.is_spread()
             || (drag && self.pulled.is_some())
@@ -3665,7 +3665,8 @@ impl Tools {
         {
             return None;
         }
-        Some(sub(to, from))
+        let shift = GpuCarryTransform::shift(sub(to, from));
+        Some(self.twist.map_or(shift, |t| GpuCarryTransform { angle_deg: t.turn, pivot_world: t.about, ..shift }))
     }
     /// Preview for `Scene::overlay`. `scene` is for ghosts of what is being moved;
     /// `color` gives a layer's RRGGBBAA.
@@ -3673,7 +3674,7 @@ impl Tools {
         self.preview_scene(scene, px_per_mm, color, false)
     }
     /// Like `preview`, but when `gpu_carry` is true, omits the per-item CPU-shifted `Phase::Carry`
-    /// ghost because `canvas::paint` renders it via a zero-copy GPU translation offset instead.
+    /// ghost because `canvas::paint` has the GPU move what it already has (`gpu_carry`).
     pub fn preview_scene(&self, scene: &Scene, px_per_mm: f64, color: &dyn Fn(&str) -> u32, gpu_carry: bool) -> Vec<Item> {
         let mut out = self.tethers(scene, px_per_mm);
         out.extend(self.lit());
@@ -4168,6 +4169,80 @@ mod tests {
         t.turning_mut().unwrap().key("-", false, false, Some("-"));
         assert_eq!(by(t.end_turn()), None);
         assert!(t.turning().is_some());
+    }
+    /// What the GPU shows of a turned bulk, what the CPU draws of it and where it is put down are the same.
+    #[test]
+    fn what_is_turned_in_the_hand_goes_where_it_is_put_down() {
+        use crate::editors::library::spin;
+        let item = |id, shape| Item { id, layer: 0, color: 0xc83434ff, shape };
+        let ends = [[3., 4.], [-20.5, 61.25]];
+        let scene = Scene::new(vec![item(1, Shape::Line(ends[0], ends[1], 0.2)), item(2, Shape::Circle([77.7, -9.], 1., 0.))]);
+        let (from, to) = ([12.3, 45.6], [15.05, 40.1]);
+        for steps in [&[][..], &[90.], &[90., 90.], &[90., 90., 90.], &[-90.], &[90., -90.], &[45.]] {
+            let mut t = Tools { grid: 0.01, ..Tools::default() };
+            t.selection = [1, 2].into();
+            t.pick_up_by(from, &mut Fake);
+            for by in steps {
+                assert!(t.rotate(*by, None, None, &mut Fake).is_empty());
+            }
+            t.moved_to(to, to, 0.1);
+            let carry = t.gpu_carry().unwrap();
+            let angle: f64 = steps.iter().sum();
+            assert!(angle == 0. || carry.pivot_world == from);
+            assert!((carry.angle_deg - angle).rem_euclid(360.) == 0., "{steps:?} {carry:?}");
+            let near = |a: XY, b: XY| assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9, "{steps:?}: {a:?} {b:?}");
+            // The shapes that are left out when the GPU draws them.
+            let all = t.preview_scene(&scene, 10., &|_| 0, false);
+            assert_eq!(t.preview_scene(&scene, 10., &|_| 0, true).len() + 2, all.len());
+            let shown: Vec<&Shape> = all.iter().map(|i| &i.shape).collect();
+            let [Shape::Line(a, b, _), Shape::Circle(c, ..)] = shown[..] else { panic!("{shown:?}") };
+            near(*a, carry.point(ends[0]));
+            near(*b, carry.point(ends[1]));
+            near(*c, carry.point([77.7, -9.]));
+            near(t.lands(ends[1]), *b);
+            // The edits that put it down.
+            let mut at = ends;
+            for edit in t.up(to, &mut Fake).into_iter().chain(if t.busy() { t.down(to, to, 1, Mods::default(), &mut Fake) } else { vec![] }) {
+                at = at.map(|p| match &edit {
+                    Edit::Move { delta, .. } => [p[0] + delta[0], p[1] + delta[1]],
+                    Edit::Rotate { center, degrees, .. } => spin(p, *center, *degrees),
+                    other => panic!("{other:?}"),
+                });
+            }
+            assert!(!t.busy());
+            near(at[0], carry.point(ends[0]));
+            near(at[1], carry.point(ends[1]));
+        }
+    }
+    #[test]
+    fn what_bends_or_is_turned_over_is_not_left_to_the_gpu() {
+        let hand = |change: &dyn Fn(&mut Tools)| {
+            let mut t = Tools { grid: 1., ..Tools::default() };
+            t.selection = [1, 2].into();
+            t.pick_up_by([0.; 2], &mut Fake);
+            t.rotate(90., None, None, &mut Fake);
+            change(&mut t);
+            t.gpu_carry().is_some()
+        };
+        assert!(hand(&|_| {}));
+        assert!(!hand(&|t| _ = t.flip(None, Mirror::Horizontal, &mut Fake)));
+        // Over and back again it is only turned.
+        assert!(hand(&|t| (0..2).for_each(|_| _ = t.flip(None, Mirror::Horizontal, &mut Fake))));
+        assert!(!hand(&|t| _ = t.swap_in_hand(&mut Fake)));
+        assert!(!hand(&|t| t.spread = [(1, [1., 0.])].into_iter().collect()));
+        assert!(!hand(&|t| t.take_hold(Some(Held::block_of(vec![1])))));
+        // On a sheet the letters stay upright, and wires are pulled along.
+        assert!(!hand(&|t| t.keeps_wires = true));
+        assert!(!hand(&|t| t.laid = Some((t.twist.unwrap(), vec![]))));
+        let pulled = |t: &mut Tools, dragged| {
+            t.pull(Pulled::default());
+            if let Phase::Carry { drag, .. } = &mut t.phase {
+                *drag = dragged;
+            }
+        };
+        assert!(!hand(&|t| pulled(t, true)));
+        assert!(hand(&|t| pulled(t, false)));
+        assert!(!hand(&|t| t.cancel()));
     }
     /// Pads of the parts 1 and 2 at 0 and 10, and a track 3 at 20.
     #[test]

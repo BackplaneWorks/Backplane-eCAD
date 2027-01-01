@@ -303,6 +303,26 @@ fn pad([x, y, r, b]: Rect, h: f64) -> Rect {
 fn at([x, y]: XY) -> Rect {
     [x, y, x, y]
 }
+/// A rigid move in the world: a turn about a point, counterclockwise as seen on the board, and then a shift.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuCarryTransform {
+    pub delta: XY,
+    pub angle_deg: f64,
+    pub pivot_world: XY,
+}
+impl GpuCarryTransform {
+    pub fn shift(delta: XY) -> Self {
+        Self { delta, angle_deg: 0., pivot_world: [0.; 2] }
+    }
+    pub fn point(&self, p: XY) -> XY {
+        let [x, y] = if self.angle_deg == 0. { p } else { crate::editors::library::spin(p, self.pivot_world, self.angle_deg) };
+        [x + self.delta[0], y + self.delta[1]]
+    }
+    /// The box around a box that was moved.
+    pub fn rect(&self, [l, u, r, d]: Rect) -> Rect {
+        [[l, u], [r, u], [r, d], [l, d]].map(|p| at(self.point(p))).into_iter().reduce(union).unwrap()
+    }
+}
 impl Shape {
     pub fn is_text(&self) -> bool {
         matches!(self, Shape::Text(..) | Shape::Strokes(..))
@@ -458,9 +478,9 @@ pub struct Scene {
     pub host_markers: Vec<Marker>,
     pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
-    /// Rigid world-space mm translation for GPU-accelerated carry preview of `selected` items,
-    /// avoiding per-mouse-move CPU cloning and Lyon re-tessellation of huge selections.
-    pub carry_offset: Option<XY>,
+    /// Where `selected` is carried to, when the GPU can show it there with the vertices it has: nothing is cloned or
+    /// tessellated for a move of the mouse or a turn.
+    pub carry: Option<GpuCarryTransform>,
     /// The hidden pins and fields of a sheet and the marks of its pins with alternates, while they are to be shown.
     pub unseen: Arc<[Item]>,
     /// What someone is asked to look at. Everything else is dimmed.
