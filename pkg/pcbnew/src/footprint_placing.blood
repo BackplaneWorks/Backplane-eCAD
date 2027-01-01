@@ -181,7 +181,7 @@ pub fn follows_place(kind: str) -> bool {
 
 /// A child that stands in front of its footprint's place as it has to be when the place comes first. Those versions wrote
 /// dimensions, barcodes and pictures as they are in the library; for the back they gave everything its layers, but turned only
-/// texts, pads, zones and plain shapes over. None when it can stay.
+/// texts, pads, zones and plain shapes over. None when it can stay. A scaled footprint has to be left alone.
 pub fn behind_place(x: kicad_sexpr.Tree, s: Spot, version: i64, over: (str) -> Option<Over>) -> Option<kicad_sexpr.Tree> {
     let kind = x.head()
     if kind == "pad" || !follows_place(kind) || s.scaled { return .None }
@@ -190,7 +190,8 @@ pub fn behind_place(x: kicad_sexpr.Tree, s: Spot, version: i64, over: (str) -> O
     try {
         .Some(if kind == "dimension" { lay_dimension(front, s, f) }
             else if kind == "barcode" { lay_barcode(front, s, f) }
-            else if kind == "image" { lay_picture(front, s, f, version, over)? }
+            // One that nobody can read comes to its place as it is.
+            else if kind == "image" { lay_picture(front, s, f, version, |packed: str| .Some(over(packed) ?? Over { packed: packed.clone(), grown: 1.0 }))? }
             else if !s.back { return .None }
             else if kind == "point" && f.absolute {
                 // The older formats have it in board coordinates.

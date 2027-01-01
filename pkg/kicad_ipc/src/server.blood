@@ -526,19 +526,19 @@ priv fn with_places_first(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
             let h = head(text, nodes, k)
             if h == "at" || h == "transform" {
                 if !pad && moved.is_empty() { break }
+                let side = if kicad_sexpr.child(text, nodes, at, "layer") is .Some(l) { text[nodes[l].start..nodes[l].end].clone() } else { "" }
+                let s = pcbnew.footprint_library.spot_of(kicad_sexpr.tree("(footprint $side ${text[nodes[k].start..nodes[k].end]})") catch { _ => return .None })
+                // None of those versions scaled one, and its drawings could not follow.
+                if s.scaled && !moved.is_empty() { break }
                 o.push_str(text[done..nodes[first].start])
                 o.push_str(text[nodes[k].start..nodes[k].end])
                 o.push_str("\n\t\t")
                 done = nodes[first].start
-                if !moved.is_empty() {
-                    let side = if kicad_sexpr.child(text, nodes, at, "layer") is .Some(l) { text[nodes[l].start..nodes[l].end].clone() } else { "" }
-                    let s = pcbnew.footprint_library.spot_of(kicad_sexpr.tree("(footprint $side ${text[nodes[k].start..nodes[k].end]})") catch { _ => return .None })
-                    for m in moved {
-                        let .Some(new) = pcbnew.footprint_library.behind_place(kicad_sexpr.build(text, nodes, m), s, version, |packed: str| picture_over(packed)) else { continue }
-                        o.push_str(text[done..nodes[m].start])
-                        o.push_str(new.pretty().trim())
-                        done = nodes[m].end
-                    }
+                for m in moved {
+                    let .Some(new) = pcbnew.footprint_library.behind_place(kicad_sexpr.build(text, nodes, m), s, version, |packed: str| picture_over(packed)) else { continue }
+                    o.push_str(text[done..nodes[m].start])
+                    o.push_str(new.pretty().trim())
+                    done = nodes[m].end
                 }
                 o.push_str(text[done..nodes[k].start])
                 done = nodes[k].end
