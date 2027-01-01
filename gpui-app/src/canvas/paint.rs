@@ -1615,7 +1615,9 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                 }
                 let th = (w_px * 0.65).clamp(5.5, 13.0);
                 let label_px = text_w * th;
-                if label_px > len_px * 0.88 {
+                // Trim endpoint margins so short pad-to-via stubs don't collide with pad/via net labels.
+                let usable_len = (len_px - w_px * 1.4).max(0.0);
+                if label_px > usable_len * 0.85 {
                     continue;
                 }
                 let p = t.project(label.pos);

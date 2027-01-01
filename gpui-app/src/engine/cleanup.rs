@@ -70,9 +70,12 @@ fn from_line(p: XY, a: XY, b: XY) -> f64 {
     let t = if long > 0. { (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / long).clamp(0., 1.) } else { 0. };
     (p[0] - a[0] - d[0] * t).hypot(p[1] - a[1] - d[1] * t)
 }
-fn between([a, b]: [XY; 2], [c, d]: [XY; 2]) -> f64 {
+fn strictly_cross([a, b]: [XY; 2], [c, d]: [XY; 2]) -> bool {
     let side = |a: XY, b: XY, p: XY| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-    if side(a, b, c) * side(a, b, d) < 0. && side(c, d, a) * side(c, d, b) < 0. {
+    side(a, b, c) * side(a, b, d) < 0. && side(c, d, a) * side(c, d, b) < 0.
+}
+fn between([a, b]: [XY; 2], [c, d]: [XY; 2]) -> f64 {
+    if strictly_cross([a, b], [c, d]) {
         return 0.;
     }
     from_line(a, c, d).min(from_line(b, c, d)).min(from_line(c, a, b)).min(from_line(d, a, b))
@@ -144,15 +147,29 @@ impl Solid {
             return true;
         }
         let near = self.r + o.r - MEET;
-        self.edges().any(|a| o.edges().any(|b| between(a, b) < near))
+        let overlap_area = self.filled && o.filled;
+        self.edges().any(|a| {
+            o.edges().any(|b| (overlap_area && strictly_cross(a, b)) || (near > 0. && between(a, b) < near))
+        })
     }
     /// Whether one of these lines comes to it.
     pub(super) fn reached(&self, mut lines: impl Iterator<Item = [XY; 2]>) -> bool {
         let (r, near) = (self.r, self.r - MEET);
         lines.any(|[a, b]| {
             let edge = [a[0].min(b[0]) - r, a[1].min(b[1]) - r, a[0].max(b[0]) + r, a[1].max(b[1]) + r];
-            meet(edge, self.area) && self.edges().any(|c| between([a, b], c) < near)
+            if !meet(edge, self.area) {
+                return false;
+            }
+            if self.filled && (self.holds(a) || self.holds(b)) {
+                return true;
+            }
+            self.edges().any(|c| {
+                (self.filled && strictly_cross([a, b], c)) || (near > 0. && between([a, b], c) < near)
+            })
         })
+    }
+    pub(super) fn vertices(&self) -> &[XY] {
+        &self.pts
     }
     /// Whether all of a line from `a` to `b`, `w` wide, is in it.
     fn covers(&self, a: XY, b: XY, w: f64) -> bool {

@@ -741,7 +741,7 @@ fn join_by_shape(
                 let touches = match &rows[i] {
                     Some(rows) => solid.reached(rows.across(c.area[1], c.area[3]).map(edge)),
                     None => solid.reached((0..v.len()).map(edge)),
-                };
+                } || solid.vertices().iter().any(|p| copper[i].holds(*p, 0., rows[i].as_ref()));
                 if touches {
                     up[a] = b;
                 }
@@ -1028,6 +1028,28 @@ mod tests {
         // From pour to pour.
         let far = pad(1, 9., 0.);
         assert!(unrouted(&[pad(0, 0., 0.), pour(-1., -1., 5., 1.), pour(4., -2., 9., 2.), far]).is_empty());
+    }
+
+    #[test]
+    fn polygon_pads_overlapping_pour_edge_without_center_inside_are_connected() {
+        let poly_pad = |owner: u32, x0: f64, y0: f64, x1: f64, y1: f64| {
+            let pts: std::sync::Arc<[XY]> = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].into();
+            Copper::new(&Item { id: owner as u64, layer: 0, color: 0, shape: Shape::Polygon(pts, 0.) }, owner, KB_ITEM_PAD)
+        };
+        let pour = |owner: u32, x0: f64, y0: f64, x1: f64, y1: f64| {
+            let pts: std::sync::Arc<[XY]> = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].into();
+            Copper::new(&Item { id: owner as u64, layer: 0, color: 0, shape: Shape::Polygon(pts, 0.) }, owner, KB_ITEM_ZONE)
+        };
+        // Pour bottom edge at y = 154.60 slices across the top half of two VBUS polygon pads whose
+        // centers sit below the pour at y = 154.72 (and none of the pour's vertices lie inside either pad).
+        let vbus_pour = pour(10, 109.0, 148.0, 116.0, 154.6);
+        let pad_left = poly_pad(1, 109.1, 154.12, 109.86, 155.32);
+        let pad_right = poly_pad(2, 112.14, 154.12, 112.90, 155.32);
+        let pad_top = poly_pad(3, 114.7, 148.0, 115.85, 149.8);
+        assert!(unrouted(&[vbus_pour.clone(), pad_left.clone(), pad_right.clone(), pad_top.clone()]).is_empty());
+        // A pad whose top edge merely kisses y = 154.60 with zero overlap is NOT connected.
+        let kissing = poly_pad(4, 110.5, 154.6, 111.2, 155.8);
+        assert_eq!(unrouted(&[vbus_pour, pad_left, kissing]).len(), 1);
     }
     #[test]
     fn names_resolve_or_are_reported() {
