@@ -218,6 +218,25 @@ test "a write that fails names the files written before it" {
     }
 }
 
+test "a footprint that cannot be written names the files written before it" {
+    for first in [true, false] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/p/v.pretty")?
+            for n in ["A", "B", "C"] { std.sys.write_text("/p/v.pretty/$n.kicad_mod", "(footprint \"$n\" (version 20241229) (layer \"F.Cu\"))")? }
+            assert add("footprint", "FD", "fd.pretty").code == "LCS_OK"
+            // A folder where the new text goes first.
+            std.sys.Fs.make_dir_all("/p/fd.pretty/${if first { "A" } else { "C" }}.kicad_mod.part")?
+            let r = ask("footprint", "FD")
+            r.source_path = "v.pretty"
+            let out = import_items(r)
+            assert out.items.is_empty()
+            assert out.error == (if first { "cannot write '/p/fd.pretty/A.kicad_mod'; the library is as it was" }
+                else { "cannot write '/p/fd.pretty/C.kicad_mod'; already changed: /p/fd.pretty/A.kicad_mod, /p/fd.pretty/B.kicad_mod" })
+            assert files_in("/p/fd.pretty", ".kicad_mod")?.len() == (if first { 0u64 } else { 2u64 })
+        }
+    }
+}
+
 test "a symbol that KiCad writes and cannot read is refused in every format" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/p")?
