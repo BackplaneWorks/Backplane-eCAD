@@ -85,3 +85,61 @@ test "library_ops ImportLibraryItems and DeleteLibraryItems for footprints and s
         assert rsdel.code == OK && uint(part(rsdel.body.view_of(), 1), 2) == LIS_DELETED
     }
 }
+
+test "a library that cannot be read is never written over, and no name leads out of one" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let s = server("human")
+        for d in ["/proj/my.pretty", "/proj/dir.kicad_symdir"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
+        std.sys.Fs.write("/proj/other.kicad_mod", std.bytes.of_str("mine"))?
+        std.sys.Fs.write("/proj/fp-lib-table", std.bytes.of_str(r#"(fp_lib_table (version 7) (lib (name "MyFP")(type "KiCad")(uri "${KIPRJMOD}/my.pretty")(options "")(descr "")))"#))?
+        std.sys.Fs.write("/proj/sym-lib-table", std.bytes.of_str(r#"(sym_lib_table (version 7) (lib (name "MySym")(type "KiCad")(uri "${KIPRJMOD}/my.kicad_sym")(options "")(descr "")) (lib (name "MyDir")(type "KiCad")(uri "${KIPRJMOD}/dir.kicad_symdir")(options "")(descr "")))"#))?
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_PCB)
+        put_text(mut open_req, 2, "/proj/demo.kicad_pcb")
+        let _ = open_document(mut s, open_req.view_of())
+        let ask = libops_import_request(1, r#"(kicad_symbol_lib (version 20241209) (symbol "New" (in_bom yes)))"#, "MySym")
+        let drop = libops_delete_request(1, "MySym", "Old")
+        let bad: Vec<Vec<u8>> = [std.bytes.of_str(r#"(kicad_symbol_lib (version 20241209) (symbol "Old" (in_bom yes))"#), std.bytes.of_str("(something_else)")]
+        let odd = std.bytes.of_str(r#"(kicad_symbol_lib (version 20241209) (symbol "Old" (property "Value" ""#)
+        odd.push(0xff)
+        for b in std.bytes.of_str("\")))") { odd.push(b) }
+        bad.push(odd)
+        for data in bad {
+            std.sys.Fs.write("/proj/my.kicad_sym", data)?
+            assert handle_import_library_items(s, ask.view_of()).code == BAD
+            assert handle_delete_library_items(s, drop.view_of()).code == BAD
+            assert std.sys.Fs.read("/proj/my.kicad_sym")? == data
+            // In a folder the file of that name, which holds something else.
+            std.sys.Fs.write("/proj/dir.kicad_symdir/New.kicad_sym", data)?
+            let r = handle_import_library_items(s, libops_import_request(1, r#"(kicad_symbol_lib (version 20241209) (symbol "New" (in_bom yes)))"#, "MyDir").view_of())
+            assert r.code == OK && uint(part(r.body.view_of(), 1), 2) == LIS_FAILED
+            assert std.sys.Fs.read("/proj/dir.kicad_symdir/New.kicad_sym")? == data
+        }
+        std.sys.Fs.write("/proj/my.kicad_sym", std.bytes.of_str(""))?
+        assert handle_import_library_items(s, ask.view_of()).code == OK
+        assert std.sys.Fs.read_text("/proj/my.kicad_sym")?.contains("New")
+
+        let out = handle_import_library_items(s, libops_import_request(2, r#"(footprint "../other" (version 20241229) (generator "x") (layer "F.Cu"))"#, "MyFP").view_of())
+        assert out.code == OK && std.sys.Fs.exists("/proj/my.pretty/.._other.kicad_mod")?
+        let gone = handle_delete_library_items(s, libops_delete_request(2, "MyFP", "../other").view_of())
+        assert gone.code == OK && !std.sys.Fs.exists("/proj/my.pretty/.._other.kicad_mod")?
+        assert std.sys.Fs.read_text("/proj/other.kicad_mod")? == "mine"
+    }
+}
+
+fn libops_import_request(typ: u64, words: str, to: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_uint(mut b, 1, typ)
+    put_text(mut b, 3, words)
+    put_text(mut b, 7, to)
+    b
+}
+
+fn libops_delete_request(typ: u64, from: str, name: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_uint(mut b, 1, typ)
+    put_text(mut b, 2, from)
+    put_text(mut b, 3, name)
+    b
+}
