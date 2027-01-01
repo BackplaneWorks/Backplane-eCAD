@@ -17,8 +17,23 @@ test "UNC normalization preserves the share prefix only" {
 
 /// Join a folder and a relative entry without inventing a UNC prefix at root.
 pub fn join_file(dir: str, name: str) -> str {
-    if name.starts_with("/") { return name.clone() }
+    if name.starts_with("/") || (std.os.windows() && on_drive(name)) { return name.clone() }
     std.path.join(dir, name)
+}
+
+/// Whether `name` is a full path on a drive, as in C:/dir. Only Windows has those: elsewhere it is a name like any other.
+priv fn on_drive(name: str) -> bool {
+    if name.len() < 3 || name.byte(1) != ':' || !(name.byte(2) == '/' || name.byte(2) == '\\') { return false }
+    let c = name.byte(0) | 32
+    c >= 'a' && c <= 'z'
+}
+
+test "a full path on a drive stays as it is on Windows alone" {
+    for p in ["C:/dir/a.kicad_sch", "d:\\dir\\a.kicad_sch"] {
+        assert on_drive(p)
+        if std.os.windows() { assert join_file("C:/project", p) == p } else { assert join_file("/project", p) == "/project/$p" }
+    }
+    for p in ["C:", "C:a", "dir/a", "1:/a", ":/a", "", "ab:/c"] { assert !on_drive(p) }
 }
 
 test "a filesystem root does not create a share" {
