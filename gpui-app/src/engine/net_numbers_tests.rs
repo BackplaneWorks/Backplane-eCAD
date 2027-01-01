@@ -35,10 +35,56 @@ fn a_number_that_only_an_item_says_is_taken() {
             (footprint "L:P" (pad "1" (net 1 "GND")) (pad "2" (net 2 "OTHER")) (pad "3" (net "VCC"))))"#,
     )
     .unwrap();
-    let mut codes = Codes::of_board(&board);
+    let mut codes = Codes::of_board(&board).unwrap();
     // The list goes before a pad that says another name for its number.
     assert_eq!(codes.added, [(5, "Z".to_string()), (1, "GND".to_string())]);
     assert_eq!(["A", "GND", "Z", "VCC", "OTHER"].map(|n| codes.code(n)), [2, 1, 5, 3, 6]);
+}
+
+#[test]
+fn one_number_for_two_nets_is_refused() {
+    let pad = |net: &str| format!(r#"(footprint "L:P" (pad "1" {net}))"#);
+    let zone = r#"(zone (net 7) (net_name "B"))"#;
+    for (list, items, clear) in [
+        (r#"(net 7 "A") (net 7 "B")"#, String::new(), false),
+        ("", pad(r#"(net 7 "A")"#) + &pad(r#"(net 7 "B")"#), false),
+        ("", pad(r#"(net 7 "A")"#) + zone, false),
+        // Both numbers are the same net. What the list says goes before a pad.
+        (r#"(net 7 "A") (net 8 "A") (net 7 "A")"#, pad(r#"(net 7 "B")"#), true),
+        ("", pad(r#"(net 7 "A")"#) + &pad(r#"(net 7 "A")"#) + &pad(r#"(net 9 "A")"#), true),
+    ] {
+        let board = parse(&format!("(kicad_pcb {list} {items})")).unwrap();
+        match Codes::of_board(&board) {
+            Ok(mut codes) => assert!(clear && codes.code("A") == 7, "{list} {items}"),
+            Err(e) => assert!(!clear && e == r#"net number 7 stands for both "A" and "B" in this board"#, "{e}"),
+        }
+    }
+    // Number 0 is no net.
+    assert!(Codes::of_board(&parse(r#"(kicad_pcb (net 0 "A"))"#).unwrap()).is_err());
+}
+
+#[test]
+fn every_number_of_a_net_joins_the_list_once() {
+    let items = r#"(segment (net 8)) (footprint "L:P" (pad "1" (net 7 "A")) (pad "2" (net 8 "A")) (pad "3" (net 8 "A")))"#;
+    for (list, added) in [("", vec![(7, "A".to_string()), (8, "A".to_string())]), (r#"(net 7 "A")"#, vec![(8, "A".to_string())])] {
+        let mut codes = Codes::of_board(&parse(&format!("(kicad_pcb {list} {items})")).unwrap()).unwrap();
+        assert_eq!(codes.code("A"), 7);
+        assert_eq!(codes.added, added);
+    }
+}
+
+/// Such a board opens, says why it is not repaired, and stays as it is.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_board_with_one_number_for_two_nets_is_left_alone() {
+    let file = std::env::temp_dir().join(format!("kb-netboth-{}.kicad_pcb", std::process::id()));
+    let text = r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 "") (net 7 "A") (net 7 "B")
+        (segment (start 40 50) (end 45 50) (width 0.2) (layer "F.Cu") (net "B") (uuid "11111111-0000-4000-8000-000000000003")))"#;
+    fs::write(&file, text).unwrap();
+    let mut doc = Document::open(&file).unwrap();
+    assert!(!doc.dirty() && doc.take_notice().is_some_and(|n| n.contains("stands for both")));
+    assert!(says_names(doc.text().unwrap().as_bytes()));
+    fs::remove_file(&file).unwrap();
 }
 
 #[test]

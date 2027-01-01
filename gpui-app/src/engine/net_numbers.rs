@@ -42,35 +42,50 @@ struct Codes {
     next: u32,
     added: Vec<(u32, String)>,
 }
+fn one_name(names: &mut HashMap<u32, String>, code: u32, name: &str) -> R<()> {
+    let first = names.entry(code).or_insert_with(|| name.to_owned());
+    if first == name {
+        return Ok(());
+    }
+    Err(format!("net number {code} stands for both \"{first}\" and \"{name}\" in this board"))
+}
 impl Codes {
     /// The list of the board, and what its items say that the list leaves out. Such a number is taken, and a name
-    /// that a pad or zone gives it joins the list.
-    fn of_board(board: &Sexpr) -> Codes {
+    /// that a pad or zone gives it joins the list. One number for two names is refused: either would join the other.
+    fn of_board(board: &Sexpr) -> R<Codes> {
         let mut codes = Codes { of: HashMap::new(), used: HashSet::from([0]), next: 1, added: vec![] };
+        let mut names = HashMap::from([(0, String::new())]);
         for net in board.all("net") {
             if let Ok(code) = net.arg(0).parse() {
+                one_name(&mut names, code, &net.arg(1))?;
                 codes.used.insert(code);
                 codes.of.entry(net.arg(1)).or_insert(code);
             }
         }
         let listed = codes.used.clone();
-        codes.see(board, &listed);
-        codes
+        codes.see(board, &listed, &mut names)?;
+        Ok(codes)
     }
-    fn see(&mut self, n: &Sexpr, listed: &HashSet<u32>) {
+    fn see(&mut self, n: &Sexpr, listed: &HashSet<u32>, names: &mut HashMap<u32, String>) -> R<()> {
         for c in n.items().iter().filter(|c| has_nets(c)) {
             if let Some(net) = c.get("net").filter(|net| named(net).is_none()) {
                 if let Ok(code) = net.arg(0).parse::<u32>() {
                     let name = if net.items().len() > 2 { net.arg(1) } else { c.get("net_name").map(|n| n.arg(0)).unwrap_or_default() };
-                    if !listed.contains(&code) && !name.is_empty() && !self.of.contains_key(&name) && !self.of.values().any(|c| *c == code) {
-                        self.of.insert(name.clone(), code);
-                        self.added.push((code, name));
+                    if !listed.contains(&code) && !name.is_empty() {
+                        let new = !names.contains_key(&code);
+                        one_name(names, code, &name)?;
+                        // A second number of a net joins the list, too: a track may have only that.
+                        if new {
+                            self.of.entry(name.clone()).or_insert(code);
+                            self.added.push((code, name));
+                        }
                     }
                     self.used.insert(code);
                 }
             }
-            self.see(c, listed);
+            self.see(c, listed, names)?;
         }
+        Ok(())
     }
     fn code(&mut self, name: &str) -> u32 {
         if name.is_empty() {
@@ -128,7 +143,7 @@ impl Doc {
             return Ok(None);
         }
         let board = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
-        let mut codes = Codes::of_board(&board);
+        let mut codes = Codes::of_board(&board)?;
         for n in items {
             codes.number(n);
         }
