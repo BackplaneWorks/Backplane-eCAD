@@ -20,7 +20,12 @@ struct Branch { level: u64, slots: Vec<Slot> }
 
 struct Shelf { nodes: Vec<Branch>, root: u64 }
 
-fn room_of(kind: i64, b: Box) -> Room { Room { lo: [kind, b.x, b.y], hi: [kind, b.right(), b.bottom()] } }
+/// A side of a box as far out as KiCad's numbers go.
+fn held_side(v: i64) -> i64 { low(high(v, -2147483648), 2147483647) }
+
+fn room_of(kind: i64, b: Box) -> Room {
+    Room { lo: [kind, held_side(b.x), held_side(b.y)], hi: [kind, held_side(b.right()), held_side(b.bottom())] }
+}
 
 /// KiCad multiplies in 64 bits. Past their end, which only broken arcs reach, the product starts again at the other one.
 fn Room.volume(r: Room) -> i64 { (r.hi[0] - r.lo[0]).wrapping_mul(r.hi[1] - r.lo[1]).wrapping_mul(r.hi[2] - r.lo[2]) }

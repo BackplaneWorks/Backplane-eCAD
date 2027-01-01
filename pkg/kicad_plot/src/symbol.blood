@@ -1089,7 +1089,11 @@ fn Body.box(b: Body, mut font: Font, of_unit: u64, of_style: u64, pins: bool, lo
 }
 
 fn Turn.box(t: Turn, b: Box, at: P) -> Box {
-    box_of(plus(t.at(P { x: b.x, y: b.y }), at), plus(t.at(P { x: b.right(), y: b.bottom() }), at))
+    let (p, q) = (t.at(P { x: b.x, y: b.y }), t.at(P { x: b.right(), y: b.bottom() }))
+    let r = box_of(P { x: wrapped(p.x), y: wrapped(p.y) }, P { x: wrapped(q.x), y: wrapped(q.y) })
+    // Where flat arcs make it very large, moving it goes round past the end of KiCad's numbers, but its far sides stop there.
+    let o = P { x: wrapped(r.x + at.x), y: wrapped(r.y + at.y) }
+    Box { x: o.x, y: o.y, w: low(r.w, 2147483647 - o.x), h: low(r.h, 2147483647 - o.y) }
 }
 
 test "the items of stacked pins" {
