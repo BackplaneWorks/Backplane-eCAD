@@ -236,6 +236,7 @@ pub fn read_markup(text: str) -> Tag fails { Broken } {
         m.blanks()
         if !m.asides()? { break }
     }
+    if m.at + 1 < m.text.len() && m.text.byte(m.at) == '<' && !is_name_start(m.text.byte(m.at + 1)) && m.text.byte(m.at + 1) != '/' { fail xml_err("not well-formed (invalid token)", m.cur_line()) }
     if m.at < m.text.len() { fail xml_err("junk after document element", m.cur_line()) }
     root
 }
@@ -254,6 +255,7 @@ test "elements, attributes, entities and what stands between them" {
         ("<a>\n<b>\n</a>", "XML:mismatched tag|3"),
         ("<a>\n<b x=1/></a>", "XML:not well-formed (invalid token)|2"),
         ("<a>\n<b x=\"1\" x=\"2\"/></a>", "XML:duplicate attribute|2"),
+        ("<a/>\n<\n", "XML:not well-formed (invalid token)|2"),
         ("<a/>\n???", "XML:junk after document element|2"),
         ("<a>\r\n<![CDATA[\n", "XML:unclosed CDATA section|3"),
         ("<a>\r\n<b\nx=\"\u{0001}", "XML:not well-formed (invalid token)|3"),

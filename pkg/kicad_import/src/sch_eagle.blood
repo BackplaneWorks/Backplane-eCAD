@@ -6,6 +6,8 @@ pub struct EagleSheets {
     pub out: SchDesign
     stem: str, source: str, file: str, top: Tag, libraries: Map<str, Tag>, layers: Set<i64>, counts: Map<str, i64>, parts: Map<str, EaPart>, whole: Map<str, EaPart>, user: Map<str, bool>,
     shelves: Map<str, EaShelf>, modules: Vec<Tag> = [], within: Vec<str> = [], index: i64 = 1, boxes: u64 = 0, files: Map<str, u64>, ports: Map<str, str>, ruler: SchMeasure,
+    /// A library by itself: a symbol called like one before it takes its place.
+    alone: bool = false,
 }
 
 /// `stem` is the name of the schematic to be made, `file` the full path of the one read and `source` its name. A failure without words is something only KiCad reads.

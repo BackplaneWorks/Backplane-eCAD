@@ -552,12 +552,12 @@ fn free_name(name: str, mut taken: Set<str>) -> str {
 pub struct Item { name: str, text: str }
 
 /// A footprint as its file in a library has it, `at` being the place its texts are drawn for.
-fn Board.library_item(b: Board, f: Foot, name: str, at: kicad_plot.P, kept: [Kept]) -> Item {
+fn Board.library_item(b: Board, f: Foot, name: str, at: kicad_plot.P, kept: [Kept], own_reference: bool = false) -> Item {
     let s = Sheet { out: std.bytes.Bytes.new() }
     let own = f.clone()
     own.lib = ""
     own.name = name.clone()
-    own.reference.text = "REF**"
+    if !own_reference { own.reference.text = "REF**" }
     own.locked = false
     own.at = at
     for t in 0..own.drawn.len() { own.drawn[t].settle_corners(); own.drawn[t].shift(own.at) }

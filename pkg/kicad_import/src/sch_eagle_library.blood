@@ -15,6 +15,8 @@ struct EaPin { at: kicad_plot.P, unit: i64, kind: str, angle: i64, name: str }
 struct EaPart {
     name: str, base: str = "", fields: Vec<EaField>, pins: Vec<EaPin> = [], units: i64 = 1, power: bool = false,
     drawn: Vec<(i64, kicad_sexpr.Tree)> = [],
+    /// Its arcs say where their centre is, as the order of a library by itself hangs on it.
+    centered: bool = false,
 }
 
 /// What a library of the file knows: the package and the units of its devices.
@@ -175,7 +177,7 @@ fn Tag.sheet_box(t: Tag) -> (kicad_plot.P, kicad_plot.P) fails { Broken } {
 
 fn box_tree(a: kicad_plot.P, b: kicad_plot.P, width: i64, up: bool) -> kicad_sexpr.Tree { .List([kicad_sexpr.atom("rectangle"), place_tree("start", a, up), place_tree("end", b, up), stroke_of(width, "default"), fill_of(true)]) }
 
-fn ring_tree(at: kicad_plot.P, radius: i64, width: i64, full: bool, up: bool) -> kicad_sexpr.Tree { .List([kicad_sexpr.atom("circle"), place_tree("center", at, up), kicad_sexpr.atoms("radius", [sch_mm(radius)]), stroke_of(width), fill_of(full)]) }
+fn ring_tree(at: kicad_plot.P, radius: i64, width: i64, full: bool, up: bool) -> kicad_sexpr.Tree { .List([kicad_sexpr.atom("circle"), place_tree("center", at, up), kicad_sexpr.atoms("radius", [sch_mm(std.num.max(radius, 1))]), stroke_of(width), fill_of(full)]) }
 
 const FRAME_EDGE: i64 = 38100
 
@@ -256,10 +258,12 @@ fn EaPart.draw(mut p: EaPart, t: Tag, device: Tag, unit: i64, gate: str) -> bool
                 let full = c.word("cap") == "flat" && width.to_f64() >= 2.0 * radius
                 if full {
                     let by = width.to_f64() / radius
-                    a = plus(center, pt(nearest((a.x - center.x).to_f64() * by), nearest((a.y - center.y).to_f64() * by)))
+                    a = plus(center, pt(((a.x - center.x).to_f64() * by).to_i64(), ((a.y - center.y).to_f64() * by).to_i64()))
                     width = 1
                 }
-                p.drawn.push((own, bow_tree(a, center, curve, width, full, true)))
+                let bow = bow_tree(a, center, curve, width, full, true).items()
+                if p.centered { bow.push(place_tree("center", center, true)) }
+                p.drawn.push((own, .List(move bow)))
             }
             "frame" => { for x in c.frame_items(true)? { p.drawn.push((unit, x.clone())) } }
             _ => {}
@@ -362,13 +366,13 @@ fn EagleSheets.library(mut e: EagleSheets, t: Tag, shelf: str) fails { Broken } 
             let name = link_text("${set.word("name")}${device.word("name")}".replace("*", ""))
             let package = file_name(device.word("package"))
             if !package.is_empty() { known.packages.insert(name.clone(), package.clone()) }
-            let p = EaPart { name: name.clone(), fields: first_fields(), units: std.num.max(gates.len().to_i64(), 1) }
+            let p = EaPart { name: name.clone(), fields: first_fields(), units: std.num.max(gates.len().to_i64(), 1), centered: e.alone }
             if prefix.is_empty() { p.fields[0].hide = true } else { p.fields[0].text = if package.is_empty() { "#$prefix" } else { prefix.clone() } }
             let unit: i64 = 1
             let power = false
             for g in gates {
                 let s = symbols.lookup(g.need("symbol")?) ?? {
-                    e.out.warnings.push("Eagle symbol '${g.word("symbol")}' not found in library '$shelf'.")
+                    e.out.warnings.push("Eagle symbol '${g.word("symbol")}' not found in library '${if e.alone { shelf_name(t, "urn") } else { shelf.clone() }}'.")
                     continue
                 }
                 known.gates.insert("${set.word("name")}_${device.word("name")}_${g.word("name")}", unit)
@@ -399,14 +403,14 @@ fn EagleSheets.library(mut e: EagleSheets, t: Tag, shelf: str) fails { Broken } 
             p.power = gates.len() == 1 && power
             if !package.is_empty() { p.fields[2].text = "${e.stem}:$package" }
             p.fields[4].text = words.clone()
-            if e.parts.contains(p.name) { p.name = link_text("${shelf}_${p.name}") }
+            if !e.alone && e.parts.contains(p.name) { p.name = link_text("${shelf}_${p.name}") }
             let kept = p.name.clone()
             if !e.user.contains(kept) { e.user.insert(kept.clone(), user) }
             e.keep(move p)
             for i in 0..derived.len() {
                 let q = derived[i].clone()
                 q.base = kept.clone()
-                if e.parts.contains(q.name) { q.name = link_text("${shelf}_${q.name}") }
+                if !e.alone && e.parts.contains(q.name) { q.name = link_text("${shelf}_${q.name}") }
                 if !e.user.contains(q.name) { e.user.insert(q.name.clone(), user) }
                 e.keep(move q)
             }

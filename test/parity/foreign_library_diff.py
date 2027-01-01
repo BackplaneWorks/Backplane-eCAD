@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """sym/fp upgrade of libraries of other programs against kicad-cli: same exit status, output and files.
 usage: foreign_library_diff.py CLI [FOLDER ...]   (default: the demos and QA data of KICAD_SRC)
-KICAD_ORACLE_CLI names KiCad. SHOW=1 prints the first difference of each. Random ids count as equal.
-Packed files are compared unpacked, as their packing may differ."""
+KICAD_ORACLE_CLI names KiCad. SHOW=1 prints the first difference of each. Random ids and the time of day count as equal.
+Packed files are compared unpacked, as their packing may differ.
+One difference is on purpose: KiCad numbers the copper layers of an Eagle library in the order the file lists them, and so
+puts bottom copper on an inner layer where Bottom is not listed last. Ours go by Eagle's numbers. For such a library KiCad
+gets a copy with the copper layers listed in order, which ours must equal, and what it makes of the library as it is may
+differ from that in nothing but layer names and the order of a footprint's items, which KiCad writes layer by layer."""
 import base64, concurrent.futures, difflib, hashlib, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -14,6 +18,7 @@ FP = {".lbr", ".pcblib", ".intlib", ".elibz", ".elibz2", ".epro", ".epro2", ".cp
 UUID = re.compile(r'"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"')
 
 
+CLOCK = re.compile(r"^\d\d:\d\d:\d\d( [AP]M)?: ", re.M)
 PACKED = re.compile(r"\(data\s*\|([^|]*)\|\s*\)")
 
 
@@ -29,26 +34,58 @@ def texts(path):
     return {"": path.read_text(errors="replace")} if path.exists() else {}
 
 
+COPPER = re.compile(rb'<layer number="(\d|1[0-6])" [^>]*>')
+ON = re.compile(r'\(layers? [^()]*\)')
+
+
+def bare(result):
+    """A conversion without layer names, the items of each footprint sorted."""
+    items = lambda text: sorted(re.split(r"\n(?=\t\t\()", ON.sub("(layer)", text).removesuffix("\n\t)\n)\n")))
+    return result[:3], {k: items(v) for k, v in result[3].items()}
+
+
+def in_order(lib):
+    """An Eagle library with its copper layers listed by number, or None where they are."""
+    if lib.suffix.lower() != ".lbr":
+        return None
+    data = lib.read_bytes()
+    rows = [m for m in COPPER.finditer(data) if int(m[1]) > 0]
+    put = sorted(rows, key=lambda m: int(m[1]))
+    if rows == put:
+        return None
+    out, at = [], 0
+    for m, n in zip(rows, put):
+        out += [data[at:m.start()], n[0]]
+        at = m.end()
+    return b"".join(out) + data[at:]
+
+
 def one(job):
     lib, kind = job
     got = []
+    ordered = in_order(lib) if kind == "fp" else None
     with tempfile.TemporaryDirectory() as d:
-        for name, cli, more in (("a", ORACLE, {}), ("b", BIN, {"BLOOD_KICAD_NO_BRIDGE": "1"})):
+        for name, cli, more in (("a", ORACLE, {}), ("b", BIN, {"BLOOD_KICAD_NO_BRIDGE": "1"}), *([("raw", ORACLE, {})] if ordered else [])):
             home = Path(d, name)
             home.mkdir()
             src = home / lib.name
             (shutil.copytree if lib.is_dir() else shutil.copy)(lib, src)
+            if ordered and name == "a":
+                src.write_bytes(ordered)
             out = home / ("out.kicad_sym" if kind == "sym" else "out.pretty")
             env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "cfg"), **more)
             try:
                 r = subprocess.run([cli, kind, "upgrade", "-o", str(out), str(src)], capture_output=True, text=True, errors="replace", env=env, cwd=home, timeout=300)
             except subprocess.TimeoutExpired:
                 return job, "timeout " + name, ""
-            clean = lambda t: UUID.sub('"id"', t.replace(str(home), "~"))
+            clean = lambda t: CLOCK.sub("", UUID.sub('"id"', t.replace(str(home), "~")))
             got.append((r.returncode, clean(r.stdout), clean(r.stderr), {k: PACKED.sub(unpacked, clean(v)) for k, v in texts(out).items()}))
-    a, b = got
+    a, b = got[:2]
+    if ordered:
+        if bare(got[2]) != bare(a):
+            return job, "differs", "KiCad has more than layer names and item order otherwise with the copper layers in order"
     if a == b:
-        return job, "same", f"exit {a[0]}, {len(a[3])} files"
+        return job, "same", f"exit {a[0]}, {len(a[3])} files" + (", copper layers put in order for KiCad" if ordered else "")
     if "unsupported" in b[2] or "bridge" in b[2].lower():
         return job, "refused", f"KiCad exit {a[0]}, {sum(map(len, a[3].values()))} bytes in {len(a[3])} files; ours: {b[2].strip()[:160]}"
     why = f"exit {a[0]}/{b[0]}" if a[0] != b[0] else f"files {len(a[3])}/{len(b[3])}" if a[3].keys() != b[3].keys() else ""

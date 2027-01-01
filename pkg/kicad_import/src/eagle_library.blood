@@ -1,0 +1,107 @@
+namespace kicad_import
+
+// Libraries of Eagle (.lbr): packages as footprints, devices as symbols.
+
+/// The footprints of a library. KiCad says nothing when it cannot go on, and has those that it read before.
+/// A failure is something only KiCad reads.
+pub fn read_eagle_footprints(doc: Tag) -> Vec<Item> fails { Broken } {
+    let e = Eagle { board: Board.new(), rules: EagleRules {}, names: Map.new(), copper: Map.new(), to: Map.new(), classes: Map.new(), class_idx: Map.new(), pads: Map.new(), words: Map.new(), kinds: Map.new() }
+    let out: Vec<Item> = []
+    let drawing = doc.kid("drawing") ?? return out
+    if drawing.kid("layers") is .Some(layers) { e.read_layers(layers) catch { b => { if b.what.is_empty() { fail b }; return out } } }
+    let library = drawing.kid("library") ?? return out
+    let packages = library.kid("packages") ?? return out
+    let met: Set<str> = Set.new()
+    for p in packages.kids {
+        let name = file_name(p.word("name"))
+        let f = e.package(e.unwired(p), name) catch { b => { if b.what.is_empty() { fail b }; return out } }
+        if met.contains(name) { return out }
+        met.insert(name.clone())
+        out.push(e.board.library_item(f, name, pt(0, 0), [], true))
+    }
+    out
+}
+
+/// A package whose wires without a width have the one KiCad gives them where there is no board: on copper another than on one.
+fn Eagle.unwired(e: Eagle, p: Tag) -> Tag {
+    let out = p.clone()
+    for i in 0..out.kids.len() {
+        if out.kids[i].name != "wire" || !is_copper(e.layer(lead_int(out.kids[i].word("layer")))) { continue }
+        let width = out.kids[i].length("width") catch { _ => continue }
+        if width <= 0 { out.kids[i].set("width", "0.1") }
+    }
+    out
+}
+
+/// The symbols of a library, each as KiCad has it in one. `nick` is the name of the library, and of that with its footprints.
+pub fn read_eagle_symbols(doc: Tag, nick: str, mut said: LibraryTalk) -> Vec<(str, str)> fails { Broken } {
+    let none = Tag { name: "", attrs: [], text: "", kids: [] }
+    let drawing = doc.kid("drawing") ?? fail broken("")
+    let e = EagleSheets { out: SchDesign.new(), stem: nick.clone(), source: nick.clone(), file: "", top: none, libraries: Map.new(), layers: Set.new(), counts: Map.new(), parts: Map.new(), whole: Map.new(),
+        user: Map.new(), shelves: Map.new(), files: Map.new(), ports: Map.new(), ruler: SchMeasure.new(), alone: true }
+    if drawing.kid("library") is .Some(t) {
+        // KiCad reads the whole file first, so what is wrong in a package counts too.
+        let boards = Eagle { board: Board.new(), rules: EagleRules {}, names: Map.new(), copper: Map.new(), to: Map.new(), classes: Map.new(), class_idx: Map.new(), pads: Map.new(), words: Map.new(), kinds: Map.new() }
+        if drawing.kid("layers") is .Some(l) { boards.read_layers(l)? }
+        if t.kid("packages") is .Some(all) { for p in all.kids { if (try boards.package(p, "")) is .Err(b) { if b.what.starts_with(MISREAD) { fail b } } } }
+        e.library(t, nick)?
+    }
+    for w in e.out.warnings { said.lines.push((w.clone(), 1)) }
+    let out: Vec<(str, str)> = []
+    for p in e.out.parts { out.push((p.name.clone(), p.tree.pretty())) }
+    out
+}
+
+const LBR_HEAD: str = "<eagle version=\"9\"><drawing><layers><layer number=\"1\" name=\"Top\" color=\"4\" fill=\"1\"/><layer number=\"16\" name=\"Bottom\" color=\"1\" fill=\"1\"/><layer number=\"15\" name=\"Route15\" color=\"4\" fill=\"6\"/><layer number=\"21\" name=\"tPlace\" color=\"7\" fill=\"1\"/><layer number=\"25\" name=\"tNames\" color=\"7\" fill=\"1\"/><layer number=\"94\" name=\"Symbols\" color=\"4\" fill=\"1\"/></layers><library>"
+
+test "a package has a reference only where a text asks for it, and copper by its number" {
+    let doc = read_markup("$LBR_HEAD<packages><package name=\"A\"><wire x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\" width=\"0\" layer=\"16\"/></package><package name=\"B\"><text x=\"0\" y=\"0\" size=\"1\" layer=\"25\">&gt;NAME</text></package></packages></library></drawing></eagle>")?
+    let all = read_eagle_footprints(doc)?
+    assert all.len() == 2 && all[0].name == "A" && all[1].name == "B"
+    assert all[0].text.contains("(property \"Reference\" \"\"") && all[1].text.contains("(property \"Reference\" \"REF**\"")
+    assert all[0].text.contains("\"B.Cu\"") && !all[0].text.contains("\"In1.Cu\"") && all[0].text.contains("(width 0.1)")
+}
+
+test "packages before a damaged one are kept" {
+    let doc = read_markup("$LBR_HEAD<packages><package name=\"A\"/><package name=\"B\"><wire x1=\"0\" layer=\"21\"/></package><package name=\"C\"/></packages></library></drawing></eagle>")?
+    let all = read_eagle_footprints(doc)?
+    assert all.len() == 1 && all[0].name == "A"
+}
+
+test "a bent side of a polygon has every corner KiCad gives it" {
+    let t = read_markup("<polygon width=\"0\" layer=\"1\"><vertex x=\"2.406\" y=\"-0.02\" curve=\"12.680383\"/><vertex x=\"1.27\" y=\"2.255\"/><vertex x=\"0\" y=\"0\"/></polygon>")?
+    let c = t.corners()?
+    assert c.len() == 7 && alike(c[4], pt(1600803, -1710710))
+}
+
+test "a device is a symbol with its package, and a library by itself tells the centre of arcs" {
+    let doc = read_markup("$LBR_HEAD<symbols><symbol name=\"S\"><wire x1=\"0\" y1=\"0\" x2=\"2.54\" y2=\"0\" width=\"0.254\" layer=\"94\" curve=\"180\"/><pin name=\"P\" x=\"0\" y=\"0\"/></symbol></symbols><devicesets><deviceset name=\"D\" prefix=\"U\"><gates><gate name=\"G\" symbol=\"S\" x=\"0\" y=\"0\"/><gate name=\"H\" symbol=\"NONE\" x=\"0\" y=\"0\"/></gates><devices><device name=\"X\" package=\"PK\"><technologies><technology name=\"\"/></technologies></device></devices></deviceset></devicesets></library></drawing></eagle>")?
+    let said = LibraryTalk {}
+    let all = read_eagle_symbols(doc, "Lib", mut said)?
+    assert all.len() == 1 && all[0].0 == "DX"
+    assert all[0].1.contains("\"Lib:PK\"") && all[0].1.contains("(center 1.27 ")
+    assert said.lines.len() == 1 && said.lines[0].0 == "Eagle symbol 'NONE' not found in library ''."
+}
+
+test "a restricted disc has one corner in its hole" {
+    let r = read_markup("<circle x=\"0\" y=\"0\" radius=\"0.175\" width=\"0.35\" layer=\"41\"/>")?.hoop()?
+    assert r.len() == 2
+    assert r[1].nodes.len() == 1 && r[0].nodes.len() == 20 && alike(r[0].nodes[0].p, r[0].nodes[19].p)
+}
+
+test "a link without its closing quote runs on to the next one" {
+    assert description_text("<a href=\"u/1”>One</a> <a href=\"u/2\">Two</a> <a class=\"x\" href=\"u/3\" id=\"y\">Three</a>") == "u/1”>One  u/3 Three"
+    assert description_text("<a name=\"n\">None</a> <a  href=\"u\">One</a>") == "None u One"
+}
+
+test "bottom copper of a library stays on the back where its layers are listed out of order" {
+    let heads = ""
+    for n in ["1", "16", "2", "15"] { heads.push("<layer number=\"$n\" name=\"L$n\" color=\"4\" fill=\"1\"/>") }
+    let packs = ""
+    for n in ["1", "2", "15", "16"] { packs.push("<package name=\"P$n\"><smd name=\"1\" x=\"0\" y=\"0\" dx=\"1\" dy=\"2\" layer=\"$n\"/><wire x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\" width=\"0.2\" layer=\"$n\"/></package>") }
+    let all = read_eagle_footprints(read_markup("<eagle><drawing><layers>$heads</layers><library><packages>$packs</packages></library></drawing></eagle>")?)?
+    assert all.len() == 4
+    let on = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+    for i in 0..4 { assert all[i].text.contains("(layer \"${on[i]}\")") }
+    assert all[3].text.contains("\"B.Paste\"") && !all[3].text.contains("In1.Cu")
+}
