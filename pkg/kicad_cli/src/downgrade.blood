@@ -172,6 +172,8 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
     let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
     let closed = join_board(mut src, input)
     if !closed.is_empty() { std.sys.Stdio.eprintln("Error exporting '${a.input}'.\n$closed"); return REFUSED }
+    let unread = if eeschema.erc.pictures_open(src, "image") { kicad_cli.upgrade.layers_complaint(src) } else { eeschema.erc.NO_PICTURE.clone() }
+    if !unread.is_empty() { std.sys.Stdio.eprintln("Error exporting '${a.input}'.\n$unread"); return REFUSED }
     let message = board_choice(mut src, a.variant)?
     if message == BASE_BOARD { say("$message\n") } else if !message.is_empty() { std.sys.Stdio.eprintln(message); return BAD_ARGS }
     let at = reading_here(input, own_project(input))

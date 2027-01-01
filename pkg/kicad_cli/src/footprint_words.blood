@@ -21,15 +21,18 @@ priv fn is_layer(name: str) -> bool {
     if name.starts_with("F.") || name.starts_with("B.") { return SIDE_LAYERS.contains(" ${name[2..name.len()]} ") }
     let inner = number_between(name, "In", ".Cu")
     let user = number_between(name, "User.", "")
-    (inner >= 1 && inner <= 30) || (user >= 1 && user <= 45)
+    (inner >= 1 && inner <= 62) || (user >= 1 && user <= 45)
 }
+
+/// Whether `name` is one of copper. KiCad has names for more inner layers than it has copper.
+priv fn is_copper(name: str) -> bool { name.ends_with(".Cu") && number_between(name, "In", ".Cu") <= 30 }
 
 /// Whether `name` stands for several layers, as in the list of a pad.
 priv fn is_layer_set(name: str) -> bool {
     name == "*.Cu" || name == "F&B.Cu" || (name.starts_with("*.") && name != "*." && SIDE_LAYERS.contains(" ${name[2..name.len()]} "))
 }
 
-/// The layers of a pad or zone. Those of a board may have the names its table gives them, which are `named`.
+/// The layers of a pad or zone. Those of a board may have the names its table knows them by, which are `named`, but not those people see.
 priv fn known_layers(t: kicad_sexpr.Tree, named: Map<str, bool>) -> kicad_sexpr.Tree {
     let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(t.head())]
     let lost = false
@@ -75,7 +78,7 @@ priv fn plated_through(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     if t.arg(1) != "thru_hole" || given.arg(0) == "*.Cu" { return t.clone() }
     let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("layers"), kicad_sexpr.quoted("*.Cu")]
     let copper = false
-    for i in 1..given.items().len() { if given.arg(i - 1).ends_with(".Cu") { copper = true } else { out.push(given.items()[i].clone()) } }
+    for i in 1..given.items().len() { if is_copper(given.arg(i - 1)) { copper = true } else { out.push(given.items()[i].clone()) } }
     let new = t.with("layers", .List(move out))
     if copper { return new }
     // Its number went before it got its copper.
@@ -117,7 +120,7 @@ priv fn words_settled(t: kicad_sexpr.Tree, library: bool, named: Map<str, bool>)
             "layer" => out.push(if library || is_layer(x.arg(0)) { kicad_sexpr.strings("layer", [if x.arg(0) == "B.Cu" { "B.Cu" } else { "F.Cu" }]) } else { x.clone() }),
             "descr" | "tags" => if !x.arg(0).is_empty() { out.push(x.clone()) },
             "net_tie_pad_groups" => if says_any(x) { out.push(x.clone()) },
-            "pad" => out.push(if library { x.clone() } else { plated_through(x) }),
+            "pad" => out.push(drills_known(if library { x.clone() } else { plated_through(x) }, false)),
             // A body drawn up from the footprint has a list in place of the file.
             "model" => if x.parts().len() < 2 || x.parts()[1] is .List(_) || !x.arg(0).is_empty() { out.push(x.clone()) },
             "group" => if group_known(x, ids) is .Some(y) { out.push(y.clone()) },
@@ -144,16 +147,34 @@ priv fn words_settled(t: kicad_sexpr.Tree, library: bool, named: Map<str, bool>)
 priv fn footprints_settled(whole: kicad_sexpr.Tree, library: bool) -> kicad_sexpr.Tree {
     let named: Map<str, bool> = Map.new()
     if !library && whole.find("layers") is .Some(table) {
-        for row in table.parts() { if row is .List(_) { named.insert(row.arg(0), true); if !row.arg(2).is_empty() { named.insert(row.arg(2), true) } } }
+        for row in table.parts() { if row is .List(_) { named.insert(row.arg(0), true) } }
     }
     let rows: Vec<kicad_sexpr.Tree> = []
-    for x in whole.parts() { rows.push(if x.is("footprint") { words_settled(x, library, named) } else { x.clone() }) }
+    for x in whole.parts() {
+        rows.push(match x.head() {
+            "footprint" => words_settled(x, library, named),
+            "zone" => if x.find("layers") is .Some(ls) { x.with("layers", known_layers(ls, named)) } else { x.clone() },
+            "via" => drills_known(x, true),
+            _ => x.clone(),
+        })
+    }
     .List(move rows)
 }
 
+/// A pad or via without the drills from the back that begin nowhere, or for a via end nowhere.
+priv fn drills_known(t: kicad_sexpr.Tree, via: bool) -> kicad_sexpr.Tree {
+    let new = t.clone()
+    for head in ["backdrill", "tertiary_drill"] {
+        let .Some(drill) = t.find(head) else { continue }
+        if drill.value("layers", 0) == "UNDEFINED" || (via && drill.value("layers", 1) == "UNDEFINED") { new = new.without([head.clone()]) }
+    }
+    new
+}
+
 test "layers KiCad knows" {
-    for s in ["F.Cu", "In1.Cu", "In30.Cu", "B.SilkS", "User.45", "Edge.Cuts", "Rescue"] { assert is_layer(s) }
-    for s in ["", "zz", "In0.Cu", "In31.Cu", "In01.Cu", "F.Silkscreen", "User.46", "*.Cu", "F.", "Dwgs.User Cmts.User"] { assert !is_layer(s) }
+    for s in ["F.Cu", "In1.Cu", "In62.Cu", "B.SilkS", "User.45", "Edge.Cuts", "Rescue"] { assert is_layer(s) }
+    for s in ["", "zz", "In0.Cu", "In63.Cu", "In01.Cu", "F.Silkscreen", "User.46", "*.Cu", "F.", "Dwgs.User Cmts.User"] { assert !is_layer(s) }
+    assert is_copper("In30.Cu") && is_copper("*.Cu") && !is_copper("In31.Cu") && !is_copper("F.Mask")
     let some = known_layers(kicad_sexpr.tree("(layers \"zz\" \"F.Mask\" \"Inner1.Cu\" \"yy\")")?, Map.new())
     assert some.items().len() == 4 && some.arg(0) == "F.Mask" && some.arg(1) == "In14.Cu" && some.arg(2) == "Rescue"
 }

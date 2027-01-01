@@ -329,6 +329,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
     if has_board {
         let opened = open_drawing("$dir/$pcb", "$dir/$pcb")?
         if opened.closed { opened.wrong = "Unable to open $dir/$pcb for reading." }
+        if opened.wrong.is_empty() { opened.wrong = if eeschema.erc.pictures_open(opened.text, "image") { kicad_cli.upgrade.layers_complaint(opened.text) } else { eeschema.erc.NO_PICTURE.clone() } }
         if !opened.wrong.is_empty() { out.said = "Could not read the board to check compatibility.\n\nError exporting '$dir/$pcb'.\n${opened.wrong}"; return out }
         let board = opened.text.clone()
         let bare = board.clone()

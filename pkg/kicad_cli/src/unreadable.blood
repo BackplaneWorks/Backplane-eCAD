@@ -9,6 +9,8 @@ pub enum Seen {
     NotOne
     /// It holds a picture KiCad cannot read, and KiCad opens it no more for that.
     NoPicture
+    /// It has items on layers that it does not have, which is what KiCad says.
+    Layerless(str)
     /// KiCad opens it, and we cannot.
     Beyond(str)
 }
@@ -38,7 +40,9 @@ pub fn look(path: str, head: str) -> Seen needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) catch { _ => return .Beyond("a file that is not UTF-8") }
     let end = kicad_cli.kicad_text.closed_at(text) ?? return .NotOne
     for i in end..text.len() { if !blank(text.byte(i)) { return .Beyond("a file with more after its end") } }
-    if eeschema.erc.pictures_open(text, "image") { .Fine } else { .NoPicture }
+    if !eeschema.erc.pictures_open(text, "image") { return .NoPicture }
+    let wrong = if head == "kicad_pcb" { kicad_cli.upgrade.layers_complaint(text) } else { "" }
+    if wrong.is_empty() { .Fine } else { .Layerless(wrong) }
 }
 
 /// The one file with `ending` a command is for; empty when that is not plain to see.
@@ -61,7 +65,8 @@ pub fn verdict(args: [str]) -> Verdict needs { std.sys.Fs, std.sys.Stdio } {
     if args[0] == "pcb" && args[1] == "export" {
         // What else is wrong with a board each of them finds by itself.
         let path = input_of(args, ".kicad_pcb")
-        return if !path.is_empty() && look(kicad_cli.paths.portable(path), "kicad_pcb") == .NoPicture { no_picture(true) } else { .Go }
+        if path.is_empty() { return .Go }
+        return match look(kicad_cli.paths.portable(path), "kicad_pcb") { .NoPicture => no_picture(true), .Layerless(why) => layerless(why), _ => .Go }
     }
     let pcb = args[0] == "pcb" && (args[1] == "drc" || args[1] == "upgrade" || args[1] == "render")
     let sch = args[0] == "sch" && (args[1] == "erc" || args[1] == "upgrade" || args[1] == "export")
@@ -81,8 +86,14 @@ pub fn verdict(args: [str]) -> Verdict needs { std.sys.Fs, std.sys.Stdio } {
             .Stop(3)
         }
         .NoPicture => no_picture(pcb)
+        .Layerless(why) => layerless(why)
         .Beyond(why) => .Leave(why)
     }
+}
+
+priv fn layerless(why: str) -> Verdict needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Failed to load board: $why")
+    .Stop(3)
 }
 
 priv fn no_picture(pcb: bool) -> Verdict needs { std.sys.Stdio } {
@@ -115,6 +126,15 @@ test "a drawing with a picture that cannot be read is not opened" {
         }
         assert verdict(["sch", "export", "svg", "/a.kicad_sch"]) == .Stop(3) && verdict(["pcb", "drc", "/a.kicad_pcb"]) == .Stop(3)
         assert verdict(["pcb", "export", "svg", "/a.kicad_pcb"]) == .Stop(3) && verdict(["pcb", "export", "svg", "/b.kicad_pcb"]) == .Go
+    }
+}
+
+test "a board with items on layers it does not have is not opened" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture() } {
+        std.sys.Fs.write("/a.kicad_pcb", std.bytes.of_str("(kicad_pcb (layers (0 \"F.Cu\" signal)) (gr_line (layer \"zz\")))")) catch { _ => assert false }
+        std.sys.Fs.write("/b.kicad_pcb", std.bytes.of_str("(kicad_pcb (layers (0 \"F.Cu\" signal)) (gr_line (layer \"F.Cu\")))")) catch { _ => assert false }
+        for command in ["drc", "upgrade", "render"] { assert verdict(["pcb", command.clone(), "/a.kicad_pcb"]) == .Stop(3) && verdict(["pcb", command.clone(), "/b.kicad_pcb"]) == .Go }
+        assert verdict(["pcb", "export", "gerbers", "/a.kicad_pcb"]) == .Stop(3) && verdict(["pcb", "export", "gerbers", "/b.kicad_pcb"]) == .Go
     }
 }
 

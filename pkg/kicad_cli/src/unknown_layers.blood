@@ -1,0 +1,93 @@
+/// Items of a board on layers that it does not have. KiCad opens no such board but in its window, where it can ask.
+namespace kicad_cli.upgrade;
+
+/// Lists whose `layer` is none of an item's, or whose long contents have none.
+priv fn without_items(head: str) -> bool {
+    head is "setup" | "padstack" | "stackup" | "embedded_files" | "title_block" | "general" | "net" | "net_class" | "pts" | "filled_segments" | "data" | "render_cache" | "model" | "effects"
+}
+
+/// Where the list that begins at `from` ends.
+priv fn list_end(bytes: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    let at = from
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '"' { at = word_end(bytes, at); continue }
+        at += 1
+        if c == '(' { depth += 1 } else if c == ')' { depth -= 1; if depth == 0 { break } }
+    }
+    at
+}
+
+/// The next word or text from `at` on, and where it ends. Nothing where a list begins or ends first.
+priv fn next_said(bytes: [u8], at: u64) -> Option<(str, u64)> {
+    let i = at
+    while i < bytes.len() && space(bytes[i]) { i += 1 }
+    if i >= bytes.len() || bytes[i] is '(' | ')' { return .None }
+    let end = word_end(bytes, i)
+    .Some((kicad_sexpr.unquote((try std.bytes.to_str(bytes[i..end])).ok() ?? ""), end))
+}
+
+/// The layers items of the board `text` are on that it does not have, by name. Pads and zones may have such layers.
+pub fn unknown_layers(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    // The table gives copper any name, and early versions translated the others.
+    let named: Map<str, bool> = Map.new()
+    let lost: Map<str, bool> = Map.new()
+    // For each open list, whether its `layers` are 1 a pair, or 2 a pair that may be undefined.
+    let open: Vec<u8> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '"' { at = word_end(bytes, at); continue }
+        if c == ')' { at += 1; if open.len() < 2 { break }; open.truncate(open.len() - 1); continue }
+        if c != '(' { at += 1; continue }
+        let .Some((head, next)) = next_said(bytes, at + 1) else { open.push(0); at += 1; continue }
+        if without_items(head) { at = list_end(bytes, at); continue }
+        if head == "layers" && open.len() == 1 {
+            let end = list_end(bytes, at)
+            let i = next
+            while i < end {
+                if bytes[i] != '(' { i += 1; continue }
+                if next_said(bytes, i + 1) is .Some((_, after)) { if next_said(bytes, after) is .Some((name, _)) { named.insert(name.clone(), true) } }
+                i = list_end(bytes, i)
+            }
+            at = end
+            continue
+        }
+        let pair: u8 = if open.is_empty() { 0 } else { open[open.len() - 1] }
+        let count: u64 = if head == "layer" { 1 } else if head == "layers" && pair > 0 { 2 } else { 0 }
+        let i = next
+        for _ in 0..count {
+            let .Some((name, after)) = next_said(bytes, i) else { break }
+            i = after
+            if name == "Rescue" || !(is_layer(name) || named.contains(name) || (pair == 2 && name == "UNDEFINED")) { lost.insert(name.clone(), true) }
+        }
+        open.push(if head == "via" { 1 } else if head == "backdrill" || head == "tertiary_drill" { 2 } else { 0 })
+        at = i
+    }
+    let names = lost.keys()
+    names.sort()
+    names
+}
+
+/// What KiCad says of a board that has such items; empty for any other.
+pub fn layers_complaint(text: str) -> str {
+    let names = unknown_layers(text)
+    if names.is_empty() { return "" }
+    let all = ""
+    for name in names { if !all.is_empty() { all.push(", ") }; all.push(name) }
+    "One or more items were found on undefined layers ($all). Open the board in the PCB Editor to resolve."
+}
+
+test "items on layers that a board does not have" {
+    let board = "(kicad_pcb (layers (0 \"Top\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user \"Silk (\")) (setup (stackup (layer \"dielectric 1\"))) "
+    for (item, want) in [("(gr_line (layer \"zz\"))\n(gr_text \"(layer \\\"no\\\")\" (layer \"aa\" knockout))", "aa zz "), ("(gr_line (layer \"Top\")) (segment (layer User.9))", ""), ("(gr_line (layer \"Silk (\"))", "Silk ( "),
+        ("(footprint \"f\" (layer \"F.Cu\") (fp_line (layer \"Rescue\")) (pad \"1\" smd rect (layers \"zz\") (padstack (layer \"Inner\"))))", "Rescue "), ("(zone (layers \"zz\") (filled_polygon (layer \"yy\") (pts (xy 0 0))))", "yy "),
+        ("(via blind (layers \"Top\" \"zz\") (backdrill (layers \"UNDEFINED\" \"B.Cu\")))", "zz "), ("(footprint \"f\" (pad \"1\" (backdrill (size 1) (layers \"yy\" \"B.Cu\"))))", "yy ")] {
+        let got = ""
+        for name in unknown_layers("$board$item)") { got.push("$name ") }
+        assert got == want
+    }
+    assert layers_complaint("$board)").is_empty() && layers_complaint("$board (gr_line (layer b)) (gr_line (layer a)))").contains("layers (a, b). Open")
+}
