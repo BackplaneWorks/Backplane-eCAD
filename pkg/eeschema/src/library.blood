@@ -224,7 +224,11 @@ fn symbols_of(text: str, what: str) -> Vec<eeschema.symbol_format.Entry> fails {
 
 /// The symbols of a `.kicad_sym` file or of a folder that has one file for each.
 pub fn load_symbols(path: str) -> Vec<eeschema.symbol_format.Entry> needs { std.sys.Fs } fails { Trouble } {
-    if !is_dir(path) { return symbols_of(read_file(path)?, path)? }
+    if !is_dir(path) {
+        let text = read_file(path)?
+        // A file with nothing in it is a library with nothing in it.
+        return if text.trim().is_empty() { [] } else { symbols_of(text, path)? }
+    }
     let out: Vec<eeschema.symbol_format.Entry> = []
     for f in files_in(path, ".kicad_sym")? {
         for e in symbols_of(read_file(kicad_sexpr.join_file(path, f))?, f)? { out.push(e.clone()) }
@@ -232,17 +236,39 @@ pub fn load_symbols(path: str) -> Vec<eeschema.symbol_format.Entry> needs { std.
     out
 }
 
-// Only `changed` is written to a folder library; a file library is written whole.
+/// A library kept as a folder with files in it, there already or named as one.
+fn is_folder_library(path: str) -> bool needs { std.sys.Fs } { path.ends_with(".kicad_symdir") || is_dir(path) }
+
+// Only `changed` and `gone` are touched in a folder library; a file library is written whole. A file of a folder may hold
+// several symbols, whatever its name, so each is replaced and deleted where it stands and its neighbours stay.
 fn store_symbols(path: str, all: [eeschema.symbol_format.Entry], changed: [str], gone: [str]) needs { std.sys.Fs } fails { Trouble } {
-    if !is_dir(path) { return write_file(path, eeschema.symbol_format.write(all))?; return }
+    if !is_folder_library(path) { return write_file(path, eeschema.symbol_format.write(all))?; return }
+    if !exists(path) { std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => { fail because("cannot create '$path'") } } }
+    let files: Vec<(str, Vec<eeschema.symbol_format.Entry>, bool)> = []
+    for f in files_in(path, ".kicad_sym")? { files.push((f.clone(), symbols_of(read_file(kicad_sexpr.join_file(path, f))?, f)?, false)) }
     for e in all {
         if !has(changed, e.name) { continue }
-        write_file(kicad_sexpr.join_file(path, "${kicad_sexpr.item_file_name(e.name)}.kicad_sym"), eeschema.symbol_format.write([
-            eeschema.symbol_format.Entry { name: e.name.clone(), parent: e.parent.clone(), body: e.body.clone() }]))?
+        let new = eeschema.symbol_format.Entry { name: e.name.clone(), parent: e.parent.clone(), body: e.body.clone() }
+        let own = "${kicad_sexpr.item_file_name(e.name)}.kicad_sym"
+        let at: Option<u64> = .None
+        for i in 0..files.len() { if eeschema.symbol_format.find(files[i].1, e.name).is_some() { at = .Some(i); break } }
+        if at is .None { for i in 0..files.len() { if files[i].0 == own { at = .Some(i) } } }
+        if at is .Some(i) {
+            if eeschema.symbol_format.find(files[i].1, e.name) is .Some(k) { files[i].1[k] = move new } else { files[i].1.push(move new) }
+            files[i].2 = true
+        } else { files.push((move own, [move new], true)) }
     }
-    for n in gone {
-        let f = kicad_sexpr.join_file(path, "${kicad_sexpr.item_file_name(n)}.kicad_sym")
-        std.sys.Fs.remove(f) catch { std.sys.IoError { .. } => { fail because("cannot delete '$f'") } }
+    for i in 0..files.len() {
+        let kept: Vec<eeschema.symbol_format.Entry> = []
+        for e in files[i].1 { if !has(gone, e.name) { kept.push(e.clone()) } }
+        if kept.len() != files[i].1.len() { files[i].2 = true }
+        files[i].1 = move kept
+    }
+    for f in files {
+        if !f.2 { continue }
+        let file = kicad_sexpr.join_file(path, f.0)
+        if !f.1.is_empty() { write_file(file, eeschema.symbol_format.write(f.1))?; continue }
+        std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => { fail because("cannot delete '$file'") } }
     }
 }
 
@@ -359,7 +385,7 @@ fn kicad_only(plugin: str, path: str, kind: str) fails { Trouble } {
 }
 
 /// The items of the source, each standing alone, by name.
-fn source(r: ItemsRequest, all: [Row]) -> Vec<Item> needs { std.sys.Fs } fails { Trouble } {
+fn source(r: ItemsRequest, from: Option<Row>) -> Vec<Item> needs { std.sys.Fs } fails { Trouble } {
     let path = ""
     if !r.source_path.is_empty() {
         path = kicad_sexpr.expand(r.source_path, variables(r.project, r.env))
@@ -370,7 +396,7 @@ fn source(r: ItemsRequest, all: [Row]) -> Vec<Item> needs { std.sys.Fs } fails {
         if !exists(path) { fail because("source_path '$path' does not exist") }
         kicad_only(r.source_plugin_type, path, r.kind)?
     } else if r.source_text.is_empty() && !r.source_library.is_empty() {
-        let from = library(all, r.kind, r.source_library)?
+        let .Some(from) = from else { fail because("there is no ${r.kind} library '${r.source_library}'") }
         if from.row.kind != "KiCad" { fail because("reading ${from.row.kind} libraries is not supported yet") }
         path = from.path.clone()
     } else if r.source_text.is_empty() {
@@ -404,9 +430,14 @@ pub fn import_items(r: ItemsRequest) -> ItemsReply needs { std.sys.Fs } {
         if r.kind != "symbol" && r.kind != "footprint" { fail because("ImportLibraryItems needs type LT_SYMBOL or LT_FOOTPRINT") }
         let all = rows(r.kind, r.project, r.global_table, r.env)
         let to = writable(all, r.kind, r.library)?
-        let from = source(r, all)?
-        store(r, to, move from, true)?
+        let from: Option<Row> = if r.source_path.is_empty() && r.source_text.is_empty() && !r.source_library.is_empty() { .Some(library(all, r.kind, r.source_library)?) } else { .None }
+        import_into(r, to, from)
     } catch { Trouble.Because { why } => ItemsReply { error: why } }
+}
+
+/// The same for a host that has looked the libraries up itself: `from` is that of `source_library`.
+pub fn import_into(r: ItemsRequest, to: Row, from: Option<Row>) -> ItemsReply needs { std.sys.Fs } {
+    try { store(r, to, source(r, from)?, true)? } catch { Trouble.Because { why } => ItemsReply { error: why } }
 }
 
 /// Writes given items into a KiCad library, each under its own name.
@@ -507,7 +538,13 @@ pub fn delete_items(r: ItemsRequest) -> ItemsReply needs { std.sys.Fs } {
     try {
         if r.kind != "symbol" && r.kind != "footprint" { fail because("DeleteLibraryItems needs type LT_SYMBOL or LT_FOOTPRINT") }
         if r.names.is_empty() { fail because("DeleteLibraryItems needs names") }
-        let to = writable(rows(r.kind, r.project, r.global_table, r.env), r.kind, r.library)?
+        delete_from(r, writable(rows(r.kind, r.project, r.global_table, r.env), r.kind, r.library)?)
+    } catch { Trouble.Because { why } => ItemsReply { error: why } }
+}
+
+/// The same for a host that has looked the library up itself.
+pub fn delete_from(r: ItemsRequest, to: Row) -> ItemsReply needs { std.sys.Fs } {
+    try {
         let out = ItemsReply { library_path: to.path.clone() }
         let symbols = if r.kind == "symbol" { load_symbols(to.path)? } else { [] }
         let gone: Vec<str> = []
