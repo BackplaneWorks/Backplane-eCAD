@@ -111,3 +111,31 @@ test "teardrops kept from an earlier edit keep their net on a board with numbere
     let _ = drop_with_code(r#"(zone (net "gone") (layer "F.Cu"))"#, codes) catch { _ => { refused = true; "" } }
     assert refused
 }
+
+test "teardrops on a net that the same edit adds to a numbered board get its number" {
+    let pro = r#"{"board":{"design_settings":{"teardrop_parameters":[{"td_target_name":"td_track_end","td_enabled":true,"td_allow_use_two_tracks":true,"td_curve_segcount":0,"td_on_pad_in_zone":false,"td_width_to_size_filter_ratio":0.9,"td_height_ratio":1.0,"td_length_ratio":0.5,"td_maxheight":2.0,"td_maxlen":1.0}]}}}"#
+    let via = r#"(via (at 2 3) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2) (curved_edges no) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes)) (uuid "10000000-0000-4000-8000-000000000004"))"#
+    let track = r#"(segment (start 5 4) (end 2 3) (width 0.25) (layer "F.Cu") (net 1) (uuid "10000000-0000-4000-8000-000000000001"))"#
+    let doc: u64 = 0
+    assert c_open_bytes("(kicad_pcb (version 20241229) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (net 0 \"\") (net 1 \"A\") $via $track)", mut doc) == OK
+    let tx: u64 = 0
+    let size: u64 = 0
+    let rev: u64 = 0
+    let hi: u64 = 0
+    let lo: u64 = 0
+    let buf = [0u8; 4096]
+    let text = [0u8; 8192]
+    let op: [u8] = "StageTeardrops"
+    assert c_begin(doc, "a", "Import", mut tx) == OK
+    assert c_put(doc, tx, 0x1000000000004000, 0x8000000000000004, via.replace("(net 1)", "(net 2)")) == OK
+    assert c_put(doc, tx, 0x1000000000004000, 0x8000000000000001, track.replace("(net 1)", "(net 2)")) == OK
+    assert c_section("eco_nets", mut hi, mut lo) == OK
+    assert c_put(doc, tx, hi, lo, r#"(eco_nets (net 2 "NEW"))"#) == OK
+    let ask = std.json.encode(StageTeardropsRequest { tx, base_seq: 0, project: pro })
+    assert c_doc_engine_dispatch(doc, op, ask, mut buf, mut size) == OK
+    assert c_commit(doc, tx, mut rev) == OK
+    assert c_serialize(doc, mut text, mut size) == OK
+    let board = (utf8(text[0..size]) ?? "").clone()
+    assert board.contains("(attr (teardrop") && board.contains(r#"(net 2) (net_name "NEW")"#) && !board.contains(r#"(net "NEW")"#)
+    assert c_close(doc) == OK
+}

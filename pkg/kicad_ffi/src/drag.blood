@@ -205,7 +205,7 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
             let made = pcbnew.zone_io.drops_after_edit(before, after, r.project, r.dru, touched) catch { _ => return E_PARSE }
             if made is .Some(change) {
                 let extra: Vec<kicad_doc.Edit> = []
-                if !append_drop_result(before, staged.doc, s.scene.version, change, mut extra) { return E_PARSE }
+                if !append_drop_result(before, after, staged.doc, s.scene.version, change, mut extra) { return E_PARSE }
                 if !extra.is_empty() {
                     let edits: Vec<kicad_doc.Edit> = []
                     let boxes: Vec<kicad_doc.Region> = []
