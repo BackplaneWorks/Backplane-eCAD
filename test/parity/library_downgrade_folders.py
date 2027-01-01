@@ -36,6 +36,10 @@ def main():
     qa = source.resolve() / "qa/data"
     with tempfile.TemporaryDirectory(dir=os.getenv("BP_TMP")) as tmp:
         root = Path(tmp).resolve()
+        # Seed the isolated library tables before comparing command diagnostics.
+        subprocess.run([reference.resolve(), "version"], check=True, timeout=60,
+                       env=dict(os.environ, KICAD_CONFIG_HOME=str(root / "cfg")),
+                       capture_output=True)
         sym = root / "connectors.kicad_symdir"
         shutil.copytree(qa / "common/git/acme-library/connectors.kicad_symdir", sym)
         fp = root / "nested.pretty"
