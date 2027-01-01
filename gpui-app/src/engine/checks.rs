@@ -1,5 +1,6 @@
-//! Rule checks on the live document. Blood runs the ERC; KiCad 10's CLI runs the DRC, and the ERC
-//! whenever Blood could not apply every rule, on a snapshot.
+//! Rule checks on the live document. Blood runs the ERC; a CLI runs the DRC, and the ERC whenever Blood could
+//! not apply every rule, on a snapshot: that of the KiCad that Backplane installed, else `blood-kicad-cli`.
+//! Without either the engine in this process does both, so that no KiCad has to be installed. See `checkers`.
 use crate::editors::schematic_hierarchy::top_sheet_file;
 use super::*;
 use crate::editors::symbol_browser::{HostPlatform, managed_cli, managed_runtimes};
@@ -2138,24 +2139,216 @@ fn blood_erc(
     open_sheets: &HashMap<PathBuf, String>,
     alias_texts: &HashMap<PathBuf, String>,
 ) -> Option<Value> {
-    let (config, data) = home()?;
+    blood_erc_with(root, text, open_sheets, alias_texts, Some(home()?)).ok()
+}
+/// Without `libraries` nothing is compared with them.
+fn blood_erc_with(
+    root: &Path,
+    text: &str,
+    open_sheets: &HashMap<PathBuf, String>,
+    alias_texts: &HashMap<PathBuf, String>,
+    libraries: Option<(PathBuf, PathBuf)>,
+) -> Result<Value, String> {
     let mut texts = serde_json::Map::new();
-    texts.insert(root.to_str()?.to_owned(), Value::String(text.to_owned()));
+    texts.insert(root.to_str().ok_or("Invalid path")?.to_owned(), Value::String(text.to_owned()));
     for (p, t) in alias_texts.iter().chain(open_sheets.iter()) {
         if let Some(key) = p.to_str() {
             texts.entry(key.to_owned()).or_insert_with(|| Value::String(t.clone()));
         }
     }
-    let reply = blood::dispatch(
-        "SchRunErc",
-        &json!({
-            "path": root,
-            "texts": Value::Object(texts),
-            "libraries": { "config": config, "data": data },
-        }),
-    )
-    .ok()?;
-    blood_erc_to_report_json(&reply)
+    let mut input = json!({ "path": root, "texts": Value::Object(texts) });
+    if let Some((config, data)) = libraries {
+        input["libraries"] = json!({ "config": config, "data": data });
+    }
+    let reply = blood::dispatch("SchRunErc", &input)?;
+    blood_erc_to_report_json(&reply).ok_or_else(|| refusal(&reply))
+}
+
+/// Why the engine did not check a file.
+fn refusal(reply: &Value) -> String {
+    let why = reply["error"].as_str().unwrap_or("the engine gave no report");
+    match reply["file"].as_str() {
+        Some(file) => format!("{file}: {why}"),
+        None => why.to_owned(),
+    }
+}
+
+/// `home`, or for someone who never started a KiCad the libraries of Blood's own runtime with the tables of its
+/// template folder, as `blood-kicad-cli` takes them.
+fn home_or_packaged() -> Option<(PathBuf, PathBuf)> {
+    home().or_else(|| packaged_home(&kicad_blood_sys::runtime_dirs()))
+}
+fn packaged_home(runtime: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    runtime
+        .iter()
+        .flat_map(|dir| ["share/kicad", "../share/kicad", "../SharedSupport"].map(|data| dir.join(data)))
+        .find(|data| data.join("template/sym-lib-table").is_file() || data.join("template/fp-lib-table").is_file())
+        .map(|data| (data.join("template"), data))
+}
+
+/// A `PcbRunDrc` reply in the shape of the CLI's report. It names the items but not where each is: they are given
+/// the place of the finding.
+fn blood_drc_to_report_json(reply: &Value) -> Option<Value> {
+    if reply["ok"] != true {
+        return None;
+    }
+    let (mut violations, mut unconnected) = (vec![], vec![]);
+    for v in reply["violations"].as_array()? {
+        let mm = |axis: usize| Some(v["at_nm"][axis].as_f64()? / 1e6);
+        let pos = json!({ "x": mm(0)?, "y": mm(1)? });
+        let items: Vec<Value> = v["uuids"].as_array()?.iter().map(|id| json!({ "uuid": id, "description": "", "pos": pos })).collect();
+        let found = json!({
+            "type": v["code"],
+            "severity": v["severity"],
+            "description": v["message"].as_str()?,
+            "excluded": v["excluded"] == true,
+            "layer": v["layer"],
+            "pos": pos,
+            "at_nm": v["at_nm"],
+            "items": items,
+        });
+        if v["code"] == "unconnected_items" { unconnected.push(found) } else { violations.push(found) }
+    }
+    Some(json!({
+        "coordinate_units": "mm",
+        "violations": violations,
+        "unconnected_items": unconnected,
+        "schematic_parity": [],
+        "not_checked": reply["not_checked"],
+    }))
+}
+
+/// Blood's DRC of a board as it is open, with the project and the rules beside its file. It does not compare the
+/// board with its schematic.
+fn blood_drc(board: &Path, text: &str) -> Result<Value, String> {
+    let mut input = json!({ "path": board, "text": text });
+    if let Some((config, data)) = home_or_packaged() {
+        input["library_root"] = json!(data);
+        // One that is not there stands for KiCad's own.
+        let table = config.join("fp-lib-table");
+        if table.is_file() {
+            input["global_table"] = json!(table);
+        }
+    }
+    readable_rules(board, text)?;
+    let reply = blood::dispatch("PcbRunDrc", &input)?;
+    blood_drc_to_report_json(&reply).ok_or_else(|| refusal(&reply))
+}
+
+/// The check takes custom rules that cannot be read for none at all. KiCad and its CLI then check nothing and say why.
+fn readable_rules(board: &Path, text: &str) -> Result<(), String> {
+    struct Open(u64);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            unsafe { blood::api().kb_doc_close(self.0) };
+        }
+    }
+    let refused = |why: String| format!("DRC incomplete: could not compile custom design rules. {why}");
+    let rules = match std::fs::read(board.with_extension("kicad_dru")) {
+        Ok(rules) => String::from_utf8(rules).map_err(|e| refused(e.to_string()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(refused(e.to_string())),
+    };
+    let mut h = 0;
+    blood::status("open", unsafe { blood::api().kb_doc_open_bytes(text.as_ptr(), text.len(), &mut h) })?;
+    let doc = Open(h);
+    // With no name the rules are only read.
+    let (op, ask) = ("ExplainConstraint", json!({ "path": board, "rule": "", "rules": rules }).to_string());
+    let reply = blood::read(1 << 12, |p, n, r| unsafe { blood::api().kb_doc_engine_dispatch(doc.0, op.as_ptr(), op.len(), ask.as_ptr(), ask.len(), p, n, r) })?;
+    let reply: Value = serde_json::from_slice(&reply).map_err(|e| format!("Invalid Blood answer: {e}"))?;
+    if reply["ok"] == true { Ok(()) } else { Err(refused(refusal(&reply))) }
+}
+
+/// What can check a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Checker {
+    /// A `kicad-cli`.
+    Kicad(PathBuf),
+    /// `blood-kicad-cli`, which has the same engine as this process and compares boards with schematics too.
+    Blood(PathBuf),
+    /// The engine in this process, which cannot be cancelled.
+    Here,
+}
+/// All of them, the one to ask first first. The one the person `chose` is the only one. `here`: this process could do
+/// all that is asked for. Whatever `kicad-cli` is on the PATH is the last, as it can be of any age.
+fn checkers(chose: Option<PathBuf>, managed: Option<PathBuf>, blood: Option<PathBuf>, here: bool) -> Vec<Checker> {
+    if let Some(cli) = chose {
+        return vec![Checker::Kicad(cli)];
+    }
+    let (managed, blood) = (managed.map(Checker::Kicad), blood.map(Checker::Blood));
+    managed.into_iter().chain(blood).chain(here.then_some(Checker::Here)).chain([Checker::Kicad("kicad-cli".into())]).collect()
+}
+fn chosen_cli(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    ["KICAD_CLI", "BACKPLANE_KICAD_CLI"].iter().find_map(|name| var(name).filter(|v| !v.is_empty())).map(Into::into)
+}
+
+/// Why a CLI has no report.
+enum NoReport {
+    /// It is not there or the system ended it, as macOS does with what it does not trust. That says nothing about
+    /// the design.
+    NotRun(String),
+    Failed(String),
+}
+
+/// Asks them in turn. One that refused the design is believed, except that Blood may read a board that is too new
+/// for the KiCad there is.
+fn ask_checkers(all: &[Checker], stop: &Stop, mut ask: impl FnMut(&Checker) -> Result<Value, NoReport>) -> Result<Value, String> {
+    let (mut not_run, mut failed) = (None, None);
+    for checker in all {
+        if failed.is_some() && !matches!(checker, Checker::Blood(_)) {
+            continue;
+        }
+        stop.check()?;
+        match ask(checker) {
+            Ok(data) => return Ok(data),
+            Err(why) => {
+                // Not the next one after the person had enough.
+                stop.check()?;
+                match why {
+                    NoReport::NotRun(why) => _ = not_run.get_or_insert(why),
+                    NoReport::Failed(why) => _ = failed.get_or_insert(why),
+                }
+            }
+        }
+    }
+    Err(failed.or(not_run).unwrap_or_else(|| "Nothing here can run this check".into()))
+}
+
+/// Runs `args` of a CLI on `input` and reads the report.
+fn cli_report(cli: &Path, args: [&str; 2], parity: bool, input: &Path, report: &Path, stop: &Stop) -> Result<Value, NoReport> {
+    let mut cmd = Command::new(cli);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.args(args);
+    if parity {
+        cmd.arg("--schematic-parity");
+    }
+    cmd.args(["--severity-all", "--format", "json", "--units", "mm", "--output"]).arg(report).arg(input);
+    // What an earlier one left is not the report of this one.
+    let _ = fs::remove_file(report);
+    let output = progress::output(&mut cmd, stop)
+        .map_err(|e| NoReport::NotRun(format!("Cannot run kicad-cli or blood-kicad-cli (set KICAD_CLI): {e}")))?;
+    if !output.status.success() {
+        let why = format!(
+            "KiCad {} {}: {} {}",
+            args[1],
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return Err(if output.status.code().is_none() { NoReport::NotRun(why) } else { NoReport::Failed(why) });
+    }
+    let data: Value = fs::read(report)
+        .map_err(|e| e.to_string())
+        .and_then(|data| serde_json::from_slice(&data).map_err(|e| e.to_string()))
+        .map_err(NoReport::Failed)?;
+    if data["coordinate_units"] != "mm" {
+        return Err(NoReport::Failed("Expected KiCad report coordinates in mm".into()));
+    }
+    Ok(data)
 }
 
 fn run(check: Check, stop: &Stop) -> Result<Report, String> {
@@ -2346,41 +2539,22 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         }
     }
     let report = dir.join("report.json");
-    let cli = std::env::var_os("KICAD_CLI")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("BACKPLANE_KICAD_CLI").filter(|v| !v.is_empty()))
-        .or_else(|| managed_cli().map(Into::into))
-        .or_else(|| kicad_blood_sys::program("blood-kicad-cli").map(Into::into))
-        .unwrap_or_else(|| "kicad-cli".into());
-    let mut cmd = Command::new(cli);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.args(args);
-    if args[0] == "pcb" && parity {
-        cmd.arg("--schematic-parity");
-    }
-    cmd.args(["--severity-all", "--format", "json", "--units", "mm", "--output"])
-        .arg(&report)
-        .arg(&input);
-    let output = progress::output(&mut cmd, stop)
-        .map_err(|e| if stop.asked() { e } else { format!("Cannot run kicad-cli or blood-kicad-cli (set KICAD_CLI): {e}") })?;
-    if !output.status.success() {
-        return Err(format!(
-            "KiCad {} {}: {} {}",
-            args[1],
-            output.status,
-            String::from_utf8_lossy(&output.stderr),
-            String::from_utf8_lossy(&output.stdout)
-        ));
-    }
-    let data: Value = serde_json::from_slice(&fs::read(report).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    if data["coordinate_units"] != "mm" {
-        return Err("Expected KiCad report coordinates in mm".into());
-    }
+    let compares = args[0] == "pcb" && parity;
+    let all = checkers(
+        chosen_cli(&|name| std::env::var_os(name)),
+        managed_cli(),
+        crate::editors::multiboard::find_blood_cli(),
+        !compares,
+    );
+    let data = ask_checkers(&all, stop, |checker| match checker {
+        Checker::Kicad(cli) | Checker::Blood(cli) => cli_report(cli, args, compares, &input, &report, stop),
+        Checker::Here if schematic => {
+            let mut open = open_sheets.clone();
+            open.insert(live.clone(), text.clone());
+            blood_erc_with(path, source, &open, &state.alias_texts, home_or_packaged()).map_err(NoReport::Failed)
+        }
+        Checker::Here => blood_drc(path, source).map_err(NoReport::Failed),
+    })?;
     state.seen.extend(state.link_deps);
     let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &state.disk_stamps, &state.seen);
     Ok(Report {
@@ -2516,6 +2690,186 @@ fn cli_reports() {
         eprintln!("{ext}: {} markers", markers.len());
         assert!(!doc.dirty());
     }
+}
+
+#[test]
+fn a_check_needs_no_kicad() {
+    let none = |_: &str| None;
+    assert_eq!(chosen_cli(&none), None);
+    let empty_then = |name: &str| Some(if name == "KICAD_CLI" { "" } else { "/my/kicad-cli" }.into());
+    assert_eq!(chosen_cli(&empty_then), Some("/my/kicad-cli".into()));
+    let path = Checker::Kicad("kicad-cli".into());
+    let (kicad, blood) = (PathBuf::from("/k/bin/kicad-cli"), PathBuf::from("/b/blood-kicad-cli"));
+    // With only Blood installed its program comes first, then the library, and a stray kicad-cli last.
+    assert_eq!(checkers(None, None, Some(blood.clone()), true), [Checker::Blood(blood.clone()), Checker::Here, path.clone()]);
+    assert_eq!(checkers(None, None, None, true), [Checker::Here, path.clone()]);
+    // The library does not compare a board with its schematic, and would not say so.
+    assert_eq!(checkers(None, None, Some(blood.clone()), false), [Checker::Blood(blood.clone()), path.clone()]);
+    assert_eq!(checkers(None, Some(kicad.clone()), Some(blood.clone()), true)[..2], [Checker::Kicad(kicad.clone()), Checker::Blood(blood.clone())]);
+    // What the person chose is not replaced behind their back.
+    assert_eq!(checkers(Some("/my/cli".into()), Some(kicad), Some(blood), true), [Checker::Kicad("/my/cli".into())]);
+}
+
+#[test]
+fn checkers_are_asked_until_one_answers() {
+    let all = checkers(None, Some("/k".into()), Some("/b".into()), true);
+    let run = |answer: &dyn Fn(&Checker) -> Result<Value, NoReport>| {
+        let mut asked = vec![];
+        let result = ask_checkers(&all, &Stop::default(), |c| {
+            asked.push(c.clone());
+            answer(c)
+        });
+        (result, asked)
+    };
+    let not_run = |c: &Checker| Err(NoReport::NotRun(format!("{c:?} is not there")));
+    // None can be started but the library.
+    let (data, asked) = run(&|c| if *c == Checker::Here { Ok(json!("here")) } else { not_run(c) });
+    assert_eq!((data, asked.len()), (Ok(json!("here")), 3));
+    let (data, asked) = run(&not_run);
+    assert!(data.unwrap_err().contains("/k") && asked.len() == 4);
+    // A board that is too new for that KiCad.
+    let (data, asked) = run(&|c| if matches!(c, Checker::Blood(_)) { Ok(json!("blood")) } else { Err(NoReport::Failed("too new".into())) });
+    assert_eq!((data, asked.len()), (Ok(json!("blood")), 2));
+    // A fault in the design is told, and not lost in what checks less.
+    let (data, asked) = run(&|c| Err(NoReport::Failed(format!("{c:?}: bad rules"))));
+    assert!(data.unwrap_err().contains("/k") && asked == all[..2]);
+    // Cancelled during the first.
+    let stop = Stop::default();
+    let mut asked = 0;
+    let result = ask_checkers(&all, &stop, |_| {
+        asked += 1;
+        stop.ask();
+        Err(NoReport::NotRun("ended".into()))
+    });
+    assert_eq!((result, asked), (Err(progress::STOPPED.into()), 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cli_that_gives_no_report_is_told_from_one_that_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (input, report) = (dir.path().join("b.kicad_pcb"), dir.path().join("report.json"));
+    fs::write(&input, "(kicad_pcb)").unwrap();
+    let program = |name: &str, script: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let run = |cli: &Path, parity| cli_report(cli, ["pcb", "drc"], parity, &input, &report, &Stop::default());
+    assert!(matches!(run(&dir.path().join("none"), false), Err(NoReport::NotRun(why)) if why.contains("blood-kicad-cli")));
+    assert!(matches!(run(&program("killed", "kill -9 $$"), false), Err(NoReport::NotRun(_))));
+    assert!(matches!(run(&program("refuses", "echo bad rules >&2; exit 3"), false), Err(NoReport::Failed(why)) if why.contains("bad rules")));
+    // Only `blood-kicad-cli` is there, and it gets what it is asked for.
+    let blood = program("blood-kicad-cli", r#"for last; do :; done; while [ "$1" != --output ]; do all="$all $1"; shift; done
+printf '{"coordinate_units":"mm","violations":[],"unconnected_items":[],"asked":"%s","board":"%s"}' "$all" "$last" > "$2""#);
+    let found = [dir.path().to_owned()].map(|d| d.join("blood-kicad-cli")).into_iter().find(|p| p.is_file());
+    assert_eq!(found.as_deref(), Some(blood.as_path()));
+    let all = checkers(None, None, found, false);
+    let data = ask_checkers(&all, &Stop::default(), |c| match c {
+        Checker::Kicad(cli) | Checker::Blood(cli) => cli_report(cli, ["pcb", "drc"], true, &input, &report, &Stop::default()),
+        Checker::Here => panic!("not asked"),
+    }).unwrap();
+    assert_eq!(data["asked"], " pcb drc --schematic-parity --severity-all --format json --units mm");
+    assert_eq!(data["board"], input.to_str().unwrap());
+    // What that one wrote is not taken for the report of the next.
+    assert!(matches!(run(&program("silent", "exit 0"), false), Err(NoReport::Failed(_))));
+}
+
+#[test]
+fn the_drc_of_the_library_has_the_shape_of_a_report() {
+    let reply = json!({ "ok": true, "errors": 2, "warnings": 0, "violations": [
+        { "key": "a", "rev": "1", "code": "clearance", "severity": "error", "message": "Too near", "layer": "F.Cu",
+          "uuids": ["u-1", "u-2"], "at_nm": [1_500_000, -2_000_000], "actual_nm": 1, "required_nm": 2, "fix_hint": null },
+        { "key": "b", "rev": "1", "code": "unconnected_items", "severity": "error", "message": "Missing connection", "layer": null,
+          "uuids": ["u-3"], "at_nm": [0, 0] },
+        { "key": "c", "rev": "1", "code": "track_width", "severity": "warning", "excluded": true, "message": "Thin", "layer": "B.Cu",
+          "uuids": ["u-4"], "at_nm": [3_000_000, 4_000_000] },
+    ], "not_checked": ["schematic parity"] });
+    let data = blood_drc_to_report_json(&reply).unwrap();
+    assert_eq!(data["coordinate_units"], "mm");
+    assert_eq!(data["not_checked"], json!(["schematic parity"]));
+    assert_eq!((data["violations"].as_array().unwrap().len(), data["unconnected_items"].as_array().unwrap().len()), (2, 1));
+    let report = Report {
+        data,
+        text: String::new(),
+        root: true,
+        schematic: false,
+        exclusions: ProjectExclusions::default(),
+        revision: 0,
+        within: None,
+        project_dir: None,
+        consumed_deps: vec![],
+    };
+    assert_eq!(report.excluded_count(), 1);
+    let markers = report.embed_markers();
+    assert_eq!((&markers[0]["type"], &markers[0]["x_nm"], &markers[0]["y_nm"]), (&json!("clearance"), &json!(1_500_000), &json!(-2_000_000)));
+    assert_eq!((&markers[0]["items"], &markers[0]["layer"]), (&json!(["u-1", "u-2"]), &json!("F.Cu")));
+    assert_eq!((&markers[1]["severity"], &markers[2]["group"]), (&json!("exclusion"), &json!("unconnected")));
+    let refused = json!({ "ok": false, "error": "unreadable file", "file": "/b.kicad_pcb" });
+    assert!(blood_drc_to_report_json(&refused).is_none());
+    assert_eq!(refusal(&refused), "/b.kicad_pcb: unreadable file");
+}
+
+#[test]
+fn someone_without_a_kicad_has_the_libraries_of_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let data = dir.path().join("share/kicad");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(data.join("template")).unwrap();
+    assert_eq!(packaged_home(&[bin.clone()]), None);
+    fs::write(data.join("template/fp-lib-table"), "(fp_lib_table)").unwrap();
+    let (config, found) = packaged_home(&["/nowhere".into(), bin]).unwrap();
+    assert_eq!(found.canonicalize().unwrap(), data.canonicalize().unwrap());
+    assert!(config.join("fp-lib-table").is_file());
+}
+
+/// The library against its own program, which the parity tests compare with KiCad. Unsaved text is checked, and
+/// neither needs a KiCad.
+#[test]
+#[ignore = "requires the real Blood library and blood-kicad-cli beside it"]
+fn the_library_checks_what_its_program_does() {
+    const BOARD: &str = r#"(kicad_pcb (version 20241229) (generator "pcbnew") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (net 0 "") (net 1 "A") (net 2 "B")
+        (gr_rect (start 0 0) (end 50 50) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000001"))
+        (segment (start 10 10) (end 30 10) (width 0.25) (layer "F.Cu") (net 1) (uuid "10000000-0000-4000-8000-000000000002"))
+        (segment (start 10 10.3) (end 30 10.3) (width 0.25) (layer "F.Cu") (net 2) (uuid "10000000-0000-4000-8000-000000000003")))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.kicad_pcb");
+    fs::write(&path, BOARD).unwrap();
+    let cli = crate::editors::multiboard::find_blood_cli().expect("blood-kicad-cli beside the library");
+    let theirs = cli_report(&cli, ["pcb", "drc"], false, &path, &dir.path().join("r.json"), &Stop::default()).unwrap_or_else(|e| match e { NoReport::NotRun(e) | NoReport::Failed(e) => panic!("{e}") });
+    let ours = blood_drc(&path, BOARD).unwrap();
+    let rows = |data: &Value, list: &str| {
+        let mut all: Vec<_> = data[list].as_array().unwrap().iter().map(|v| {
+            let mut ids: Vec<_> = v["items"].as_array().unwrap().iter().map(|i| i["uuid"].as_str().unwrap_or("").to_owned()).collect();
+            ids.sort();
+            (v["type"].as_str().unwrap().to_owned(), v["severity"].as_str().unwrap().to_owned(), v["description"].as_str().unwrap().to_owned(), ids)
+        }).collect();
+        all.sort();
+        all
+    };
+    eprintln!("{:#?}\nnot checked: {}", rows(&ours, "violations"), ours["not_checked"]);
+    assert!(rows(&ours, "violations").iter().any(|v| v.0 == "clearance" && v.3.len() == 2));
+    for list in ["violations", "unconnected_items"] {
+        assert_eq!(rows(&ours, list), rows(&theirs, list), "{list}");
+    }
+    // What is unsaved counts, not the file.
+    let apart = BOARD.replace("10.3", "20");
+    assert!(!rows(&blood_drc(&path, &apart).unwrap(), "violations").iter().any(|v| v.0 == "clearance"));
+    assert!(blood_drc(&path, "(kicad_pcb (oops").is_err());
+    // Rules that say nothing are refused, as by the program.
+    fs::write(path.with_extension("kicad_dru"), "(version 1)\n(rule broken (constraint no_such_thing (min 1mm)))").unwrap();
+    assert!(matches!(cli_report(&cli, ["pcb", "drc"], false, &path, &dir.path().join("r.json"), &Stop::default()), Err(NoReport::Failed(_))));
+    assert!(blood_drc(&path, BOARD).is_err(), "{}", blood_drc(&path, BOARD).unwrap());
+    // And the whole check of an open document.
+    fs::remove_file(path.with_extension("kicad_dru")).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let report = doc.start_check().unwrap().run().unwrap();
+    assert!(doc.markers(&report).unwrap().iter().any(|m| m.ids.len() == 2 && m.severity == "error"));
 }
 
 #[test]

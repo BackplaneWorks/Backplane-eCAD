@@ -106,6 +106,95 @@ pub use selection_filter::{FilterCategory, SelectionFilterState};
 pub use status_bar::{GridStyle, IpcStatus, StartupTimings, StatusBarState, format_coord};
 pub use toolbar::{EditorMode, ToolKind, ToolbarState};
 
+/// Who draws the bars and panels around the drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChromeMode {
+    /// The editor draws its own.
+    #[default]
+    Standalone,
+    /// The program that embeds it does, from `UiState` and with `UiAction`. Dialogs, questions and what lies over the
+    /// drawing are still the editor's.
+    Host,
+}
+
+/// What a host's bars and docks show of a pane: a copy, cheap enough to take for every picture.
+#[derive(Clone, Debug)]
+pub struct StudioState {
+    pub mode: EditorMode,
+    /// The only page this pane goes to, when the host keeps it on one.
+    pub locked: Option<EditorMode>,
+    /// The name of the file, and where it is.
+    pub title: String,
+    pub path: Option<std::path::PathBuf>,
+    /// A file is being read.
+    pub loading: bool,
+    pub dirty: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub tool: ToolKind,
+    /// What the tool in hand is doing, or its keys.
+    pub tool_hint: String,
+    pub active_layer: String,
+    /// With their colors, and which are shown.
+    pub layers: Vec<LayerEntry>,
+    pub objects: Vec<ObjectVisibility>,
+    pub highlighted_net: Option<String>,
+    /// `None` when nothing is selected.
+    pub selection: Option<SelectedItemSummary>,
+    /// What is selected, field by field. `UiAction::SetProperty` changes one.
+    pub properties: Vec<PropertyField>,
+    pub grid_mm: f64,
+    pub grid_style: GridStyle,
+    pub unit: crate::engine::LengthUnit,
+    pub cursor_mm: [f64; 2],
+    pub origin_mm: [f64; 2],
+    pub zoom_pct: f64,
+    /// Connections still to be made, on a board.
+    pub unrouted: Option<usize>,
+    /// The board has zones and was changed since they were last poured, so their copper may be out of date.
+    /// Any change counts. Told only in `ChromeMode::Host`.
+    pub zone_stale: bool,
+    pub zones_filling: bool,
+    /// DRC or ERC is running. What it finds is in `UiState::erc_drc`.
+    pub checking: bool,
+    /// What the editor last told the person, which it also shows over the drawing.
+    pub message: Option<String>,
+}
+
+/// A sheet of the schematic, each use of a file on its own. `HierarchyAction::NavigateTo` goes there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineSheet {
+    pub name: String,
+    pub page: String,
+    pub instance_path: String,
+    pub file: std::path::PathBuf,
+    /// 0 for a top one. Each sheet is followed by those inside it.
+    pub depth: usize,
+    /// It is on screen.
+    pub active: bool,
+    pub missing: bool,
+}
+
+/// A footprint of the board, or a symbol of the sheet on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlinePart {
+    /// As in `SelectedItemSummary::selection`. It is the document's own, and another one after the file was read again.
+    pub id: u64,
+    pub reference: String,
+    pub value: String,
+    /// The side of a footprint: `F.Cu` or `B.Cu`.
+    pub layer: Option<String>,
+}
+
+/// What a host's outline lists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StudioOutline {
+    /// Empty for a board.
+    pub sheets: Vec<OutlineSheet>,
+    /// By reference. The same list until the document changes.
+    pub parts: Rc<Vec<OutlinePart>>,
+}
+
 /// Callback invoked by any panel when the user triggers an action.
 pub type UiCallback = Rc<dyn Fn(UiAction, &mut Window, &mut App)>;
 

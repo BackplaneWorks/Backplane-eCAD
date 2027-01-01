@@ -133,6 +133,123 @@ impl Stamp {
     }
 }
 
+/// What a file held when it had a stamp. Another program can write a file again as it was, as git does on the
+/// way to another branch and back: then the stamp is new and nobody has changed anything.
+mod held {
+    use super::*;
+
+    type Digest = [u8; 32];
+    /// The latest used last. `None` while the file is being read for it. One that is forgotten is only taken
+    /// for changed when its stamp changes, as if there was no digest.
+    static SEEN: Mutex<Vec<(Stamp, Option<Digest>)>> = Mutex::new(vec![]);
+    const MOST: usize = 4096;
+    /// A larger file is not read while the window waits.
+    const AT_ONCE: u64 = 4 << 20;
+
+    pub(super) fn digest(bytes: &[u8]) -> Digest {
+        <sha2::Sha256 as sha2::Digest>::digest(bytes).into()
+    }
+    fn lookup(stamp: Stamp) -> Option<Option<Digest>> {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let at = seen.iter().rposition(|s| s.0 == stamp)?;
+        let entry = seen.remove(at);
+        seen.push(entry);
+        Some(entry.1)
+    }
+    fn note(stamp: Stamp, digest: Option<Digest>) {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        seen.retain(|s| s.0 != stamp);
+        if seen.len() >= MOST {
+            seen.remove(0);
+        }
+        seen.push((stamp, digest));
+    }
+    fn forget(stamp: Stamp) {
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| s.0 != stamp || s.1.is_some());
+    }
+    /// The file with this stamp was written here with these bytes.
+    pub(super) fn wrote(stamp: Option<Stamp>, digest: Digest) {
+        if let Some(stamp) = stamp { note(stamp, Some(digest)) }
+    }
+    /// What the file holds, if it is still the one with this stamp.
+    fn read(path: &Path, stamp: Stamp) -> Option<Digest> {
+        if let Some(Some(known)) = lookup(stamp) {
+            return Some(known);
+        }
+        let now = digest(&fs::read(path).ok()?);
+        if Stamp::of(path) != Some(stamp) {
+            return None;
+        }
+        note(stamp, Some(now));
+        Some(now)
+    }
+    /// Remembers what the file holds, before someone else may write it.
+    pub(super) fn learn(path: &Path, stamp: Option<Stamp>) {
+        if let Some(stamp) = stamp { read(path, stamp); }
+    }
+    /// The same, on a thread of its own when the file is large.
+    pub(super) fn learn_soon(path: &Path, stamp: Stamp) {
+        if lookup(stamp).is_some() {
+            return;
+        }
+        if stamp.0 <= AT_ONCE {
+            read(path, stamp);
+            return;
+        }
+        note(stamp, None);
+        let path = path.to_owned();
+        std::thread::spawn(move || {
+            if read(&path, stamp).is_none() { forget(stamp) }
+        });
+    }
+    /// The stamp that the file has now, when it holds what it held at `known`. Reads the file once for each
+    /// stamp, and never when its size tells.
+    pub(super) fn unchanged(path: &Path, known: Stamp) -> Option<Stamp> {
+        let now = Stamp::of(path)?;
+        if now == known {
+            return Some(now);
+        }
+        let before = lookup(known)??;
+        (now.0 == known.0 && read(path, now)? == before).then_some(now)
+    }
+    /// The same for the window, which does not wait for a large file: until that is read it counts as changed.
+    pub(super) fn unchanged_soon(path: &Path, known: Stamp, now: Stamp) -> bool {
+        if now == known {
+            return true;
+        }
+        let Some(Some(before)) = lookup(known) else { return false };
+        if now.0 != known.0 {
+            return false;
+        }
+        learn_soon(path, now);
+        lookup(now) == Some(Some(before))
+    }
+}
+
+/// The stamp of the file that a save may replace: it still holds what was read or written here at `known`.
+fn replaceable(path: &Path, known: Option<Stamp>) -> Result<Stamp, String> {
+    let known = known.ok_or("Cannot verify the original file. Use Save As.")?;
+    held::unchanged(path, known).ok_or_else(|| format!("Saving {}: {CHANGED}", path.display()))
+}
+
+/// What the person chose for a file that someone else wrote while it has unsaved changes here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictResolution {
+    /// What is here replaces the file, whatever that holds now.
+    Overwrite,
+    /// The file as it is on the disk. What is unsaved here is lost once the caller takes that document.
+    Reload,
+    /// What is here goes to another file. This one stays open, unsaved and in conflict.
+    SaveCopy(PathBuf),
+}
+/// What came of it.
+pub enum Resolved {
+    Saved,
+    /// Known to nobody else until it is published, see `Document::publish`.
+    Reloaded(Box<Document>),
+    Copied(PathBuf),
+}
+
 /// An edit that came through the agent server, or the undo of one.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Change {
@@ -295,6 +412,137 @@ fn guarded_save_preserves_external_replacements_and_deletions() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
+#[test]
+fn a_file_written_again_as_it_was_is_no_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.kicad_pcb");
+    persist(&path, b"(kicad_pcb one)").unwrap();
+    let known = Stamp::of(&path).unwrap();
+    held::learn(&path, Some(known));
+    let later = |s| known.1 + std::time::Duration::from_secs(s);
+    // Touched: the same file with another time.
+    fs::File::options().write(true).open(&path).unwrap().set_modified(later(5)).unwrap();
+    let touched = Stamp::of(&path).unwrap();
+    assert!(touched != known);
+    assert_eq!(held::unchanged(&path, known), Some(touched));
+    assert!(held::unchanged_soon(&path, known, touched));
+    // Another branch and back, as git does it: gone, then another file with the same in it.
+    fs::remove_file(&path).unwrap();
+    assert!(held::unchanged(&path, known).is_none() && replaceable(&path, Some(known)).is_err());
+    fs::write(&path, "(kicad_pcb two)").unwrap();
+    assert!(held::unchanged(&path, known).is_none());
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "(kicad_pcb one)").unwrap();
+    let back = replaceable(&path, Some(known)).unwrap();
+    assert_eq!(Some(back), Stamp::of(&path));
+    // And the save replaces it.
+    write_checked(&path, b"(kicad_pcb mine)", Some(back)).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"(kicad_pcb mine)");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn what_someone_else_wrote_is_a_conflict_until_it_is_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.kicad_sch");
+    persist(&path, b"(kicad_sch one)").unwrap();
+    let known = Stamp::of(&path).unwrap();
+    held::learn(&path, Some(known));
+    // As long as it was, which only its bytes tell.
+    persist(&path, b"(kicad_sch two)").unwrap();
+    let now = Stamp::of(&path).unwrap();
+    assert!(!held::unchanged_soon(&path, known, now));
+    let why = replaceable(&path, Some(known)).unwrap_err();
+    assert!(why.contains("changed on disk") && why.contains("Save As"), "{why}");
+    assert!(write_checked(&path, b"mine", Some(known)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"(kicad_sch two)");
+    // Nobody knows what it held: then a new stamp is a change, also with the same bytes.
+    let unknown = Stamp::past(15, 1);
+    assert!(replaceable(&path, Some(unknown)).is_err() && replaceable(&path, None).is_err());
+    // Forced, it is replaced whole and nothing is left beside it, and where it was gone it is there again.
+    let forced = write_checked(&path, b"mine", None).unwrap();
+    held::wrote(forced, held::digest(b"mine"));
+    assert_eq!((fs::read(&path).unwrap(), replaceable(&path, forced).ok()), (b"mine".to_vec(), forced));
+    fs::remove_file(&path).unwrap();
+    write_checked(&path, b"mine again", None).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"mine again");
+    assert!(write_checked(&path, b"", None).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"mine again");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_large_file_is_compared_without_waiting_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.kicad_pcb");
+    let text = vec![b'x'; 5 << 20];
+    fs::write(&path, &text).unwrap();
+    let known = Stamp::of(&path).unwrap();
+    held::learn(&path, Some(known));
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &text).unwrap();
+    fs::File::options().write(true).open(&path).unwrap().set_modified(known.1 + std::time::Duration::from_secs(9)).unwrap();
+    let now = Stamp::of(&path).unwrap();
+    for _ in 0..1000 {
+        if held::unchanged_soon(&path, known, now) { return }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("it was never read");
+}
+
+/// The same with an open document: saved, in the background too, over a file that holds what it held, refused over
+/// another one, and forced on the person's word.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_document_in_conflict_can_be_resolved() {
+    const BOARD: &str = "(kicad_pcb (version 20241229) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))\n\t(gr_text \"A\" (at 10 10) (layer \"F.Cu\") (uuid \"11111111-1111-4111-8111-111111111111\") (effects (font (size 1 1) (thickness 0.1)))))\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.kicad_pcb");
+    fs::write(&path, BOARD).unwrap();
+    let mut doc = Document::open_shared(&path).unwrap();
+    let id = doc.find("11111111-1111-4111-8111-111111111111").unwrap();
+    let edit = |doc: &mut Document| doc.apply(&Edit::Move { ids: vec![id], delta: [1., 0.] }).unwrap();
+    let again = |path: &Path, text: &[u8]| {
+        fs::remove_file(path).unwrap();
+        fs::write(path, text).unwrap();
+        fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+    };
+    edit(&mut doc);
+    again(&path, BOARD.as_bytes());
+    assert!(!doc.written_elsewhere() && doc.outside().is_none() && doc.unsaved_now());
+    doc.save().unwrap();
+    // In the background, with the file written again before and during it.
+    edit(&mut doc);
+    let saved = fs::read(&path).unwrap();
+    again(&path, &saved);
+    let mut saving = doc.begin_save().unwrap().unwrap();
+    saving.write().unwrap();
+    again(&path, &saved);
+    doc.finish_save(saving).unwrap();
+    assert!(!doc.unsaved_now() && fs::read_to_string(&path).unwrap() == doc.text().unwrap());
+
+    // A real change is refused until the person chooses.
+    edit(&mut doc);
+    let theirs = format!("{BOARD}\n");
+    fs::write(&path, &theirs).unwrap();
+    assert!(doc.outside().is_some() && doc.save().is_err() && doc.begin_save().is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), theirs);
+    let copy = dir.path().join("copy.kicad_pcb");
+    assert!(matches!(doc.resolve_conflict(ConflictResolution::SaveCopy(copy.clone())), Ok(Resolved::Copied(_))));
+    assert!(copy.is_file() && doc.unsaved_now() && doc.written_elsewhere());
+    let Ok(Resolved::Reloaded(mut file)) = doc.resolve_conflict(ConflictResolution::Reload) else { panic!("not read") };
+    assert!(!file.same_as(&doc) && !file.dirty() && doc.unsaved_now());
+    drop(file);
+    assert!(matches!(doc.resolve_conflict(ConflictResolution::Overwrite), Ok(Resolved::Saved)));
+    assert!(!doc.unsaved_now() && !doc.written_elsewhere() && fs::read_to_string(&path).unwrap() == doc.text().unwrap());
+    // Gone: no save until it is forced.
+    edit(&mut doc);
+    fs::remove_file(&path).unwrap();
+    assert!(doc.save().is_err() && !path.exists());
+    doc.save_force().unwrap();
+    assert!(path.is_file() && !doc.unsaved_now());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_file_protected_while_it_is_written_is_kept() {
@@ -384,8 +632,9 @@ pub struct Saving {
     doc: u64,
     path: PathBuf,
     text: String,
-    /// The file it takes the place of.
-    expected: Stamp,
+    digest: [u8; 32],
+    /// The file it takes the place of, as it was known here when it was begun.
+    known: Option<Stamp>,
     revision: u64,
     /// The revision on disk when it was begun. Another one means a later save, or another document in its place,
     /// whose revisions start anew.
@@ -403,6 +652,7 @@ impl Saving {
     /// Waits for the disk; never on the UI thread.
     pub fn write(&mut self) -> Result<(), String> {
         let text = std::mem::take(&mut self.text);
+        self.digest = held::digest(text.as_bytes());
         self.staged = Some(stage(&self.path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", self.path.display()))?);
         Ok(())
     }
@@ -1269,6 +1519,7 @@ impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
         let stamp = Stamp::of(path);
         let engine = open_session(path)?;
+        held::learn(path, stamp);
         let mut doc = Self {
             stamp,
             path: path.to_owned(),
@@ -1730,13 +1981,26 @@ impl Document {
         let doc = self.engine.handle();
         self.place.shared.load(Ordering::Relaxed) || agents::attached(doc) || agents::handed(doc)
     }
-    /// Whether the file is no longer the one read or written here.
+    /// Whether the file no longer holds what was read or written here. Gone counts too.
     pub fn written_elsewhere(&self) -> bool {
-        Stamp::of(&self.place.path()) != self.saved_stamp()
+        let path = self.place.path().clone();
+        match self.saved_stamp() {
+            Some(known) => held::unchanged(&path, known).is_none(),
+            None => Stamp::of(&path).is_some(),
+        }
     }
-    /// The file as someone else wrote it since it was read or written here.
+    /// The file as someone else wrote it since it was read or written here. Not when it holds the same: for a
+    /// large one that is known only when this is asked again.
     pub(crate) fn outside(&self) -> Option<Stamp> {
-        Stamp::of(&self.place.path()).filter(|&now| Some(now) != self.saved_stamp())
+        let path = self.place.path().clone();
+        let now = Stamp::of(&path)?;
+        let Some(known) = self.saved_stamp() else { return Some(now) };
+        if now == known {
+            // Saved by an agent, or opened while it was being written.
+            held::learn_soon(&path, now);
+            return None;
+        }
+        (!held::unchanged_soon(&path, known, now)).then_some(now)
     }
     /// The next save may replace `seen`, which someone else wrote, and until then the document is
     /// unsaved. False when the file has been changed again.
@@ -1751,7 +2015,9 @@ impl Document {
     /// `seen` was written by someone else, but says what the document does.
     pub(crate) fn know(&mut self, seen: Stamp) {
         self.stamp = Some(seen);
-        agents::saved(self.engine.handle(), &self.place.path().clone(), self.stamp);
+        let path = self.place.path().clone();
+        held::learn_soon(&path, seen);
+        agents::saved(self.engine.handle(), &path, self.stamp);
     }
     /// Whether what is on disk is what the person keeps this document over.
     fn keeping(&self) -> bool {
@@ -1933,14 +2199,12 @@ impl Document {
         if self.structure_dirty() || !self.engine.saves_behind() {
             return self.save().map(|()| None);
         }
-        let expected = self.saved_stamp().ok_or("Cannot verify the original file. Use Save As.")?;
-        if Stamp::of(&self.path) != Some(expected) {
-            return Err(format!("Saving {}: {CHANGED}", self.path.display()));
-        }
+        let known = self.saved_stamp();
+        replaceable(&self.path, known)?;
         // An agent may hold a chart. That must not keep the rest from being saved.
         let _ = self.mutate(Actor::Person, Step::Edit, |engine, id| engine.write_charts(id));
         let text = self.text()?;
-        Ok(Some(Saving { doc: self.engine.handle(), path: self.path.clone(), text, expected, revision: self.engine.revision(), based: self.engine.saved_revision()?, staged: None }))
+        Ok(Some(Saving { doc: self.engine.handle(), path: self.path.clone(), text, digest: [0; 32], known, revision: self.engine.revision(), based: self.engine.saved_revision()?, staged: None }))
     }
     /// Puts the written file in place. What was edited meanwhile stays unsaved.
     pub fn finish_save(&mut self, mut saving: Saving) -> Result<(), String> {
@@ -1948,12 +2212,14 @@ impl Document {
         if saving.doc != self.engine.handle() || saving.path != self.path {
             return Err(format!("{} was not saved: another file is open in its place", saving.path.display()));
         }
-        if self.saved_stamp() != Some(saving.expected) || self.engine.saved_revision()? != saving.based {
+        if self.saved_stamp() != saving.known || self.engine.saved_revision()? != saving.based {
             // Saved again or replaced as a whole meanwhile, by an agent or on the way to closing it.
             return if self.dirty() { Err(format!("{} was saved again or replaced meanwhile. Save once more for the last changes", saving.path.display())) } else { Ok(()) };
         }
         let staged = saving.staged.take().ok_or("The file was not written")?;
-        let stamp = staged.place(&saving.path, Some(saving.expected)).map_err(|e| format!("Saving {}: {e}", saving.path.display()))?;
+        let expected = replaceable(&saving.path, saving.known)?;
+        let stamp = staged.place(&saving.path, Some(expected)).map_err(|e| format!("Saving {}: {e}", saving.path.display()))?;
+        held::wrote(stamp, saving.digest);
         self.engine.mark_saved_at(saving.revision)?;
         agents::saved(self.engine.handle(), &saving.path, stamp);
         self.stamp = stamp;
@@ -1966,7 +2232,32 @@ impl Document {
         self.follow_name();
         self.save_as(&self.path.clone())
     }
+    /// Saves over the file whatever it holds now, or where it was when it is gone: the person was told that someone
+    /// else wrote it, and chose this. As atomic as any save, and a protected file is still refused.
+    pub fn save_force(&mut self) -> Result<(), String> {
+        let _turn = agents::person();
+        self.follow_name();
+        self.save_to(&self.path.clone(), true)
+    }
+    /// Does what the person chose about a file that someone else wrote.
+    pub fn resolve_conflict(&mut self, how: ConflictResolution) -> Result<Resolved, String> {
+        Ok(match how {
+            ConflictResolution::Overwrite => {
+                self.save_force()?;
+                Resolved::Saved
+            }
+            ConflictResolution::Reload => Resolved::Reloaded(Box::new(Self::open(&self.place.path().clone())?)),
+            ConflictResolution::SaveCopy(path) => {
+                self.save_copy(&path)?;
+                Resolved::Copied(path)
+            }
+        })
+    }
     pub fn save_as(&mut self, path: &Path) -> Result<(), String> {
+        self.save_to(path, false)
+    }
+    /// `force`: also over what someone else wrote to its own file.
+    fn save_to(&mut self, path: &Path, force: bool) -> Result<(), String> {
         let _turn = self.turn()?;
         if self.path.extension() != path.extension() {
             return Err("Save As requires the original KiCad file type".into());
@@ -1974,15 +2265,12 @@ impl Document {
         let same_file = path == self.path || fs::canonicalize(path).is_ok_and(|p| {
             fs::canonicalize(&self.path).is_ok_and(|original| p == original)
         });
-        let expected = if same_file {
-            Some(self.saved_stamp().ok_or("Cannot verify the original file. Use Save As.")?)
-        } else {
-            None
-        };
+        let expected = if same_file && !force { Some(replaceable(path, self.saved_stamp())?) } else { None };
         // An agent may hold a chart. That must not keep the rest from being saved.
         let _ = self.mutate(Actor::Person, Step::Edit, |engine, id| engine.write_charts(id));
         let text = self.text()?;
         let stamp = self.write_with_structure(path, text.as_bytes(), expected, same_file, false)?;
+        held::wrote(stamp, held::digest(text.as_bytes()));
         self.engine.mark_saved()?;
         agents::saved(self.engine.handle(), path, stamp);
         self.stamp = stamp;

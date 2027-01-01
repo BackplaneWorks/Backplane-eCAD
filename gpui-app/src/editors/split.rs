@@ -392,6 +392,8 @@ pub struct Group {
     pub notes: Cell<bool>,
     /// Current `SetChrome` visibility, inherited by newly added guests.
     pub chrome: Cell<crate::nng::chrome::Chrome>,
+    /// The revision of each open board, by the engine's number, that the copper of its zones is of. `None`: never poured.
+    pub(super) poured: RefCell<std::collections::HashMap<u64, Option<u64>>>,
     /// Reserved-key forwarder for guests (`GerbView`, etc.).
     pub keys: RefCell<Option<crate::nng::events::KeyForwarder>>,
     /// Hidden `GerbView`s created by `OpenGerbers{show: false}` or parked by `HideFrame(7)`.
@@ -406,7 +408,8 @@ pub struct Group {
     home: Cell<Option<AnyWindowHandle>>,
     /// Further windows of the system, each with panes of its own.
     windows: RefCell<Vec<Rc<Apart>>>,
-    /// Editors that a host draws in windows of its own. They are in no layout, and their windows are not closed here.
+    /// Editors that a host draws, each in a window of its own or elsewhere in the main pane's. They are in no layout,
+    /// and their windows are not closed here.
     hosted: RefCell<Vec<(Entity<KicadBloodPane>, AnyWindowHandle)>>,
     /// Those of them that are being taken back.
     pub(super) docking: RefCell<std::collections::HashSet<EntityId>>,
@@ -494,6 +497,7 @@ impl Group {
             sheets: Cell::new(0),
             notes: Cell::new(false),
             chrome: Cell::new(crate::nng::chrome::Chrome::default()),
+            poured: RefCell::default(),
             keys: RefCell::new(None),
             parked_gerbviews: RefCell::new(Vec::new()),
             parked_em_sims: RefCell::new(Vec::new()),
@@ -634,7 +638,7 @@ impl Group {
             None => self.is_cut() && !self.is_hosted(id),
         }
     }
-    /// An editor that the host draws in this window.
+    /// An editor that the host draws in this window, which may be the main pane's own.
     pub(super) fn put_hosted(self: &Rc<Self>, pane: Entity<KicadBloodPane>, window: AnyWindowHandle, cx: &mut App) {
         self.join(&Leaf::Editor(pane.clone()), cx);
         self.active.set(pane.entity_id());
@@ -651,7 +655,7 @@ impl Group {
         cx.notify(self.main.entity_id());
         Some(pane)
     }
-    /// The editors in windows of the host.
+    /// The editors that the host draws itself.
     pub fn hosted(&self) -> Vec<Entity<KicadBloodPane>> {
         self.hosted.borrow().iter().map(|(p, _)| p.clone()).collect()
     }

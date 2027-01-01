@@ -33,7 +33,7 @@ use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::nng::progress::{self, Job};
 use crate::theme::Theme;
-use crate::ui::{self, EditorMode, ToolKind, UiAction, UiCallback, UiState};
+use crate::ui::{self, ChromeMode, EditorMode, ToolKind, UiAction, UiCallback, UiState};
 use crate::viewer3d;
 use gpui::{prelude::*, *};
 use serde_json::{Value, json};
@@ -273,6 +273,39 @@ pub struct Options {
     pub socket: Option<PathBuf>,
     /// Print each startup timing to stderr as a JSON line.
     pub timings: bool,
+}
+
+/// The person wants another page than the one that the host keeps the pane on (`KicadBloodPane::lock_page`). The host
+/// shows its own view of that page, or lets the pane go there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageWanted(pub EditorMode);
+impl EventEmitter<PageWanted> for KicadBloodPane {}
+
+/// The page to show when `to` is asked for, and the one to tell the host of when that is another.
+fn page_for(locked: Option<EditorMode>, to: EditorMode) -> (EditorMode, Option<EditorMode>) {
+    match locked {
+        Some(kept) if kept != to => (kept, Some(to)),
+        _ => (to, None),
+    }
+}
+
+/// Which of its own bars and panels a pane draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bars {
+    tabs: bool,
+    top: bool,
+    crumbs: bool,
+    rail: bool,
+    /// Hierarchy, layers, properties, filter, checks, nets and plan: those that `UiState` or the outline tells of.
+    panels: bool,
+    status: bool,
+}
+impl Bars {
+    /// `own_window`: in a further window that the editor opened itself, where the host draws nothing.
+    fn of(mode: ChromeMode, own_window: bool, asked: crate::nng::chrome::Chrome) -> Self {
+        let own = mode == ChromeMode::Standalone || own_window;
+        Self { tabs: own, top: own && asked.top_toolbar, crumbs: own, rail: own && asked.side_toolbars, panels: own, status: own && asked.status_bar }
+    }
 }
 
 /// What stands out: items by id, and nets by `canvas::net_key`.
@@ -1174,6 +1207,22 @@ impl Sheet {
         self.tools.choose(&ids);
         self.children = children;
         Ok(())
+    }
+    /// The footprints, or the symbols but for those of power, by reference.
+    fn outline_parts(&mut self, board: bool) -> Vec<ui::OutlinePart> {
+        let ids: std::collections::BTreeSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
+        let kind = if board { "footprint" } else { "symbol" };
+        let mut parts: Vec<_> = ids.into_iter().filter_map(|id| {
+            let fields = self.doc.kind(id).is_ok_and(|k| k.0 == kind).then(|| self.doc.properties_now(id, false).ok()).flatten()?;
+            let field = |key: &str| fields.iter().find(|f| f.0 == key).map(|f| f.1.clone());
+            let reference = field("Reference").unwrap_or_default();
+            let back = board.then(|| self.doc.looks(id).ok()).flatten().map(|l| l.1);
+            let layer = back.map(|back| if back { "B.Cu" } else { "F.Cu" }.to_owned());
+            let part = ui::OutlinePart { id, value: field("Value").unwrap_or_default(), layer, reference };
+            (board || !part.reference.starts_with('#')).then_some(part)
+        }).collect();
+        parts.sort_by_cached_key(|p| (super::library::natural(&p.reference), p.id));
+        parts
     }
     /// The same items by UUID, which outlive this session; null for one that has none.
     fn uuids(&self, ids: &[u64]) -> Vec<Option<String>> {
@@ -2617,6 +2666,13 @@ pub struct KicadBloodPane {
     compact_tree: bool,
     compact_inspector: bool,
     chrome: crate::nng::chrome::Chrome,
+    chrome_mode: ChromeMode,
+    /// The host keeps the pane on this page.
+    page_lock: Option<EditorMode>,
+    /// See `StudioState::zone_stale`.
+    zone_stale: bool,
+    /// The parts of the document on screen for the host's outline, and what they were read from.
+    outlined: Option<((EditorMode, u64, u64, String), Rc<Vec<ui::OutlinePart>>)>,
     /// The side panels that the person opened.
     own_sides: side_panels::Sides,
     /// Multi-sheet schematic hierarchy navigation state.
@@ -2879,6 +2935,13 @@ impl KicadBloodPane {
         let early = options.path.clone().map(|p| Preload::start(p, None));
         Self::preloaded(options, early, window, cx)
     }
+    /// The same for a host that draws the bars and panels itself (`ChromeMode::Host`). `Options` has no field for this,
+    /// as programs write it out whole.
+    pub fn with_chrome(options: Options, chrome: ChromeMode, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut pane = Self::new(options, window, cx);
+        pane.chrome_mode = chrome;
+        pane
+    }
     /// The person is in the pane whose drawing has the keyboard. A window tells only of its own.
     fn watch_focus(focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
         cx.on_focus_in(focus, window, |this, _, cx| {
@@ -3017,6 +3080,10 @@ impl KicadBloodPane {
             compact_tree: false,
             compact_inspector: false,
             chrome: crate::nng::chrome::Chrome::default(),
+            chrome_mode: ChromeMode::default(),
+            page_lock: None,
+            zone_stale: false,
+            outlined: None,
             own_sides: Default::default(),
             hierarchy: HierarchyNavState::default(),
             apart: (None, vec![]),
@@ -3575,7 +3642,10 @@ impl KicadBloodPane {
                         Err(e) => errors.push(e),
                     }
                 }
-                if let Some(mode) = last {
+                // A project brings its schematic and its board: a pane that is kept on one shows that.
+                let whole = path.extension().is_some_and(|e| e == "kicad_pro");
+                let kept = this.page_lock.filter(|m| whole && this.sheets.contains_key(m));
+                if let Some(mode) = last.map(|m| kept.unwrap_or(m)) {
                     let project = path.with_extension("kicad_pro");
                     if project.is_file() && this.project.read(cx).project().is_none_or(|p| p.file != project) {
                         this.project.update(cx, |p, cx| p.load(project, cx));
@@ -3625,6 +3695,16 @@ impl KicadBloodPane {
     }
 
     fn enter(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
+        let (mode, elsewhere) = page_for(self.page_lock, mode);
+        if let Some(wanted) = elsewhere {
+            // A pane that the host gives back only brings its file.
+            if self.group.docking.borrow().is_empty() {
+                cx.emit(PageWanted(wanted));
+            }
+            if mode == self.mode() {
+                return;
+            }
+        }
         self.prompt = None;
         let back = self.put_sizes_back();
         self.say(back);
@@ -5407,6 +5487,18 @@ impl KicadBloodPane {
             status.active_layer = sheet.tools.layer.clone();
             sheet.scene.active_layer = sheet.layers.iter().find(|l| l.name == sheet.tools.layer).map(|l| l.id);
         }
+        if mode == EditorMode::Pcb && self.chrome_mode == ChromeMode::Host && turn.is_some() {
+            let (id, now) = (sheet.doc.handle(), sheet.doc.revision());
+            let known = self.group.poured.borrow().get(&id).copied();
+            let poured = known.unwrap_or_else(|| {
+                // First seen: the copper in the file is taken to be of this board, where there is any.
+                let bare = sheet.doc.zones().is_ok_and(|all| all.iter().any(|z| !z.rule && !z.filled));
+                let at = (!bare).then_some(now);
+                self.group.poured.borrow_mut().insert(id, at);
+                at
+            });
+            self.zone_stale = poured != Some(now) && sheet.scene.classes.iter().any(|c| c & canvas::class::ZONES != 0);
+        }
         sheet.view.tool_active = !matches!(sheet.tools.mode(), Mode::Select) || sheet.sketch.is_some();
         status.cursor_mm = sheet.view.display_cursor().unwrap_or(status.cursor_mm);
         status.origin_mm = sheet.view.origin;
@@ -5790,6 +5882,8 @@ impl KicadBloodPane {
                 }
                 let ruled = filled.as_ref().is_ok_and(|f| f.ruled);
                 let overlap_warning = filled.as_ref().ok().and_then(|f| f.warning.clone());
+                let of_board = |this: &Self| this.sheets.get(&EditorMode::Pcb).map(|s| (s.doc.handle(), s.doc.revision()));
+                let current = of_board(this).is_some_and(|(id, now)| this.group.poured.borrow().get(&id) == Some(&Some(now)));
                 // The engine pours to the end. What was cancelled meanwhile is not used.
                 let job = this.fill_job.take();
                 let result = if job.as_ref().is_none_or(Job::keep) { filled } else { Err("Filling the zones was cancelled".into()) }.and_then(|filled| {
@@ -5819,6 +5913,10 @@ impl KicadBloodPane {
                     return this.fill_zones_scoped(actor, reply, only, after, tries + 1, cx);
                 }
                 this.filling = false;
+                // Some zones of a board whose others were out of date leave those so.
+                if result.is_ok() && (!scoped || current) && let Some((id, now)) = of_board(this) {
+                    this.group.poured.borrow_mut().insert(id, Some(now));
+                }
                 let told = after.as_ref().and_then(|a| a.around.clone());
                 // New stitching vias are in other zones now. These are poured in the same step.
                 if let Some(sheet) = this.sheets.get_mut(&EditorMode::Pcb).filter(|_| result.is_ok() && told.is_none()) {
@@ -8018,12 +8116,10 @@ impl KicadBloodPane {
         if path.exists() && path != sheet.doc.path() {
             return Err(format!("{} exists, and Save As does not replace files. Choose another name", path.display()));
         }
-        let plan = sheet.doc.path().with_extension("kicad_plan");
+        let old = sheet.doc.path().to_owned();
         sheet.doc.save_as(&path)?;
-        let beside = path.with_extension("kicad_plan");
-        if mode == EditorMode::Pcb && plan.is_file() && !beside.exists() {
-            std::fs::copy(&plan, &beside).map_err(|e| format!("Saved, but not its routing plan: {e}"))?;
-        }
+        super::recovery::copy_companions(&old, &path)
+            .map_err(|e| format!("Saved, but not all that belongs to it: {e}"))?;
         if mode == self.mode() {
             self.ui.toolbar.project_title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         }
@@ -8164,8 +8260,9 @@ impl KicadBloodPane {
         }
         let k = &event.keystroke;
         let m = k.modifiers;
-        let cmd = if cfg!(target_os = "macos") { m.platform } else { m.control };
-        let typed = k.key_char.clone().filter(|c| !cmd && !m.alt && !c.chars().any(char::is_control));
+        let cmd = keymap::primary(m);
+        let foreign = keymap::foreign(m);
+        let typed = keymap::typed(k);
         cx.stop_propagation();
         cx.notify();
         if self.comment_menu.take().is_some() {
@@ -8367,16 +8464,17 @@ impl KicadBloodPane {
             && cmd && !m.shift && !m.alt && k.key == "n" {
             return self.new_footprint(cx);
         }
-        if !m.alt && self.turn_key(&k.key, cmd, m.shift, typed.as_deref()) {
+        if !foreign && !m.alt && self.turn_key(&k.key, cmd, m.shift, typed.as_deref()) {
             return;
         }
-        if !m.alt && self.plan_key(&k.key, cmd, m.shift, cx) {
+        if !foreign && !m.alt && self.plan_key(&k.key, cmd, m.shift, cx) {
             return;
         }
         let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
         // The other pages have keys of their own.
         let drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
-        let mut command = keymap::command(kind, &k.key, cmd, m.shift, m.alt);
+        let busy = self.sheet().is_ok_and(|s| s.tools.busy() || *s.tools.mode() != Mode::Select);
+        let mut command = keymap::pressed(kind, k, busy);
         if kind == Kind::Pcb && self.sheet().is_ok_and(|s| s.tools.routing()) {
             // These mean something else while a track is drawn.
             command = command.map(|c| match c {
@@ -10885,7 +10983,7 @@ impl KicadBloodPane {
                 if self.mode() != mode {
                     self.enter(mode, cx);
                 }
-                if let Ok(sheet) = self.sheet() {
+                if let Some(sheet) = self.sheets.get_mut(&mode) {
                     let scale = sheet.view.px_per_mm().max(20.);
                     sheet.view.set_camera([x_mm, y_mm], scale);
                 }
@@ -15467,7 +15565,10 @@ impl KicadBloodPane {
         if let Some(form) = self.importing.as_ref().map(|f| f.focus_handle(cx)).filter(|f| !f.contains_focused(window, cx)) {
             form.focus(window);
         }
-        if !overlay && std::mem::take(&mut self.refocus) && !self.keep_focus {
+        // In a host's window a pane beside this one may have the keyboard by the time that a file is open here.
+        let taken = self.refocus && self.chrome_mode == ChromeMode::Host && self.group.active.get() != self.id()
+            && self.other_panes().iter().any(|p| p.read(cx).focus.contains_focused(window, cx));
+        if !overlay && std::mem::take(&mut self.refocus) && !self.keep_focus && !taken {
             match (self.mode(), self.libraries.get(&self.mode())) {
                 (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
                 (EditorMode::Viewer3D, _) => {
@@ -15507,8 +15608,8 @@ impl KicadBloodPane {
         let cb: UiCallback = Rc::new(move |action, window, cx| {
             let _ = weak.update(cx, |this, cx| this.act(action, window, cx));
         });
-        let tab_row = self.tab_row(cx);
-        let tab_row_hidden = self.tab_count() == 0 && !self.in_split();
+        let bars = Bars::of(self.chrome_mode, self.group.is_apart(self.id()), self.chrome);
+        let tab_row = (bars.tabs && (self.tab_count() > 0 || self.in_split())).then(|| self.tab_row(cx));
         let net_tree = (self.navigator.open && self.mode() == EditorMode::Schematic).then(|| self.net_tree_panel(cx));
         let op_badges = self.op_overlay_badges();
         let theme = self.theme;
@@ -15756,15 +15857,17 @@ impl KicadBloodPane {
         }
         middle = middle.child(top);
         let editing = matches!(mode, EditorMode::Schematic | EditorMode::Pcb);
+        let panels = editing && bars.panels;
         // Measure the host allocation, not the enclosing desktop window.
         // Compact panels float above the drawing without changing its camera.
         let width = self.pane_width.get();
         let schematic = mode == EditorMode::Schematic;
-        let side_panels::Sides { tree: dock_tree, inspector: dock_inspector } = self.docked_sides(schematic, editing);
-        if dock_tree || !schematic {
+        let side_panels::Sides { tree: dock_tree, inspector: dock_inspector } =
+            if bars.panels { self.docked_sides(schematic, editing) } else { Default::default() };
+        if dock_tree || !schematic || !panels {
             self.compact_tree = false;
         }
-        if dock_inspector || !editing {
+        if dock_inspector || !panels {
             self.compact_inspector = false;
         }
         let pane_width = self.pane_width.clone();
@@ -15775,17 +15878,17 @@ impl KicadBloodPane {
             }
         }, |_, _, _, _| {}).absolute().size_full();
         let mut side = div().flex().flex_col().h_full().overflow_hidden();
-        if editing && self.ui.show_layers {
+        if panels && self.ui.show_layers {
             side = side.child(ui::layers_panel::render_layers_panel(&self.ui.layers, theme, &cb));
         }
-        if editing && self.ui.show_properties {
+        if panels && self.ui.show_properties {
             side = side.child(ui::properties_panel::render_properties_panel(&self.ui.properties, unit, theme, &cb));
         }
-        if editing && self.ui.show_selection_filter {
+        if panels && self.ui.show_selection_filter {
             side =
                 side.child(ui::selection_filter::render_selection_filter(&self.ui.selection_filter, mode, theme, &cb));
         }
-        if editing && !dock_inspector {
+        if panels && !dock_inspector {
             let button = ui::icons::icon_button("compact-inspector", ui::icons::Icon::PanelRight,
                 "Layers and properties", "", self.compact_inspector, theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -15863,9 +15966,9 @@ impl KicadBloodPane {
                     cx.notify();
                 }
             }))
-            .when(!tab_row_hidden, |d| d.child(tab_row))
-            .when(self.chrome.top_toolbar, |d| d.child(ui::toolbar::top_bar(&self.ui.toolbar, theme, &cb, width)))
-            .when(mode == EditorMode::Schematic, |d| {
+            .children(tab_row)
+            .when(bars.top, |d| d.child(ui::toolbar::top_bar(&self.ui.toolbar, theme, &cb, width)))
+            .when(mode == EditorMode::Schematic && bars.crumbs, |d| {
                 d.child(schematic_hierarchy::breadcrumb_bar(&self.hierarchy, theme, &cb_hier, width))
             })
             .child(
@@ -15875,7 +15978,7 @@ impl KicadBloodPane {
                     .min_h_0()
                     .relative()
                     .child(measure_width)
-                    .when(editing && self.chrome.side_toolbars, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
+                    .when(editing && bars.rail, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
                     .when(dock_tree, |d| {
                         d.child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier))
                     })
@@ -15887,24 +15990,24 @@ impl KicadBloodPane {
                         d.child(side.when(!dock_inspector, |s| s.absolute().top_0().right_0().bottom(px(44.)).h_auto().occlude().bg(theme.panel())))
                     })
                     .when(self.compact_tree, |d| {
-                        d.child(div().absolute().left(px(if editing && self.chrome.side_toolbars { 44. } else { 0. })).top_0().h_full().occlude()
+                        d.child(div().absolute().left(px(if editing && bars.rail { 44. } else { 0. })).top_0().h_full().occlude()
                             .child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier)))
                     }),
             )
-            .when(editing && self.ui.show_erc_drc, |d| {
+            .when(panels && self.ui.show_erc_drc, |d| {
                 d.child(ui::erc_drc_panel::render_erc_drc_panel(&self.ui.erc_drc, unit, theme, &cb))
             })
-            .when(mode == EditorMode::Pcb && self.ui.nets.is_open, |d| {
+            .when(panels && mode == EditorMode::Pcb && self.ui.nets.is_open, |d| {
                 let lit = self.ui.layers.highlighted_net.as_deref();
                 d.child(ui::net_inspector::render_net_inspector(&self.ui.nets, lit, unit, theme, &cb))
             })
             .children(net_tree)
-            .when(mode == EditorMode::Pcb && self.ui.plan.is_open, |d| {
+            .when(panels && mode == EditorMode::Pcb && self.ui.plan.is_open, |d| {
                 d.child(ui::plan_panel::render_plan_panel(&self.ui.plan, theme, &cb))
             })
             .when_some(self.version_control.as_ref(), |d, p| d.child(version_control::render(p, theme, cx)))
             .children(search)
-            .when(self.chrome.status_bar, |d| d.child(ui::status_bar::status_bar(&self.ui.status_bar, theme, &cb, width)))
+            .when(bars.status, |d| d.child(ui::status_bar::status_bar(&self.ui.status_bar, theme, &cb, width)))
             .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
             .when(self.symbol_browser.is_open, |d| {
                 d.child(symbol_browser::render_symbol_browser(&self.symbol_browser, self.footprint_views(theme, cx), theme, &cb_sym))
@@ -16097,7 +16200,8 @@ impl KicadBloodPane {
         cx.notify();
     }
 
-    fn handle_hierarchy_action(
+    /// What a click in the list of sheets or above the sheet does, also for a host that draws these itself.
+    pub fn handle_hierarchy_action(
         &mut self,
         action: HierarchyAction,
         window: &mut Window,
@@ -16982,6 +17086,138 @@ impl KicadBloodPane {
             "status_bar": chrome.status_bar,
         }));
     }
+
+    // For a host that draws the bars and panels itself
+
+    pub fn chrome_mode(&self) -> ChromeMode {
+        self.chrome_mode
+    }
+    /// For all panes of the group when asked of the main one, as `set_theme`. Views of other kinds of files and the
+    /// symbol and footprint editors keep their own bars: a host has no way to work those.
+    pub fn set_chrome_mode(&mut self, mode: ChromeMode, cx: &mut Context<Self>) {
+        self.chrome_mode = mode;
+        if self.group.main.entity_id() == self.id() {
+            let peers = self.other_panes();
+            cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.set_chrome_mode(mode, cx))));
+        }
+        self.sync();
+        cx.notify();
+    }
+    /// Keeps this pane, and no other, on one page: a tab of the host's is the board's or the schematic's. Whatever
+    /// wants another page, a key, a click or a command, emits `PageWanted`. `None` lets it go again.
+    pub fn lock_page(&mut self, page: Option<EditorMode>, cx: &mut Context<Self>) {
+        self.page_lock = page;
+        // One that is still being read comes up by itself.
+        if let Some(page) = page.filter(|p| *p != self.mode() && self.sheets.contains_key(p)) {
+            self.enter(page, cx);
+        }
+        cx.notify();
+    }
+    /// Everything that the editor's own bars and panels are drawn from.
+    pub fn ui_state(&self) -> &UiState {
+        &self.ui
+    }
+    pub fn studio_state(&self) -> ui::StudioState {
+        let (mode, bar, status, layers) = (self.mode(), &self.ui.toolbar, &self.ui.status_bar, &self.ui.layers);
+        // The 3D view is of the board.
+        let of = if mode == EditorMode::Viewer3D { EditorMode::Pcb } else { mode };
+        ui::StudioState {
+            mode,
+            locked: self.page_lock,
+            title: bar.project_title.clone(),
+            path: self.sheets.get(&of).map(|s| s.doc.path().to_owned()),
+            loading: self.loading.is_some(),
+            dirty: bar.dirty,
+            can_undo: bar.can_undo,
+            can_redo: bar.can_redo,
+            tool: bar.active_tool,
+            tool_hint: status.active_tool.clone(),
+            active_layer: layers.active_layer.clone(),
+            layers: layers.layers.clone(),
+            objects: layers.objects.clone(),
+            highlighted_net: layers.highlighted_net.clone(),
+            selection: self.ui.properties.selected.clone(),
+            properties: self.ui.properties.fields.clone(),
+            grid_mm: status.grid_mm,
+            grid_style: status.grid_style,
+            unit: status.unit(),
+            cursor_mm: status.cursor_mm,
+            origin_mm: status.origin_mm,
+            zoom_pct: status.zoom_pct,
+            unrouted: status.unrouted,
+            zone_stale: mode == EditorMode::Pcb && self.zone_stale,
+            zones_filling: self.filling,
+            checking: self.checking,
+            message: self.message.clone(),
+        }
+    }
+    /// The sheets and parts of what is on screen. The parts are read when the document has changed, which takes a
+    /// while on a large board, so a host asks this only while it shows them.
+    pub fn studio_outline(&mut self) -> ui::StudioOutline {
+        let mode = self.mode();
+        let active = self.hierarchy.active_path.clone();
+        let sheets = self.hierarchy.tree.iter().filter(|_| mode == EditorMode::Schematic).flat_map(|t| &t.nodes).map(|n| ui::OutlineSheet {
+            name: n.name.clone(),
+            page: n.page.clone(),
+            instance_path: n.instance_path.clone(),
+            file: n.file.clone(),
+            depth: n.depth,
+            active: n.instance_path == active,
+            missing: n.missing,
+        }).collect();
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return ui::StudioOutline { sheets, parts: Rc::default() } };
+        // The same file has other references in another use of it.
+        let of = (mode, sheet.doc.handle(), sheet.doc.revision(), active);
+        let known = self.outlined.as_ref().filter(|(was, _)| *was == of).map(|o| o.1.clone());
+        let parts = match known {
+            Some(parts) => parts,
+            // The engine is at an agent's request, which drawing does not wait for: the last list, if of this document.
+            None if sheet.doc.turn_now().is_none() => {
+                self.outlined.as_ref().filter(|(was, _)| (was.0, was.1) == (of.0, of.1)).map(|o| o.1.clone()).unwrap_or_default()
+            }
+            None => {
+                let parts = Rc::new(sheet.outline_parts(mode == EditorMode::Pcb));
+                self.outlined = Some((of, parts.clone()));
+                parts
+            }
+        };
+        ui::StudioOutline { sheets, parts }
+    }
+    /// Selects an item and brings it into view, as a click on a part in an outline does.
+    pub fn show_item(&mut self, id: u64, cx: &mut Context<Self>) {
+        let shown = self.sheet().and_then(|s| {
+            if s.tools.busy() {
+                return Err("Finish or cancel the drawing first".into());
+            }
+            s.go_to(vec![Address::Id(id)])
+        });
+        self.say(shown);
+        self.sync();
+        cx.notify();
+    }
+    /// Does what a click in the editor's own bars and panels does. Commands without an action of their own go by
+    /// `UiAction::ExecuteCommand` with their name in the command palette, or by `run`. The keyboard goes to the drawing.
+    pub fn dispatch(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.act(action, window, cx);
+    }
+    /// Files of the design were written by another program, such as an agent's tool. Every pane compares what it has
+    /// with the disk at its next look, within a second and a half: a file without unsaved changes is read again where
+    /// it is, with its view, selection and layers. About one with changes the person is asked.
+    pub fn check_external_writes(&mut self, cx: &mut Context<Self>) {
+        self.files_written(cx);
+    }
+    /// Forces a save of the current document over an external disk modification after explicit user confirmation.
+    pub fn save_overwrite(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.settle_saves()?;
+        let mode = self.mode();
+        let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+        let _turn = sheet.doc.turn()?;
+        sheet.doc.resolve_conflict(crate::engine::ConflictResolution::Overwrite)?;
+        self.sync();
+        cx.notify();
+        Ok(())
+    }
+
     fn open_board_setup(&mut self) {
         let opened = match self.sheets.get(&EditorMode::Pcb) {
             Some(board) => BoardSetup::open(&board.doc, self.ui.status_bar.unit()),
@@ -17684,6 +17920,31 @@ mod tests {
     use crate::canvas::{Item, Shape};
     // gpui exports a `test` macro of its own.
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_host_draws_the_bars_only_where_it_is_asked_to() {
+        use crate::nng::chrome::Chrome;
+        let all = Bars { tabs: true, top: true, crumbs: true, rail: true, panels: true, status: true };
+        let none = Bars { tabs: false, top: false, crumbs: false, rail: false, panels: false, status: false };
+        assert_eq!(ChromeMode::default(), ChromeMode::Standalone);
+        assert_eq!(Bars::of(ChromeMode::default(), false, Chrome::default()), all);
+        assert_eq!(Bars::of(ChromeMode::Host, false, Chrome::default()), none);
+        // The editor's own further windows have no host around them.
+        assert_eq!(Bars::of(ChromeMode::Host, true, Chrome::default()), all);
+        // What is hidden over the socket stays so, and is not the same as having a host.
+        let asked = Chrome { top_toolbar: false, status_bar: false, ..Chrome::default() };
+        assert_eq!(Bars::of(ChromeMode::Standalone, false, asked), Bars { top: false, status: false, ..all });
+        assert_eq!(Bars::of(ChromeMode::Host, false, asked), none);
+    }
+
+    #[test]
+    fn a_kept_pane_stays_on_its_page_and_tells_what_was_wanted() {
+        use EditorMode::{Pcb, Schematic, Viewer3D};
+        assert_eq!(page_for(None, Schematic), (Schematic, None));
+        assert_eq!(page_for(Some(Pcb), Pcb), (Pcb, None));
+        assert_eq!(page_for(Some(Pcb), Schematic), (Pcb, Some(Schematic)));
+        assert_eq!(page_for(Some(Schematic), Viewer3D), (Schematic, Some(Viewer3D)));
+    }
 
     #[test]
     fn a_new_name_gets_the_ending_of_the_document() {

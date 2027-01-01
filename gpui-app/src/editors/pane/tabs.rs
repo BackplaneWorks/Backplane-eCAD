@@ -968,7 +968,7 @@ impl KicadBloodPane {
     pub(super) fn new_pane(&self, wanted: Wanted, cx: &App) -> impl FnOnce(&mut Window, &mut App, &dyn Fn(Entity<Self>, &mut Window, &mut App)) -> Entity<Self> + 'static {
         let options = Options { started: Instant::now(), path: None, socket: None, timings: false };
         let (group, events) = (self.group.clone(), self.events.beside());
-        let (theme, chrome, project) = (self.theme, self.chrome, self.project.read(cx).project().map(|p| p.file.clone()));
+        let (theme, chrome, chrome_mode, project) = (self.theme, self.chrome, self.chrome_mode, self.project.read(cx).project().map(|p| p.file.clone()));
         let (status, kept_grids) = (self.ui.status_bar.clone(), self.kept_grids);
         let tree = wanted.instance.as_ref().and_then(|at| {
             self.hierarchy.trees().find(|t| t.find_by_file(&wanted.path).iter().any(|n| n.instance_path == *at)).cloned()
@@ -984,6 +984,7 @@ impl KicadBloodPane {
         pane.update(cx, |pane, cx| {
             pane.set_theme(theme, cx);
             pane.set_chrome(chrome, cx);
+            pane.chrome_mode = chrome_mode;
             pane.ui.status_bar.units_as(&status);
             pane.ui.status_bar.grid_style = status.grid_style;
             pane.ui.status_bar.grids_as(&status);
@@ -1007,11 +1008,13 @@ impl KicadBloodPane {
         self.group.has_beside(self.id())
     }
 
-    // Windows of their own
+    // Drawn by the host
 
-    /// The schematic or the board in a pane that the host draws in `window`, one of its own. It shares its documents,
-    /// with undo and what is not saved, with this pane, and each shows what the other points at. The host asks this of
-    /// the pane it made, and gives the new one to `dock` when the window closes or the pane emits `Leaves`.
+    /// The schematic or the board in a pane that the host draws in `window`: one of its own, or another place of the
+    /// window that this pane is in. It shares its documents, with undo and what is not saved, with this pane, and each
+    /// shows what the other points at. The host asks this of the pane it made, and gives the new one to `dock` when
+    /// its window or tab closes or the pane emits `Leaves`. Bars and panels are as in this pane (`ChromeMode`). The
+    /// host keeps this pane also while only the other is on screen: it answers for both, as on the socket.
     pub fn open_apart(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Result<Entity<Self>, String> {
         let mode = editor_for(&path)?;
         if !matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
@@ -1105,7 +1108,8 @@ impl KicadBloodPane {
         }
         self.activate_schematic_sync(path, instance)?;
         self.enter(mode, cx);
-        self.sheet()?.come_back(left);
+        // Not `sheet()`: a pane that is kept on its board only has it open.
+        self.sheets.get_mut(&mode).ok_or("No schematic is open")?.come_back(left);
         cx.notify();
         Ok(())
     }
@@ -1747,6 +1751,126 @@ mod tests {
                 until(cx, "it is beside the first", &host, &|p| p.group.hosted().is_empty() && p.group.is_split()).await;
                 assert!(host.update(cx, |p, cx| p.unsaved(cx)).unwrap().contains(&at("sub.kicad_sch")));
                 assert!(second.update(cx, |p, _| p.in_split()).unwrap());
+                ended.set(true);
+                cx.update(|cx| cx.quit()).unwrap();
+            }).detach();
+        });
+        assert!(done.get(), "the check did not finish");
+    }
+
+    /// A host with bars of its own draws the board and the schematic beside each other in one window: neither draws
+    /// any, each stays on its page, and what the host shows and asks goes through the pane.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn a_host_draws_the_bars_around_two_editors_in_one_window() {
+        use crate::ui::{ChromeMode, ToolKind, UiAction};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        two_window_project(&dir);
+        // With a zone that was never poured.
+        let board = std::fs::read_to_string(dir.join("top.kicad_pcb")).unwrap();
+        let zone = r#"(zone (net 2) (net_name "GND") (layer "F.Cu") (uuid "72000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads (clearance 0.5)) (min_thickness 0.25) (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 2 2) (xy 58 2) (xy 58 38) (xy 2 38)))) )"#;
+        std::fs::write(dir.join("top.kicad_pcb"), format!("{} {zone}", board.trim_end().strip_suffix(')').unwrap())).unwrap();
+        let done = Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            let at = move |f: &str| dir.join(f);
+            struct Beside(Vec<Entity<KicadBloodPane>>);
+            impl Render for Beside {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div().size_full().flex().children(self.0.iter().map(|p| div().w(gpui::relative(0.5)).h_full().child(p.clone())))
+                }
+            }
+            let mut made = None;
+            let window = cx.open_window(WindowOptions::default(), |window, cx| {
+                let options = Options { started: Instant::now(), path: Some(at("top.kicad_pcb")), socket: None, timings: false };
+                let host = cx.new(|cx| KicadBloodPane::with_chrome(options, ChromeMode::Host, window, cx));
+                host.update(cx, |p, cx| p.lock_page(Some(EditorMode::Pcb), cx));
+                let second = host.update(cx, |p, cx| p.open_apart(at("top.kicad_sch"), window, cx)).unwrap();
+                second.update(cx, |p, cx| p.lock_page(Some(EditorMode::Schematic), cx));
+                made = Some((host.clone(), second.clone()));
+                cx.new(|_| Beside(vec![host, second]))
+            }).unwrap();
+            let (host, second) = made.unwrap();
+            let wanted = Rc::new(std::cell::RefCell::new(vec![]));
+            let heard = wanted.clone();
+            cx.subscribe(&host, move |_, e: &crate::editors::pane::PageWanted, _| heard.borrow_mut().push(e.0)).detach();
+            cx.spawn(async move |cx| {
+                let until = async |cx: &mut gpui::AsyncApp, what: &str, of: &Entity<KicadBloodPane>, ready: &dyn Fn(&mut KicadBloodPane) -> bool| {
+                    for _ in 0..200 {
+                        cx.background_executor().timer(Duration::from_millis(25)).await;
+                        if of.update(cx, |p, _| ready(p)).unwrap() { return }
+                    }
+                    panic!("{what}: {:?}", of.update(cx, |p, _| p.message.clone()));
+                };
+                until(cx, "the board opens", &host, &|p| p.sheets.contains_key(&EditorMode::Pcb)).await;
+                until(cx, "the schematic opens", &second, &|p| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).await;
+                let modes = |cx: &mut gpui::AsyncApp| [&host, &second].map(|p| p.update(cx, |p, _| (p.mode(), p.chrome_mode())).unwrap());
+                assert_eq!(modes(cx), [(EditorMode::Pcb, ChromeMode::Host), (EditorMode::Schematic, ChromeMode::Host)]);
+                assert!(!host.update(cx, |p, _| p.in_split() || p.group.is_apart(p.id())).unwrap());
+
+                // The drawing has the whole of each half, to the top and the bottom of the window.
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                let size = window.update(cx, |_, window, _| window.viewport_size()).unwrap();
+                for pane in [&host, &second] {
+                    let [w, h] = pane.update(cx, |p, _| p.sheet().unwrap().view.size_px().unwrap()).unwrap();
+                    let [width, height] = [f64::from(f32::from(size.width)) / 2., f64::from(f32::from(size.height))];
+                    assert!((w - width).abs() < 2. && (h - height).abs() < 2., "{w} x {h} of {width} x {height}");
+                }
+
+                // What the host shows.
+                let state = host.update(cx, |p, _| p.studio_state()).unwrap();
+                assert!(!state.layers.is_empty() && !state.dirty && state.zone_stale && state.path == Some(at("top.kicad_pcb")), "{state:?}");
+                let outline = second.update(cx, |p, _| p.studio_outline()).unwrap();
+                assert_eq!(outline.sheets.iter().map(|s| (s.depth, s.active)).collect::<Vec<_>>(), [(0, true), (1, false)]);
+                assert_eq!(outline.parts.iter().map(|p| (&*p.reference, &*p.value)).collect::<Vec<_>>(), [("R1", "10k")]);
+                let again = second.update(cx, |p, _| p.studio_outline()).unwrap();
+                assert!(Rc::ptr_eq(&outline.parts, &again.parts), "read again without a change");
+                let parts = host.update(cx, |p, _| p.studio_outline()).unwrap();
+                assert!(parts.sheets.is_empty() && parts.parts.iter().any(|p| p.reference == "R1" && p.layer.as_deref() == Some("F.Cu")), "{parts:?}");
+
+                // What it asks: a part of the outline, a tool, and another page, which the pane leaves to it.
+                second.update(cx, |p, cx| p.show_item(outline.parts[0].id, cx)).unwrap();
+                until(cx, "the symbol is selected", &second, &|p| p.studio_state().selection.is_some()).await;
+                until(cx, "the board shows its footprint", &host, &|p| p.probe_from.is_some()).await;
+                window.update(cx, |_, window, cx| host.update(cx, |p, cx| {
+                    p.dispatch(UiAction::SelectTool(ToolKind::Measure), window, cx);
+                    p.dispatch(UiAction::SwitchMode(EditorMode::Schematic), window, cx);
+                    p.run(crate::editors::keymap::Command::Page(EditorMode::Viewer3D), window, cx);
+                })).unwrap();
+                until(cx, "the tool is in hand", &host, &|p| p.studio_state().tool == ToolKind::Measure).await;
+                assert_eq!(*wanted.borrow(), [EditorMode::Schematic, EditorMode::Viewer3D]);
+                assert_eq!(modes(cx).map(|m| m.0), [EditorMode::Pcb, EditorMode::Schematic]);
+
+                // The zone is out of date until it is poured, and again when that is undone.
+                let tool = |cx: &mut gpui::AsyncApp, tool| window.update(cx, |_, window, cx| host.update(cx, |p, cx| p.dispatch(UiAction::SelectTool(tool), window, cx))).unwrap();
+                tool(cx, ToolKind::Select);
+                tool(cx, ToolKind::FillZones);
+                until(cx, "the zone is poured", &host, &|p| { let s = p.studio_state(); !s.zones_filling && !s.zone_stale && s.dirty && s.can_undo }).await;
+                window.update(cx, |_, window, cx| host.update(cx, |p, cx| p.dispatch(UiAction::Undo, window, cx))).unwrap();
+                until(cx, "the zone is out of date", &host, &|p| p.studio_state().zone_stale).await;
+
+                // Another program writes the schematic.
+                let text = std::fs::read_to_string(at("top.kicad_sch")).unwrap();
+                std::fs::write(at("top.kicad_sch"), text.replace("\"10k\"", "\"22k\"")).unwrap();
+                host.update(cx, |p, cx| p.check_external_writes(cx)).unwrap();
+                until(cx, "the new value", &second, &|p| p.studio_outline().parts.iter().any(|p| p.value == "22k")).await;
+
+                // The bars come and go for both, and a schematic that is given back does not take the board's page.
+                host.update(cx, |p, cx| p.set_chrome_mode(ChromeMode::Standalone, cx)).unwrap();
+                until(cx, "both have bars", &second, &|p| p.chrome_mode() == ChromeMode::Standalone).await;
+                host.update(cx, |p, cx| p.set_chrome_mode(ChromeMode::Host, cx)).unwrap();
+                window.update(cx, |root, window, cx| {
+                    root.0.pop();
+                    KicadBloodPane::dock(&host, &second, window, cx);
+                    cx.notify();
+                }).unwrap();
+                drop(second);
+                until(cx, "the schematic is given back", &host, &|p| p.group.hosted().is_empty()).await;
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                assert_eq!(host.update(cx, |p, _| p.mode()).unwrap(), EditorMode::Pcb);
+                assert_eq!(wanted.borrow().len(), 2);
                 ended.set(true);
                 cx.update(|cx| cx.quit()).unwrap();
             }).detach();

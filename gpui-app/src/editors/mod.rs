@@ -29,6 +29,7 @@ pub mod pane;
 pub mod pcb_calculator;
 pub mod split;
 pub mod project;
+pub mod recovery;
 pub mod recut;
 pub mod rotation;
 pub mod schematic_dialogs;

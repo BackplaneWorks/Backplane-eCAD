@@ -14,6 +14,12 @@ pub mod review_focus;
 pub mod theme;
 pub mod ui;
 pub mod viewer3d;
+
+// What a program that embeds the editor needs.
+pub use editors::keymap::Command;
+pub use editors::pane::{KicadBloodPane, Options, PageWanted};
+pub use editors::schematic_hierarchy::HierarchyAction;
+pub use ui::{ChromeMode, EditorMode, OutlinePart, OutlineSheet, PanelId, StudioOutline, StudioState, ToolKind, UiAction, UiState};
 #[cfg(test)]
 mod window_test;
 #[cfg(test)]

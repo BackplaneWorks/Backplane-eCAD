@@ -3,6 +3,7 @@
 //! Ctrl+Shift+Z is redo in both editors, so a board's zone tool is on Shift+Z.
 //! Both editors also accept Backplane's comment shortcut when the host hasn't reserved it.
 use crate::ui::EditorMode;
+use gpui::{Keystroke, Modifiers};
 use super::pane::finish_route::Taking;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,8 +332,74 @@ impl Command {
     }
 }
 
-/// `key` is GPUI's lower-case key name; `cmd` is Ctrl, or Command on a Mac.
+const MAC: bool = cfg!(target_os = "macos");
+
+/// Whether the modifier of commands is held: Command on a Mac, else Ctrl.
+pub fn primary(m: Modifiers) -> bool {
+    primary_on(m, MAC)
+}
+fn primary_on(m: Modifiers, mac: bool) -> bool {
+    if mac { m.platform } else { m.control }
+}
+/// Whether a modifier is held that no command here has: Ctrl on a Mac, Super or the Windows key elsewhere.
+/// Such a key is never the key without it, so Ctrl+Z on a Mac is not Z.
+pub fn foreign(m: Modifiers) -> bool {
+    foreign_on(m, MAC)
+}
+fn foreign_on(m: Modifiers, mac: bool) -> bool {
+    if mac { m.control } else { m.platform }
+}
+
+/// What a key types into a field. On a Mac Option is how many keyboards type `{ } ~ | \ [ ] @`; elsewhere
+/// Alt with a key is a command, and AltGr does not count as Alt.
+pub fn typed(k: &Keystroke) -> Option<String> {
+    typed_on(k, MAC)
+}
+fn typed_on(k: &Keystroke, mac: bool) -> Option<String> {
+    let m = k.modifiers;
+    if primary_on(m, mac) || foreign_on(m, mac) && mac || m.alt && !mac {
+        return None;
+    }
+    k.key_char.clone().filter(|c| !c.is_empty() && !c.chars().any(char::is_control))
+}
+
+/// The command of a key as it was pressed. `busy`: a tool other than selecting is in hand, or has begun something,
+/// so that on a Mac its Delete key, which is `backspace`, takes back the last step and deletes nothing.
+pub fn pressed(kind: Kind, k: &Keystroke, busy: bool) -> Option<Command> {
+    pressed_on(kind, k, busy, MAC)
+}
+fn pressed_on(kind: Kind, k: &Keystroke, busy: bool, mac: bool) -> Option<Command> {
+    let m = k.modifiers;
+    if foreign_on(m, mac) {
+        // The system keeps Command+Tab for itself, and everything else there turns tabs with Ctrl.
+        return match (mac && !m.platform && !m.alt && k.key == "tab", m.shift) {
+            (true, false) => Some(Command::NextTab),
+            (true, true) => Some(Command::PreviousTab),
+            _ => None,
+        };
+    }
+    let cmd = primary_on(m, mac);
+    if mac && !busy && !cmd && !m.alt && k.key == "backspace" {
+        // As in KiCad, for keyboards whose only Delete key this is.
+        return match (m.shift, kind) {
+            (false, _) => Some(Command::Delete),
+            (true, Kind::Pcb) => Some(Command::DeleteFull),
+            (true, Kind::Schematic) => None,
+        };
+    }
+    command_on(kind, &k.key, cmd, m.shift, m.alt, mac).or_else(|| {
+        // A sign that this keyboard has behind Option.
+        let sign = k.key_char.as_deref().filter(|c| mac && m.alt && !cmd && c.len() == 1 && c.as_bytes()[0].is_ascii_punctuation())?;
+        command_on(kind, sign, false, m.shift, false, mac)
+    })
+}
+
+/// `key` is GPUI's lower-case key name; `cmd` is Ctrl, or Command on a Mac. For a key that was pressed see `pressed`,
+/// which knows of the other modifiers too.
 pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Option<Command> {
+    command_on(kind, key, cmd, shift, alt, MAC)
+}
+fn command_on(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool, mac: bool) -> Option<Command> {
     use Command::*;
     use Kind::*;
     // Those of the number pad go by names of their own on Linux.
@@ -363,8 +430,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, true, false, "v") if matches!(kind, Schematic | Pcb) => PasteSpecial,
         (false, false, false, "r") => Rotate,
         (false, true, false, "r") => RotateBack,
-        (true, false, false, "r") if kind == Pcb && !cfg!(target_os = "macos") => RotateFreely,
-        (false, false, true, "r") if kind == Pcb && cfg!(target_os = "macos") => RotateFreely,
+        (true, false, false, "r") if kind == Pcb && !mac => RotateFreely,
+        (false, false, true, "r") if kind == Pcb && mac => RotateFreely,
         (false, false, false, "x") if kind == Schematic => Flip,
         (false, false, false, "y") if kind == Schematic => FlipVertical,
         (false, false, false, "f") if kind == Pcb => Flip,
@@ -445,10 +512,10 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "home") | (true, false, false, "0") => Fit,
         (true, false, false, "home") => FitSelection,
         // As KiCad has it on Macs, which have no Insert key.
-        (false, false, false, "f1") if kind == Schematic && cfg!(target_os = "macos") => RepeatLast,
+        (false, false, false, "f1") if kind == Schematic && mac => RepeatLast,
         // Except on a Mac KiCad has these for tracks, and zooms with F1 and F2.
-        (true, _, false, "+") | (true, true, false, "=") if kind == Pcb && !cfg!(target_os = "macos") => TracksToNext,
-        (true, false, false, "-") if kind == Pcb && !cfg!(target_os = "macos") => TracksToPrevious,
+        (true, _, false, "+") | (true, true, false, "=") if kind == Pcb && !mac => TracksToNext,
+        (true, false, false, "-") if kind == Pcb && !mac => TracksToPrevious,
         (false, _, false, "f1") | (true, _, false, "=" | "+") => ZoomIn,
         (false, false, false, "f2") | (true, false, false, "-") => ZoomOut,
         (false, false, false, "f4") => ZoomCenter,
@@ -585,5 +652,114 @@ mod tests {
         assert_eq!(command(Kind::Schematic, "f1", true, false, false), Some(Command::ListHotkeys));
         assert_eq!(command(Kind::Pcb, "z", true, true, false), Some(Command::Redo));
         assert_eq!(command(Kind::Schematic, "z", true, true, false), Some(Command::Redo));
+    }
+
+    /// As GPUI gives it: "ctrl-z", "alt-8->{".
+    fn keys(source: &str) -> Keystroke {
+        Keystroke::parse(source).unwrap()
+    }
+    const BOTH: [Kind; 2] = [Kind::Schematic, Kind::Pcb];
+
+    #[test]
+    fn the_delete_key_of_a_mac_deletes_unless_a_tool_is_in_use() {
+        for kind in BOTH {
+            assert_eq!(pressed_on(kind, &keys("backspace"), false, true), Some(Command::Delete));
+            assert_eq!(pressed_on(kind, &keys("backspace"), true, true), Some(Command::StepBack));
+            // Fn with it, and the key of a full keyboard.
+            assert_eq!(pressed_on(kind, &keys("delete"), false, true), Some(Command::Delete));
+            // Elsewhere there is a key for each.
+            for busy in [false, true] {
+                assert_eq!(pressed_on(kind, &keys("backspace"), busy, false), Some(Command::StepBack));
+                assert_eq!(pressed_on(kind, &keys("delete"), busy, false), Some(Command::Delete));
+                for other in ["cmd-backspace", "alt-backspace", "ctrl-backspace"] {
+                    assert_eq!(pressed_on(kind, &keys(other), busy, true), None, "{other}");
+                }
+            }
+        }
+        assert_eq!(pressed_on(Kind::Pcb, &keys("shift-backspace"), false, true), Some(Command::DeleteFull));
+        assert_eq!(pressed_on(Kind::Pcb, &keys("shift-backspace"), true, true), None);
+        assert_eq!(pressed_on(Kind::Schematic, &keys("shift-backspace"), false, true), None);
+    }
+
+    #[test]
+    fn a_key_with_a_foreign_modifier_is_not_the_key_alone() {
+        let letters = ('a'..='z').chain('0'..='9').map(|c| c.to_string());
+        let named = ["backspace", "delete", "space", "enter", "escape", "insert", "home", ";", "/", "`", "left"].map(String::from);
+        for key in letters.chain(named) {
+            for more in ["", "shift-", "alt-"] {
+                for kind in BOTH {
+                    for busy in [false, true] {
+                        let ctrl = pressed_on(kind, &keys(&format!("ctrl-{more}{key}")), busy, true);
+                        assert_eq!(ctrl, None, "Ctrl+{more}{key} on a Mac");
+                        let logo = pressed_on(kind, &keys(&format!("cmd-{more}{key}")), busy, false);
+                        assert_eq!(logo, None, "Super+{more}{key}");
+                    }
+                }
+            }
+        }
+        // It was a bus entry.
+        assert_eq!(pressed_on(Kind::Schematic, &keys("z"), false, true), Some(Command::BusEntry));
+        assert_eq!(pressed_on(Kind::Schematic, &keys("ctrl-z"), false, false), Some(Command::Undo));
+        assert_eq!(pressed_on(Kind::Pcb, &keys("ctrl-tab"), false, true), Some(Command::NextTab));
+        assert_eq!(pressed_on(Kind::Pcb, &keys("ctrl-shift-tab"), false, true), Some(Command::PreviousTab));
+        assert_eq!(pressed_on(Kind::Pcb, &keys("ctrl-cmd-tab"), false, true), None);
+        assert_eq!(pressed_on(Kind::Pcb, &keys("ctrl-cmd-f"), false, true), None);
+    }
+
+    #[test]
+    fn option_types_signs_on_a_mac() {
+        // ~{RESET} on a German keyboard.
+        for (key, sign) in [("alt-n->~", "~"), ("alt-8->{", "{"), ("alt-9->}", "}"), ("alt-l->@", "@"), ("alt-s->ß", "ß")] {
+            assert_eq!(typed_on(&keys(key), true).as_deref(), Some(sign));
+            assert_eq!(typed_on(&keys(key), false), None);
+        }
+        assert_eq!(typed_on(&keys("shift-[->{"), true).as_deref(), Some("{"));
+        for key in ["cmd-v->v", "ctrl-v->v", "cmd-alt-8->{", "ctrl-alt-8->{", "backspace", "enter->\n", "tab->\t"] {
+            assert_eq!(typed_on(&keys(key), true), None, "{key}");
+        }
+        for mac in [true, false] {
+            assert_eq!(typed_on(&keys("r->r"), mac).as_deref(), Some("r"));
+        }
+        assert_eq!(typed_on(&keys("ctrl-r->r"), false), None);
+        // A dead key has typed nothing yet.
+        let dead = Keystroke { key_char: Some(String::new()), ..keys("alt-n") };
+        assert_eq!(typed_on(&dead, true), None);
+    }
+
+    #[test]
+    fn option_reaches_signs_that_are_commands() {
+        assert_eq!(pressed_on(Kind::Pcb, &keys("alt-9->}"), false, true), Some(Command::LayerAlphaInc));
+        assert_eq!(pressed_on(Kind::Pcb, &keys("alt-8->{"), false, true), Some(Command::LayerAlphaDec));
+        assert_eq!(pressed_on(Kind::Pcb, &keys("alt-n->~"), false, true), Some(Command::ClearHighlight));
+        // What the key itself does with Option goes first, and letters and the signs of other scripts do nothing.
+        assert_eq!(pressed_on(Kind::Pcb, &keys("alt-5->["), false, true), Some(Command::Page(EditorMode::Footprint)));
+        assert_eq!(pressed_on(Kind::Pcb, &keys("alt-r->®"), false, true), Some(Command::RotateFreely));
+        for none in ["alt-7->¶", "alt-b->∫", "alt-q->q"] {
+            assert_eq!(pressed_on(Kind::Pcb, &keys(none), false, true), None, "{none}");
+        }
+        assert_eq!(pressed_on(Kind::Pcb, &keys("alt-9->}"), false, false), None);
+    }
+
+    #[test]
+    fn command_is_the_modifier_of_a_mac() {
+        use Command::*;
+        for kind in BOTH {
+            for (key, does) in [("z", Undo), ("shift-z", Redo), ("s", Save), ("shift-s", SaveAs), ("c", Copy), ("x", Cut), ("v", Paste), ("a", SelectAll), ("d", Duplicate), ("f", Find), ("w", CloseTab), ("k", Palette), ("0", Fit)] {
+                assert_eq!(pressed_on(kind, &keys(&format!("cmd-{key}")), false, true), Some(does), "{key}");
+                assert_eq!(pressed_on(kind, &keys(&format!("ctrl-{key}")), false, false), Some(does), "{key}");
+            }
+        }
+        // Where a Mac differs.
+        assert_eq!(pressed_on(Kind::Pcb, &keys("cmd-r"), false, true), None);
+        assert_eq!(pressed_on(Kind::Pcb, &keys("ctrl-r"), false, false), Some(RotateFreely));
+        assert_eq!(pressed_on(Kind::Pcb, &keys("cmd--"), false, true), Some(ZoomOut));
+        assert_eq!(pressed_on(Kind::Pcb, &keys("ctrl--"), false, false), Some(TracksToPrevious));
+        // Without modifiers every system and state has the same, but for that Delete key.
+        for key in ["escape", "m", "r", "x", "f8", "shift-z", "alt-3", "insert", "home", "delete"] {
+            for kind in BOTH {
+                let (a, b) = (pressed_on(kind, &keys(key), false, true), pressed_on(kind, &keys(key), true, false));
+                assert!(a == b && a == command(kind, &keys(key).key, false, key.starts_with("shift"), key.starts_with("alt")), "{key}");
+            }
+        }
     }
 }
