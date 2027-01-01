@@ -78,6 +78,11 @@ def in_order(lib):
     return b"".join(out) + data[at:]
 
 
+def crashed(code):
+    """subprocess reports Unix signals as negative and Windows access violations as unsigned."""
+    return code < 0 or code == 0xC0000005
+
+
 def one(job):
     lib, kind = job
     got = []
@@ -102,10 +107,13 @@ def one(job):
     if ordered:
         if bare(got[2]) != bare(a):
             return job, "differs", "KiCad has more than layer names and item order otherwise with the copper layers in order"
+    if crashed(b[0]):
+        return job, "differs", f"our converter crashed, exit {b[0]}"
     if a == b:
         return job, "same", f"exit {a[0]}, {len(a[3])} files" + (", copper layers put in order for KiCad" if ordered else "")
-    if a[0] < 0 and b[0] in (0, 2) and "unsupported" not in b[2]:
-        return job, "crash", f"KiCad ends with signal {-a[0]}, ours with exit {b[0]}"
+    if crashed(a[0]) and b[0] in (0, 2) and "unsupported" not in b[2] and "bridge" not in b[2].lower():
+        reason = f"signal {-a[0]}" if a[0] < 0 else "access violation (0xC0000005)"
+        return job, "crash", f"KiCad ends with {reason}, ours with exit {b[0]}"
     if "unsupported" in b[2] or "bridge" in b[2].lower():
         return job, "refused", f"KiCad exit {a[0]}, {sum(map(len, a[3].values()))} bytes in {len(a[3])} files; ours: {b[2].strip()[:160]}"
     why = f"exit {a[0]}/{b[0]}" if a[0] != b[0] else f"files {len(a[3])}/{len(b[3])}" if a[3].keys() != b[3].keys() else ""
