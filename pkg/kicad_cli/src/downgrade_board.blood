@@ -913,7 +913,7 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
     let newer = new_words(src, v9) || new_words(project, v9)
     // Filled before the upgrade, which drops numbers of the stackup that KiCad still shows.
     let filled: Option<str> = if src.contains("(stackup_table") { kicad_plot.refreshed_charts(src, "", project) catch { kicad_plot.Unsupported { what } => fail refuse(what) } } else { .None }
-    let now = kicad_cli.upgrade.upgraded_board(kicad_cli.upgrade.upgrade_empty_board(src) ?? filled ?? src, true, v9)?
+    let now = kicad_cli.upgrade.upgraded_board(kicad_cli.upgrade.upgrade_empty_board(src) ?? filled ?? src, true, v9, false, at.library)?
     if kicad_cli.upgrade.wants_letters(src) { if at.places is .Some(places) { if kicad_cli.upgrade.letters_anew(now.tree, project, at.path, places, .Some(at.world.clone()), at.hash, at.asks) is .Some(t) { now.tree = move t } } }
     if kicad_cli.upgrade.wants_fonts(src) {
         if at.library {

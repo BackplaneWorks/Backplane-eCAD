@@ -15,6 +15,7 @@ pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = 
     let bare: Vec<kicad_sexpr.Tree> = []
     for x in (kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }).parts() {
         if !x.is("symbol") { bare.push(x.clone()); continue }
+        let x = kicad_cli.upgrade.symbol_words(x, v9)?
         if newer { plans.insert(x.arg(0), plan_texts(x, "", x.arg(0), .None, v9, at)?) }
         let n: Map<str, u64> = Map.new()
         if mapped(x) { add(mut n, "Pin-to-pad maps") }

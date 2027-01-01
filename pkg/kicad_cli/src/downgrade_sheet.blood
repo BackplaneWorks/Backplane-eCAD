@@ -278,8 +278,8 @@ fn short_paper(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     .List(move row)
 }
 
-/// The whole sheet file. `aliases` are written into every sheet for KiCad 9, in the order of `names`.
-priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases: Map<str, Vec<str>>, names: [str], root: bool) -> str fails { kicad_cli.upgrade.NoUpgrade } {
+/// The whole sheet file. `aliases` are written into every sheet for KiCad 9.
+priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases: [(str, Vec<str>)], root: bool) -> str fails { kicad_cli.upgrade.NoUpgrade } {
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.parts() {
         match x.head() {
@@ -294,7 +294,7 @@ priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases:
                 for y in made.parts() { all.push(if y.find("embedded_files") is .Some(f) { y.with("embedded_files", w.old_files(f, old_sums(y)?)) } else { y.clone() }) }
                 out.push(.List(move all))
                 if !w.v9 { continue }
-                for name in names { out.push(.List([kicad_sexpr.atom("bus_alias"), kicad_sexpr.quoted(name), kicad_sexpr.strings("members", aliases.lookup(name) ?? [])])) }
+                for a in aliases { out.push(.List([kicad_sexpr.atom("bus_alias"), kicad_sexpr.quoted(a.0), kicad_sexpr.strings("members", a.1)])) }
             }
             "symbol" => out.push(w.symbol(x)),
             "sheet" => {
@@ -519,8 +519,9 @@ priv fn note_variants(t: kicad_sexpr.Tree, mut names: Map<str, bool>) {
     }
 }
 
-/// The bus aliases that sheet files hold themselves, as KiCad 9 and before wrote them.
-priv fn sheet_aliases(src: str, mut aliases: Map<str, Vec<str>>, mut names: Vec<str>) fails { kicad_cli.upgrade.NoUpgrade } {
+/// The bus aliases that sheet files hold themselves, as KiCad 9 and before wrote them, in the order KiCad keeps them. A name
+/// may come with other members too. Then all stay, and the last one counts.
+priv fn sheet_aliases(src: str, mut aliases: Vec<(str, Vec<str>)>) fails { kicad_cli.upgrade.NoUpgrade } {
     if !src.contains("(bus_alias") { return }
     let whole = kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
     for one in whole.parts() {
@@ -528,37 +529,54 @@ priv fn sheet_aliases(src: str, mut aliases: Map<str, Vec<str>>, mut names: Vec<
         let x = if whole.value("version", 0) < "20210621" { kicad_cli.upgrade.alias_bars(one) } else { one.clone() }
         let rows: Vec<str> = []
         if x.find("members") is .Some(m) { for i in 1..m.items().len() { rows.push(m.arg(i - 1)) } }
-        let name = x.arg(0)
-        if aliases.lookup(name) is .Some(old) { if old.len() != rows.len() { fail refuse("a bus alias with two meanings") } else { for i in 0..rows.len() { if old[i] != rows[i] { fail refuse("a bus alias with two meanings") } } } }
-        aliases.insert(name.clone(), rows)
+        let new = (x.arg(0), move rows)
         // One that comes again counts from there.
-        let kept: Vec<str> = []
-        for n in names { if n != name { kept.push(n.clone()) } }
-        kept.push(name)
-        names = kept
+        let kept: Vec<(str, Vec<str>)> = []
+        for a in aliases { if !same_alias(a, new) { kept.push(a.clone()) } }
+        kept.push(move new)
+        aliases = move kept
     }
 }
 
+priv fn same_alias(a: (str, Vec<str>), b: (str, Vec<str>)) -> bool { a.0 == b.0 && a.1 == b.1 }
+
+/// What each name means: the last one of those with it.
+priv fn alias_map(rows: [(str, Vec<str>)]) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for a in rows { out.insert(a.0.clone(), a.1.clone()) }
+    out
+}
+
 // KiCad opens child sheets in spatial index order. Only redo the alias walk
-// when several sheets can contribute and the whole tree is available.
-priv fn alias_order(path: str, original: Vec<str>, aliases: Map<str, Vec<str>>) -> Vec<str> needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
-    let pages = kicad_plot.plot_schematic(path, kicad_plot.SchematicOptions { order: true, opening: true, frame: false }) catch { _ => return original.clone() }
+// when several sheets can contribute and the whole tree is available. With a
+// name that has two meanings the order decides, so an unknown one is refused.
+priv fn alias_order(path: str, original: Vec<(str, Vec<str>)>) -> Vec<(str, Vec<str>)> needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    if alias_walk(path)? is .Some(found) && found.len() == original.len() {
+        let same = true
+        for a in found { let held = false; for b in original { if same_alias(a, b) { held = true } }; if !held { same = false } }
+        if same { return found }
+    }
+    if alias_map(original).len() != original.len() { fail refuse("a bus alias with two meanings") }
+    original.clone()
+}
+
+priv fn alias_walk(path: str) -> Option<Vec<(str, Vec<str>)>> needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let pages = kicad_plot.plot_schematic(path, kicad_plot.SchematicOptions { order: true, opening: true, frame: false }) catch { _ => return .None }
     let children: Map<str, Vec<str>> = Map.new()
     for page in pages { if !page.child_files.is_empty() { children.insert(page.file.clone(), page.child_files.clone()) } }
     let queue: Vec<str> = [path.clone()]
     let seen: Set<str> = Set.new()
-    let names: Vec<str> = []
-    let found: Map<str, Vec<str>> = Map.new()
+    let found: Vec<(str, Vec<str>)> = []
     while !queue.is_empty() {
         let file = queue.pop() ?? break
         if seen.contains(file) { continue }
         let _ = seen.insert(file.clone())
-        let src = std.sys.Fs.read_text(file) catch { _ => return original.clone() }
-        sheet_aliases(src, mut found, mut names)?
+        let src = std.sys.Fs.read_text(file) catch { _ => return .None }
+        sheet_aliases(src, mut found)?
         let below = children.lookup(file) ?? continue
         for i in 0..below.len() { queue.push(below[below.len() - 1 - i].clone()) }
     }
-    if same_aliases(found, aliases) { move names } else { original.clone() }
+    .Some(move found)
 }
 
 /// The files of a schematic for an older version, by their names in its folder, or a code and why there are none.
@@ -597,9 +615,10 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     if !listed { fail refuse("a schematic that is not a root sheet of its project") }
     // Sheets may hold aliases of their own, which count when the project has no list. KiCad has them in the order it
     // opens the files, each followed by those below it.
-    let aliases = project.aliases.clone()
-    let names = aliases.keys()
+    let aliases: Vec<(str, Vec<str>)> = []
+    let names = project.aliases.keys()
     names.sort()
+    for name in names { aliases.push((name.clone(), project.aliases.lookup(name) ?? [])) }
     let joins: Vec<(str, std.json.Value)> = []
     let queue: Vec<str> = []
     for i in 0..others.len() { queue.push(others[others.len() - 1 - i].0.clone()) }
@@ -616,7 +635,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         let src = std.sys.Fs.read_text(file) catch { _ => continue }
         if kicad_cli.kicad_text.closed_at(src) is .None { continue }
         if !(beside.items is .Null) { joins.push((file.clone(), beside.items.clone())) }
-        if !project.defined { sheet_aliases(src, mut aliases, mut names)? }
+        if !project.defined { sheet_aliases(src, mut aliases)? }
         let below: Vec<str> = []
         for word in ["(property \"Sheetfile\" \"", "(property \"Sheet file\" \""] {
             for part in src.split(word) {
@@ -627,8 +646,11 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         }
         for i in 0..below.len() { queue.push(below[below.len() - 1 - i].clone()) }
     }
-    if v9 && !a.dry && !project.defined && names.len() > 1 && seen.len() > 1 {
-        names = alias_order(path, names, aliases)?
+    let meant = alias_map(aliases)
+    let twice = meant.len() != aliases.len()
+    if (v9 || twice) && !a.dry && !project.defined && aliases.len() > 1 && seen.len() > 1 {
+        aliases = alias_order(path, aliases)?
+        meant = alias_map(aliases)
     }
     let conflict = ""
     let baked = RawSheets { vars: vars.clone(), project: stem.clone(), varied: Map.new() }
@@ -647,9 +669,10 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         if new is .Some(x) { out.joined = true; given.insert(f.0.clone(), x.clone()) }
     }
     let h = Hierarchy { vars, omit: a.omit, given: move given, usual: usual_line(project.json), varied: baked.varied.clone(), lost: [], leaves: [], spots: [], project: stem.clone(), folder: folder }
-    h.table = project.defined
+    // With two meanings all of them are kept here already.
+    h.table = project.defined || twice
     h.places = a.at.places.clone()
-    h.load(path, "", "1", aliases, v9)?
+    h.load(path, "", "1", meant, v9)?
     if h.spots.is_empty() || !h.closed.is_empty() { return h.unread() }
     let roots: Vec<str> = [h.spots[0].ids.clone()]
     h.own_page(0)
@@ -658,7 +681,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         if !h.lost.is_empty() { break }
         let at = h.spots.len()
         if !(std.sys.Fs.exists(o.0) ?? false) { h.wrong = "Unable to open ${o.0} for reading."; return h.unread() }
-        h.load(o.0, o.1, "", aliases, v9)?
+        h.load(o.0, o.1, "", meant, v9)?
         if h.spots.len() == at || !h.closed.is_empty() { return h.unread() }
         h.own_page(at)
         roots.push(h.spots[at].ids.clone())
@@ -719,7 +742,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     for l in losses { if l.what == "Rule area variants" { areas = l.count } }
     if !v9 && areas > 0 { losses.push(Loss { fate: .Block, what: "Unrepresentable rule area variants", note: "The target keeps variants but cannot store a rule area's variant flags, so the items in the area would follow its base flags in every variant.", count: areas }) }
     let odd: Map<str, u64> = Map.new()
-    for name in aliases.keys() { for m in aliases.lookup(name) ?? [] {
+    for row in aliases { for m in row.1 {
         if padded_bus(bytes_of(m)) { add(mut odd, PADDED) }
         if other_bus(bytes_of(m), v9)? { add(mut odd, OTHER) }
     } }
@@ -747,11 +770,11 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
             if here.is_empty() && spot.leaf == i { here = spot.ids.clone() }
         }
         let w = Lower { v9: v9, omit: a.omit, roots: roots.clone(), project: stem.clone(), here: move here, known: known.clone() }
-        out.files.push((h.leaves[i].rel.clone(), w.sheet_file(plans[i].applied(h.leaves[i].tree), target, aliases, names, i == 0)?))
+        out.files.push((h.leaves[i].rel.clone(), w.sheet_file(plans[i].applied(h.leaves[i].tree), target, aliases, i == 0)?))
     }
     if !v9 {
-        out.project = project.text(aliases)
-        out.realiased = !same_aliases(project.aliases, aliases)
+        out.project = project.text(meant)
+        out.realiased = !same_aliases(project.aliases, meant)
         // A list that is not one, such as a null, is written anew as well.
         if member(member(project.json, "schematic") ?? .Null, "bus_aliases") is .Some(v) { if v is .Object { .. } {} else { out.realiased = true } }
     }

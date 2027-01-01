@@ -1048,6 +1048,7 @@ priv fn with_ids(move t: kicad_sexpr.Tree, path: str) -> kicad_sexpr.Tree {
         "property" | "gr_text" | "fp_text" => ["at", "unlocked", "layer", "hide"],
         "image" => ["at", "layer", "scale", "data"],
         "barcode" => ["locked", "at", "layer", "size", "text", "text_height", "type", "ecc_level", "hide", "knockout", "margins"],
+        "gr_text_box" | "fp_text_box" => ["locked", "start", "end", "pts", "angle", "margins", "layer"],
         _ => BEFORE_ID,
     }
     let at: u64 = 0
@@ -1812,6 +1813,49 @@ priv fn pad_layers(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     kicad_sexpr.strings("layers", names)
 }
 
+/// A pad's layers as KiCad writes them, where a pair of sides has one name. `all` is the copper there is. Both outer layers
+/// are "F&B.Cu" here, since KiCad 9 tells them from all copper. What is written for the others has "*.Cu" in its place.
+priv fn paired_layers(t: kicad_sexpr.Tree, all: [str]) -> kicad_sexpr.Tree {
+    let given: Map<str, bool> = Map.new()
+    for i in 1..t.items().len() {
+        let name = t.arg(i - 1)
+        given.insert(name.clone(), true)
+        if name == "F&B.Cu" { given.insert("F.Cu", true); given.insert("B.Cu", true) }
+        if name.starts_with("*.") && name != "*.Cu" { given.insert("F${name[1..name.len()]}", true); given.insert("B${name[1..name.len()]}", true) }
+    }
+    let inner = false
+    let whole = true
+    for c in all { if !given.contains(c) { whole = false } else if c != "F.Cu" && c != "B.Cu" { inner = true } }
+    if given.contains("*.Cu") { whole = true }
+    let sides = given.contains("F.Cu") && given.contains("B.Cu") && !inner
+    let names: Vec<str> = []
+    let gone: Map<str, bool> = Map.new()
+    if whole || sides { names.push(if whole { "*.Cu" } else { "F&B.Cu" }); gone.insert("F.Cu", true); gone.insert("B.Cu", true) }
+    for kind in ["Adhes", "Paste", "SilkS", "Mask", "CrtYd", "Fab"] {
+        if given.contains("F.$kind") && given.contains("B.$kind") { names.push("*.$kind"); gone.insert("F.$kind", true); gone.insert("B.$kind", true) }
+    }
+    let keys: Vec<str> = []
+    for name in given.keys() {
+        if name.starts_with("*.") || name == "F&B.Cu" || name == "Rescue" || gone.contains(name) || (whole && name.ends_with(".Cu")) { continue }
+        keys.push("${layer_number(name)}$name")
+    }
+    keys.sort()
+    for k in keys { names.push(k[3..k.len()].clone()) }
+    if given.contains("Rescue") { names.push("Rescue") }
+    kicad_sexpr.strings("layers", names)
+}
+
+/// Footprint `t` with the layers of its pads so written. One of a library may be on any copper layer there is.
+priv fn pads_paired(t: kicad_sexpr.Tree, copper: [str], shelf: bool) -> kicad_sexpr.Tree {
+    let all: Vec<str> = []
+    if shelf { all.push("F.Cu"); for i in 1..31 { all.push("In$i.Cu") }; all.push("B.Cu") } else { for c in copper { all.push(c.clone()) } }
+    let rows: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if x is .List(_) && x.is("pad") && x.find("layers") is .Some(ls) && ls.items().len() > 2 { rows.push(x.with("layers", paired_layers(ls, all))) } else { rows.push(x.clone()) }
+    }
+    .List(move rows)
+}
+
 /// Ids in member lists have quotes since KiCad 9.
 priv fn quoted_members(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     let out: Vec<kicad_sexpr.Tree> = []
@@ -2133,11 +2177,12 @@ pub fn whole_stack(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 pub struct Upgraded { pub tree: kicad_sexpr.Tree, pub nets: Map<str, u64> }
 
 /// With `lower` the pictures have the scale that KiCad 10 and before need.
-pub fn upgraded_board(src: str, lower: bool = false, for_v9: bool = false, library: bool = false) -> Upgraded fails { NoUpgrade } {
-    read_board(src, lower, false, for_v9, library)?
+/// `shelf` says that its footprint is one of a library, also when it is to be lowered.
+pub fn upgraded_board(src: str, lower: bool = false, for_v9: bool = false, library: bool = false, shelf: bool = false) -> Upgraded fails { NoUpgrade } {
+    read_board(src, lower, false, for_v9, library, false, library || shelf)?
 }
 
-priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false, library: bool = false, stored: bool = false) -> Upgraded fails { NoUpgrade } {
+priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false, library: bool = false, stored: bool = false, shelf: bool = false) -> Upgraded fails { NoUpgrade } {
     let read = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if read.head() != "kicad_pcb" { fail NoUpgrade { what: "a file that is no board" } }
     let version = dated(read.value("version", 0))
@@ -2149,6 +2194,7 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false,
         read = .List(move rows)
     }
     let whole = everywhere(if version < KICAD_9 { modern(read, version)? } else { dimensions_anew(hidden_fields(read)) }, version < STROKE_KEPT)
+    whole = footprints_settled(whole, shelf)
     if src.contains("(table_cell") || src.contains("_text_box") { whole = boxes_settled(whole, 0.0) }
     if lower && src.contains("(primitives") { whole = pads_ringed(whole) }
     if !lower && (src.contains("(start_shape") || src.contains("(end_shape")) { whole = without_closed_ends(whole) }
@@ -2174,7 +2220,7 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false,
             for i in 0..rows.len() {
                 if rows[i].is("pad") { rows[i] = whole_lands(rows[i], copper, library)? }
             }
-            out.push(zones_on_layers(footprint(.List(move rows), nets, version < ZONES_LOCAL)?, copper))
+            out.push(pads_paired(zones_on_layers(footprint(.List(move rows), nets, version < ZONES_LOCAL)?, copper), copper, shelf))
             continue
         }
         match x.head() {
@@ -2192,7 +2238,7 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false,
                 for row in x.parts() { if row is .List(_) && row.parts().len() > 2 && row.parts()[2].raw() == "back" && !kicad_sexpr.unquote(row.parts()[1].raw()).ends_with(".Cu") { fail NoUpgrade { what: "a layer of kind back that is not copper" } } }
                 out.push(layers(x))
             }
-            "footprint" => out.push(zones_on_layers(footprint(x, nets, version < ZONES_LOCAL)?, copper)),
+            "footprint" => out.push(pads_paired(zones_on_layers(footprint(x, nets, version < ZONES_LOCAL)?, copper), copper, shelf)),
             "segment" | "arc" => out.push(nets.on_track(track_arc(x))?),
             "gr_line" | "gr_arc" | "gr_rect" | "gr_circle" | "gr_poly" | "gr_curve" => out.push(nets.on(x)?),
             "dimension" => out.push(if x.find("style") is .Some(_) { set_down(x) } else { x.clone() }),
@@ -2642,4 +2688,22 @@ test "upgrading a board omits empty embedded file blocks" {
     let part = board.find("footprint") ?? .List([])
     assert part.head() == "footprint"
     assert part.find("embedded_files").is_none()
+}
+
+test "the id of a text box comes after its layer" {
+    let t = with_ids(kicad_sexpr.tree("(gr_text_box \"a\" (start 0 0) (end 9 9) (margins 1 1 1 1) (layer \"F.SilkS\") (effects (font (size 1 1))) (border yes) (stroke (width 0.1) (type solid)))")?, "1")
+    let heads = ""
+    for x in t.parts() { if x is .List(_) { heads.push("${x.head()} ") } }
+    assert heads == "start end margins layer uuid effects border stroke "
+}
+
+test "a pad names both sides at once" {
+    let four: [str] = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+    for (given, want) in [("\"B.Mask\" \"F.Cu\" \"F.Mask\"", "*.Mask F.Cu "), ("\"F.Cu\" \"B.Cu\" \"Rescue\"", "F&B.Cu Rescue "), ("\"*.Mask\" \"F&B.Cu\"", "F&B.Cu *.Mask "), ("\"F.Cu\" \"In1.Cu\" \"B.Cu\"", "F.Cu B.Cu In1.Cu "),
+        ("\"B.Cu\" \"In2.Cu\" \"In1.Cu\" \"F.Cu\"", "*.Cu "), ("\"F.Mask\" \"*.Mask\" \"*.Paste\"", "*.Paste *.Mask ")] {
+        let new = paired_layers(kicad_sexpr.tree("(layers $given)")?, four)
+        let got = ""
+        for i in 1..new.items().len() { got.push("${new.arg(i - 1)} ") }
+        assert got == want
+    }
 }

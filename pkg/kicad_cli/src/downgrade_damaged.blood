@@ -76,6 +76,10 @@ priv fn torn(bytes: [u8], board: bool, sheet: bool = false) -> Option<(str, u64,
 /// Texts of a library that KiCad takes for empty when they are not UTF-8, by their list and their place in it. Each was
 /// measured (test/parity/project_downgrade_rest.py).
 priv const LIBRARY_EMPTIED: str = " footprint#1 generator#1 generator_version#1 property#2 unit_name#1 text#1 name#1 number#1 fp_text#2 group#1 pad#1 "
+/// The same in a footprint, where an empty one is a layer that is not there, no id, or a field without a name.
+priv const FOOTPRINT_EMPTIED: str = " layer#1 layers#1 layers#2 layers#3 uuid#1 members#1 members#2 members#3 property#1 "
+/// And in a symbol library.
+priv const SYMBOL_EMPTIED: str = " symbol#1 extends#1 alternate#1 property#1 "
 /// The same as if the whole list were not there.
 priv const LIBRARY_DROPPED: str = " descr#1 tags#1 model#1 net_tie_pad_groups#1 "
 
@@ -110,11 +114,12 @@ priv fn library_letters(bytes: [u8]) -> Option<str> {
         if open[last].1.is_empty() { open[last].1 = word ?? return .None; continue }
         open[last].2 += 1
         if word is .Some(_) || gone.is_some() { continue }
-        let place = " ${open[last].1}#${open[last].2} "
+        let place = " ${open[last].1}#${std.num.min(open[last].2, 3)} "
+        let shelf = open[0].1 == "footprint" || open[0].1 == "kicad_footprint_lib"
         if LIBRARY_DROPPED.contains(place) {
             out.push_bytes(bytes[kept..open[last].0])
             gone = .Some(open[last].0)
-        } else if LIBRARY_EMPTIED.contains(place) {
+        } else if LIBRARY_EMPTIED.contains(place) || (if shelf { FOOTPRINT_EMPTIED } else { SYMBOL_EMPTIED }).contains(place) {
             out.push_bytes(bytes[kept..from])
             out.push_str("\"\"")
             kept = at
@@ -155,7 +160,15 @@ priv fn open_drawing(path: str, shown: str) -> Opened needs { std.sys.Fs } fails
         if path.ends_with(".kicad_sch") { let wrong = sheet_stop(text, shown); if !wrong.is_empty() { return Opened { wrong } } }
         if kicad_cli.kicad_text.closed_at(text) is .Some(end) { return Opened { text: text[0..end].clone() } }
     }
-    if path.ends_with(".kicad_sym") || path.ends_with(".kicad_mod") { if library_letters(bytes) is .Some(text) { return Opened { text: text } } }
+    if path.ends_with(".kicad_sym") || path.ends_with(".kicad_mod") { if library_letters(bytes) is .Some(text) {
+        if !path.ends_with(".kicad_sym") { return Opened { text: text } }
+        // The place KiCad gives is that in the file as it is.
+        match kicad_cli.upgrade.symbol_stop(bytes) {
+            .Fine => return Opened { text: text }
+            .At(got, line, column) => return Opened { wrong: "Expecting symbol, generator, or generator_version. Got ''$got'' in '$shown', line $line, offset $column." }
+            .Unclear => {}
+        }
+    } }
     let .Some(why) = torn(bytes, path.ends_with(".kicad_pcb"), path.ends_with(".kicad_sch")) else { fail refuse("a file that cannot be read") }
     Opened { wrong: "${why.0} in '$shown', line ${why.1}, offset ${why.2}." }
 }
@@ -179,7 +192,8 @@ priv fn with_letter(s: str) -> Vec<u8> {
 
 test "texts of a library that are not UTF-8 are emptied or left out" {
     assert (library_letters(with_letter("(footprint \"X\" (descr \"~\") (property \"V\" \"a~\" (at 0 0)) (pad \"~\" smd)) more")) ?? "") == "(footprint \"X\"  (property \"V\" \"\" (at 0 0)) (pad \"\" smd))"
-    assert library_letters(with_letter("(footprint \"X\" (layer \"~\"))")).is_none() && library_letters(with_letter("(footprint \"X\" (descr \"~\")")).is_none()
+    assert (library_letters(with_letter("(footprint \"X\" (layer \"~\"))")) ?? "") == "(footprint \"X\" (layer \"\"))"
+    assert library_letters(with_letter("(kicad_symbol_lib (thing \"~\"))")).is_none() && library_letters(with_letter("(footprint \"X\" (descr \"~\")")).is_none()
     assert library_letters(bytes_of("")).is_none() && library_letters(bytes_of("\n  \n")).is_none()
 }
 

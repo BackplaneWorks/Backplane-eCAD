@@ -5,8 +5,8 @@
 
 A project that has a `schematic.bus_aliases` object makes KiCad pass over the aliases in its sheets. An empty one does so only
 from version 4 of the project file on. Every case is tried with both versions, and with sheets of an old and a newer format.
-Where no project holds a sheet's aliases, KiCad's upgrade loses them; ours writes nothing then and leaves the file to
-KiCad, which is counted apart. So is the downgrade of two sheets that mean different things by one alias. Each case is a root and one sheet below it, joined by the bus `MPU{DATA}`, with a connector on both sides."""
+Where no project holds a sheet's aliases, KiCad's upgrade loses them; ours refuses that, which is counted apart, and has to
+do the same with --allow-data-loss. Two sheets may mean different things by one alias. Each case is a root and one sheet below it, joined by the bus `MPU{DATA}`, with a connector on both sides."""
 import concurrent.futures as cf, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -26,6 +26,11 @@ CASES = {
     "both differ": ({"DATA": ["D0", "X1"]}, [("DATA", ["X0", "D1"])], []),
     "project only": ({"DATA": ["D0", "D1"]}, [], []),
     "two sheets differ, project silent": (NONE, [("DATA", ["D0", "X1"])], [D]),
+    "two sheets differ the other way": (NONE, [D], [("DATA", ["D0", "X1"])]),
+    "two sheets differ, others between": (NONE, [("DATA", ["D0", "X1"]), ("CTL", ["RD", "WR"])], [("B", ["X"]), D]),
+    "two sheets differ and agree": (NONE, [("DATA", ["D0", "X1"]), D, ("CTL", ["RD"])], [("DATA", ["D0", "X1"])]),
+    "two meanings in one sheet": (NONE, [("DATA", ["D0", "X1"]), D], []),
+    "two sheets differ, project has them": ({"DATA": ["D0", "D1"]}, [("DATA", ["D0", "X1"])], [("DATA", ["X0", "D1"])]),
     "spaces in the project": ({" DATA ": [" D0", "D1 ", " "]}, [], []),
     "members not text": ({"DATA": ["D0", 7, "D1", None]}, [], []),
     "alias not a list": ({"DATA": "D0"}, [D], []),
@@ -78,7 +83,7 @@ def write(to, case, old, version=4):
     (to / "p.kicad_pro").write_text(json.dumps({"meta": {"version": version}, "schematic": {} if says is NONE else {"bus_aliases": says}}))
 
 
-def answers(cli, to, env):
+def answers(cli, to, env, ours):
     run = lambda *a: subprocess.run([cli, *a], cwd=to, capture_output=True, text=True, env=env, timeout=120)
     got = {"netlist exit": run("sch", "export", "netlist", "-o", "n.net", "p.kicad_sch").returncode}
     text = (to / "n.net").read_text() if (to / "n.net").exists() else ""
@@ -87,10 +92,20 @@ def answers(cli, to, env):
     if (to / "e.json").exists():
         erc = json.loads((to / "e.json").read_text())
         got["erc"] = sorted((s["path"], v["type"], v["severity"], v["description"], sorted((i["description"], i["uuid"]) for i in v["items"])) for s in erc["sheets"] for v in s["violations"])
-    got["downgrade exit"] = run("sch", "downgrade", "--force", "--target", "9.0", "-o", "down", "p.kicad_sch").returncode
-    for f in sorted((to / "down").glob("*.kicad_sch")) if (to / "down").is_dir() else []:
-        got[f"{f.name} down"] = re.findall(ALIAS, re.sub(r"\s+", " ", f.read_text()))
-    got["upgrade exit"] = [run("sch", "upgrade", "--force", f).returncode for f in ("sub.kicad_sch", "p.kicad_sch")]
+    for target in ("9.0", "10.0"):
+        got[f"downgrade {target} exit"] = run("sch", "downgrade", "--force", "--target", target, "-o", "down" + target, "p.kicad_sch").returncode
+        down = to / ("down" + target)
+        for f in sorted(down.glob("*.kicad_sch")) if down.is_dir() else []:
+            got[f"{f.name} down {target}"] = re.findall(ALIAS, re.sub(r"\s+", " ", f.read_text()))
+        for f in sorted(down.glob("*.kicad_pro")) if down.is_dir() else []:
+            got[f"{f.name} down {target}"] = json.loads(f.read_text()).get("schematic", {}).get("bus_aliases", "none")
+    got["upgrade exit"], got["refused"] = [], 0
+    for f in ("sub.kicad_sch", "p.kicad_sch"):
+        code = run("sch", "upgrade", "--force", f).returncode
+        if ours and code == 2:
+            got["refused"] += 1
+            code = run("sch", "upgrade", "--force", "--allow-data-loss", f).returncode
+        got["upgrade exit"].append(code)
     for f in ("p", "sub"):
         got[f"{f} after"] = re.findall(ALIAS, re.sub(r"\s+", " ", (to / f"{f}.kicad_sch").read_text()))
     got["project after"] = json.loads((to / "p.kicad_pro").read_text()).get("schematic", {}).get("bus_aliases", "none")
@@ -104,31 +119,26 @@ def one(job):
         got = []
         for k, (cli, e) in enumerate([(ORACLE, os.environ), (ours, env)]):
             write(Path(t, str(k)), CASES[name], old, version)
-            got.append(answers(cli, Path(t, str(k)), e))
+            got.append(answers(cli, Path(t, str(k)), e, k == 1))
     return name + f", project version {version}", CASES[name][0], old, got
 
 
 def main():
     show = int(sys.argv[sys.argv.index("--show") + 1]) if "--show" in sys.argv else 4
-    same, left, down, jobs = 0, 0, 0, [(sys.argv[1], n, old, v) for n in CASES for old in (False, True) for v in (3, 4)]
+    same, left, jobs = 0, 0, [(sys.argv[1], n, old, v) for n in CASES for old in (False, True) for v in (3, 4)]
     with cf.ThreadPoolExecutor(int(os.environ.get("SURVEY_JOBS", 4))) as pool:
         for name, says, old, (a, b) in pool.map(one, jobs):
-            if 2 in b["upgrade exit"]:
+            if b.pop("refused"):
                 left += 1
                 assert not isinstance(says, dict) or (not says and "version 3" in name), name
-                for k in ("upgrade exit", "p after", "sub after", "project after"):
-                    del a[k]
-            if b["downgrade exit"] == 2:
-                down += 1
-                assert name.startswith("two sheets differ"), name
-                a = {k: v for k, v in a.items() if "down" not in k}
+            a.pop("refused")
             bad = [k for k in a if a[k] != b.get(k)]
             same += not bad
             shared = sum(len(refs) > 1 for _, refs in a["nets"])
             print("DIFFERS" if bad else "same   ", name, "(old format)" if old else "", f"- KiCad joins {shared} nets")
             for k in bad[:show]:
                 print(f"    {k}: {str(a[k])[:400]}\n    ours: {str(b.get(k))[:400]}")
-    print(f"{same} same of {len(jobs)}, left to KiCad: the upgrade of {left}, the downgrade of {down}")
+    print(f"{same} same of {len(jobs)}, the upgrade of {left} only with --allow-data-loss")
     sys.exit(same != len(jobs))
 
 
