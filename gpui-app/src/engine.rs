@@ -898,6 +898,9 @@ trait Session {
     fn current(&mut self) -> Result<u64, String>;
     /// Whether it is unsaved by Blood's count. Slow when the document has changed since it was read.
     fn unsaved(&self) -> Result<bool, String>;
+    /// The same while this is at the document's revision (the caller has looked), without asking Blood again until
+    /// the revision here or the one on disk is another.
+    fn unsaved_known(&self) -> Result<bool, String> { self.unsaved() }
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
@@ -1852,9 +1855,9 @@ impl Document {
             let from = self.engine.revision();
             self.engine.refresh()?;
             let changes = self.engine.since(from)?;
-            let unsaved = self.engine.unsaved()?;
+            let unsaved = self.engine.unsaved_known()?;
             self.took(changes, unsaved);
-        } else if self.served() && self.saved.dirty(self.engine.revision()) && !self.engine.unsaved()? {
+        } else if self.served() && self.saved.dirty(self.engine.revision()) && !self.engine.unsaved_known()? {
             // An agent saved it.
             self.saved = SavePoint::at(self.engine.revision());
         }
@@ -1875,7 +1878,7 @@ impl Document {
         if saved > revision {
             // None of its revisions is on disk.
             self.saved.unreachable = true;
-        } else if self.engine.unsaved()? {
+        } else if self.engine.unsaved_known()? {
             let changes = self.engine.since(saved)?;
             self.saved = SavePoint::at(saved);
             for c in &changes {
@@ -2151,7 +2154,7 @@ impl Document {
                 return true;
             }
             // Also when an agent saved it.
-            if !self.engine.unsaved().unwrap_or(true) {
+            if !self.engine.unsaved_known().unwrap_or(true) {
                 return false;
             }
             if self.rebase().is_err() {

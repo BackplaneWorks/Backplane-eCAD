@@ -3,6 +3,7 @@
 mod anchors;
 mod paint;
 pub(crate) mod pictures;
+mod places;
 pub(crate) mod worksheet;
 mod presence;
 pub(crate) mod plan;
@@ -418,6 +419,8 @@ pub struct Scene {
     revisions: Arc<[Run]>,
 
     boxes: Arc<[Rect]>,
+    /// Of `items` and `boxes` as they are, once somebody asked.
+    places: Arc<std::sync::OnceLock<places::Places>>,
     bounds: Option<Rect>,
     /// Names this list of items, 0 for one without a name.
     state: u64,
@@ -501,6 +504,8 @@ pub struct Scene {
     /// Debug overlay drawing visible item bounding boxes (`common.Control.toggleBoundingBoxes`).
     pub draw_bounding_boxes: bool,
 }
+/// From this many shapes on, what goes over all of them is worth a thread.
+pub(crate) const LARGE: usize = 20_000;
 /// A text of a footprint: the place of its first shape, where it stands and where its footprint does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Tether {
@@ -575,6 +580,8 @@ impl Scene {
     /// nobody shows it any more, its lists are brought up to date instead of copying all of this one's.
     pub(crate) fn patched(&self, mut changes: Vec<(usize, Item)>, older: Option<Self>) -> Self {
         changes.retain(|(i, item)| self.items[*i] != *item);
+        // The same shapes belong together, only elsewhere.
+        let known = self.places.get().filter(|_| changes.iter().all(|(i, item)| (self.items[*i].id, self.items[*i].layer) == (item.id, item.layer)));
         let mut lists = older.filter(|old| self.base != 0 && self.base == old.state).map(|old| (old.items, old.boxes));
         if let Some((items, boxes)) = &mut lists
             && let (Some(items), Some(boxes)) = (Arc::get_mut(items), Arc::get_mut(boxes))
@@ -603,11 +610,13 @@ impl Scene {
                 bounds = boxes.iter().copied().reduce(union);
             }
         }
+        let places = known.map(|p| p.patched(dirty.iter().map(|&i| items[i].id), &boxes).into()).unwrap_or_default();
         Self {
             revisions: runs(0, items.len()).collect(),
             bounds,
             items,
             boxes,
+            places: Arc::new(places),
             pictures: self.pictures.clone(),
             classes: self.classes.clone(),
             nets: self.nets.clone(),
@@ -616,6 +625,24 @@ impl Scene {
             dirty,
             ..Self::default()
         }
+    }
+    /// What tells this list of items from every other one. `None` after a change that gave it no name.
+    pub(crate) fn named_state(&self) -> Option<u64> {
+        (self.state != 0).then_some(self.state)
+    }
+    /// Where the shapes of each item are.
+    pub(crate) fn places(&self) -> &places::Places {
+        self.places.get_or_init(|| places::Places::new(&self.items, &self.boxes))
+    }
+    /// What can be picked by itself, as long as one of `ids` is no whole item: with many parts these are many.
+    pub(crate) fn pieces_if(&self, mut ids: impl Iterator<Item = u64>) -> HashSet<u64> {
+        let any = ids.any(|id| self.places().around(id).is_none());
+        if any { self.pieces.iter().map(|p| p.1).collect() } else { HashSet::new() }
+    }
+    /// What can be picked by itself at this place.
+    pub(crate) fn piece_at(&self, i: usize) -> Option<u64> {
+        let next = self.pieces.partition_point(|p| (p.0 as usize) < i);
+        self.pieces.get(next).filter(|p| p.0 as usize == i).map(|p| p.1)
     }
     fn veils(&self, i: usize) -> bool {
         self.veiled != 0 && self.classes.get(i).is_some_and(|c| c & self.veiled != 0)
@@ -697,6 +724,7 @@ impl Scene {
             self.revisions = revisions.into();
             self.items = next.items;
             self.boxes = next.boxes;
+            self.places = next.places;
             self.bounds = next.bounds;
             return;
         }
@@ -752,17 +780,16 @@ impl Scene {
         self.revisions = revisions.into();
         self.items = next.items;
         self.boxes = next.boxes;
+        self.places = next.places;
         self.bounds = next.bounds;
         if !self.selected.is_empty() || !self.highlighted.is_empty() {
-            let live: HashSet<_> = self
-                .items
-                .iter()
-                .map(|it| it.id)
-                .chain(self.pieces.iter().map(|p| p.1))
-                .chain(self.cell_boxes.iter().map(|c| c.0))
-                .collect();
-            self.selected.retain(|id| live.contains(id));
-            self.highlighted.retain(|id| live.contains(id));
+            let mut apart = self.pieces_if(self.selected.iter().chain(self.highlighted.iter()).copied());
+            apart.extend(self.cell_boxes.iter().map(|c| c.0));
+            let places = self.places.clone();
+            let places = places.get_or_init(|| places::Places::new(&self.items, &self.boxes));
+            let live = |id: &u64| places.around(*id).is_some() || apart.contains(id);
+            self.selected.retain(live);
+            self.highlighted.retain(live);
         }
     }
 
@@ -775,6 +802,7 @@ impl Scene {
             return;
         }
         self.state = 0;
+        self.places = Default::default();
         let mut edits: HashMap<u64, VecDeque<usize>> = removed_ids
             .iter()
             .map(|id| (*id, VecDeque::new()))
@@ -912,7 +940,10 @@ impl Scene {
     }
     pub fn bounds_of(&self, ids: &[u64]) -> Option<Rect> {
         let set: HashSet<u64> = ids.iter().copied().collect();
-        let shapes = self.among(&set).map(|(i, _)| self.boxes[i]);
+        let whole = set.iter().filter_map(|&id| self.places().around(id));
+        let apart = if set.iter().any(|id| crate::engine::is_piece(*id)) { &self.pieces[..] } else { &[] };
+        let pieces = apart.iter().filter(|p| set.contains(&p.1)).filter_map(|p| self.boxes.get(p.0 as usize).copied());
+        let shapes = whole.chain(pieces);
         let cells = self
             .cell_boxes
             .iter()

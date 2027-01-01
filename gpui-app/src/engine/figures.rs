@@ -48,6 +48,70 @@ pub struct ZoneLine {
     pub filled: bool,
 }
 
+/// The board's zones as they were last read, by item, as long as they do not change. `None` for a teardrop.
+#[derive(Default)]
+pub(super) struct ZoneLines {
+    rev: u64,
+    known: HashMap<(u64, u64), Option<ZoneLine>>,
+}
+impl ZoneLines {
+    /// The document is read anew at `rev`. `since` has the revision it was read at before and which items changed
+    /// after that, if that can be told.
+    pub fn follow(&mut self, rev: u64, since: Option<(u64, impl Fn((u64, u64)) -> bool)>) {
+        match since {
+            Some((was, changed)) if was == self.rev => self.known.retain(|id, _| !changed(*id)),
+            _ => self.known.clear(),
+        }
+        self.rev = rev;
+    }
+    /// The zone with this id at `rev`, through `read` when it is not known.
+    fn line(&mut self, rev: u64, id: (u64, u64), read: impl FnOnce() -> R<Option<ZoneLine>>) -> R<Option<ZoneLine>> {
+        // Between a commit and the next read, and without an id of its own, nothing tells what changed.
+        if rev != self.rev || id == (0, 0) {
+            return read();
+        }
+        if let Some(line) = self.known.get(&id) {
+            return Ok(line.clone());
+        }
+        let line = read()?;
+        self.known.insert(id, line.clone());
+        Ok(line)
+    }
+}
+
+/// A zone without the points of its copper, which are nearly all of it. That it has some can still be told.
+fn without_fills(source: &str) -> String {
+    const FILL: &str = "(filled_polygon";
+    let (mut out, mut kept) = (String::new(), 0);
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    let mut fill = None;
+    for (i, c) in source.bytes().enumerate() {
+        match c {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'(' => {
+                depth += 1;
+                // Only what belongs to the zone itself.
+                if depth == 2 && source[i..].starts_with(FILL) && source.as_bytes().get(i + FILL.len()).is_some_and(|c| !c.is_ascii_alphanumeric() && *c != b'_') {
+                    fill = Some(i + FILL.len());
+                }
+            }
+            b')' => {
+                if depth == 2 && let Some(from) = fill.take() {
+                    out.push_str(&source[kept..from]);
+                    kept = i;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&source[kept..]);
+    out
+}
+
 /// Whether a board `gr_text_box` has a quarter-turn angle: `Some(true)` for 90°/270° (swapped
 /// axes about the centre), `Some(false)` for 0°/180°, `None` for non-orthogonal angles.
 fn textbox_quarter(n: &Sexpr) -> Option<bool> {
@@ -320,34 +384,42 @@ impl Doc {
     }
     /// The zones, without the teardrops, which KiCad looks after.
     pub(super) fn zones(&self) -> R<Vec<ZoneLine>> {
-        let mut out = vec![];
+        let mut out: Vec<ZoneLine> = vec![];
+        let mut known = self.zone_lines.borrow_mut();
         for (t, &id) in self.items.iter().zip(&self.ids) {
             // Those in a footprint are not in the board's own order.
             if self.kind != KB_DOC_BOARD || t.kind != KB_ITEM_ZONE || t.parent != KB_NONE {
                 continue;
             }
-            let n = self.expression(*t)?;
-            if n.key() != "zone" || n.get("attr").is_some_and(|a| a.get("teardrop").is_some()) || out.iter().any(|z: &ZoneLine| z.id == id) {
-                continue;
+            let line = known.line(self.rev, (t.uuid_hi, t.uuid_lo), || self.zone_line(*t, id))?;
+            if let Some(line) = line && !out.iter().any(|z| z.id == id) {
+                out.push(line);
             }
-            let copper = || self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone());
-            let mut layers = vec![];
-            for name in n.get("layers").or(n.get("layer")).map_or(&[][..], |l| &l.items()[1..]).iter().map(Sexpr::text) {
-                match name.as_str() {
-                    "*.Cu" => layers.extend(copper()),
-                    "F&B.Cu" => layers.extend(["F.Cu".into(), "B.Cu".into()]),
-                    _ => layers.push(name),
-                }
-            }
-            let place = |p: &Sexpr| match p.key() {
-                "arc" => ["start", "mid", "end"].iter().filter_map(|k| p.xy(k)).collect(),
-                _ => p.num(0).zip(p.num(1)).map(|(x, y)| [x, y]).into_iter().collect::<Vec<XY>>(),
-            };
-            let outline = n.all("polygon").filter_map(|p| p.get("pts")).map(|p| p.items()[1..].iter().flat_map(place).collect()).collect();
-            let priority = n.get("priority").and_then(|p| p.arg(0).parse().ok()).unwrap_or(0);
-            out.push(ZoneLine { id, priority, layers, outline, rule: n.get("keepout").is_some(), filled: n.get("filled_polygon").is_some() });
         }
         Ok(out)
+    }
+    /// What the file has of one zone, apart from its copper. `None` for a teardrop.
+    fn zone_line(&self, t: Raw, id: u64) -> R<Option<ZoneLine>> {
+        let n = sexpr::parse(&without_fills(&self.source(t)?)).map_err(|e| format!("Item parse: {e:?}"))?;
+        if n.key() != "zone" || n.get("attr").is_some_and(|a| a.get("teardrop").is_some()) {
+            return Ok(None);
+        }
+        let copper = || self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone());
+        let mut layers = vec![];
+        for name in n.get("layers").or(n.get("layer")).map_or(&[][..], |l| &l.items()[1..]).iter().map(Sexpr::text) {
+            match name.as_str() {
+                "*.Cu" => layers.extend(copper()),
+                "F&B.Cu" => layers.extend(["F.Cu".into(), "B.Cu".into()]),
+                _ => layers.push(name),
+            }
+        }
+        let place = |p: &Sexpr| match p.key() {
+            "arc" => ["start", "mid", "end"].iter().filter_map(|k| p.xy(k)).collect(),
+            _ => p.num(0).zip(p.num(1)).map(|(x, y)| [x, y]).into_iter().collect::<Vec<XY>>(),
+        };
+        let outline = n.all("polygon").filter_map(|p| p.get("pts")).map(|p| p.items()[1..].iter().flat_map(place).collect()).collect();
+        let priority = n.get("priority").and_then(|p| p.arg(0).parse().ok()).unwrap_or(0);
+        Ok(Some(ZoneLine { id, priority, layers, outline, rule: n.get("keepout").is_some(), filled: n.get("filled_polygon").is_some() }))
     }
     pub(super) fn unfill(&self, ids: &[u64]) -> R<Batch> {
         let mut batch = Batch::default();
@@ -394,6 +466,59 @@ impl Doc {
 mod tests {
     use super::*;
     use crate::editors::corners::Grip;
+
+    #[test]
+    fn the_copper_of_a_zone_is_left_out_and_nothing_else() {
+        let zone = r#"(zone (net 1) (net_name "a\")(filled_polygon") (layers "F.Cu" "B.Cu") (priority 3)
+            (fill yes (filled_polygon_x 1) (in (filled_polygon 2)))
+            (polygon (pts (xy 1 2) (xy 3 4)))
+            (filled_polygon (layer "F.Cu") (island) (pts (xy 1 2) (arc (start 1 1) (mid 2 2) (end 3 3))))
+            (filled_polygon
+                (layer "B.Cu)") (pts (xy 5 6))) (after yes))"#;
+        let want = sexpr::parse(&zone.replace(r#" (layer "F.Cu") (island) (pts (xy 1 2) (arc (start 1 1) (mid 2 2) (end 3 3)))"#, "").replace(r#"(layer "B.Cu)") (pts (xy 5 6))"#, "")).unwrap();
+        let got = sexpr::parse(&without_fills(zone)).unwrap();
+        assert_eq!(got, want);
+        assert_eq!(got.all("filled_polygon").count(), 2);
+        for plain in ["(zone)", "(zone (polygon (pts (xy 1 2))))", ""] {
+            assert_eq!(without_fills(plain), plain);
+        }
+    }
+
+    #[test]
+    fn a_zone_is_read_again_only_when_it_changed() {
+        let zone = |id: u64| ZoneLine { id, priority: 0, layers: vec!["F.Cu".into()], outline: vec![], rule: false, filled: true };
+        let reads = std::cell::Cell::new(0);
+        let mut lines = ZoneLines::default();
+        let mut ask = |lines: &mut ZoneLines, rev: u64, id: u64| {
+            let was = reads.get();
+            let line = lines.line(rev, (1, id), || {
+                reads.set(reads.get() + 1);
+                Ok(Some(zone(id)))
+            });
+            assert_eq!(line.unwrap().unwrap(), zone(id));
+            reads.get() > was
+        };
+        lines.follow(4, None::<(u64, fn((u64, u64)) -> bool)>);
+        assert!(ask(&mut lines, 4, 7) && ask(&mut lines, 4, 8));
+        assert!(!ask(&mut lines, 4, 7) && !ask(&mut lines, 4, 8));
+        // Something was committed and the document not read since.
+        assert!(ask(&mut lines, 5, 7) && ask(&mut lines, 5, 7));
+        // Only the one that changed.
+        lines.follow(5, Some((4, |id| id == (1, 8))));
+        assert!(!ask(&mut lines, 5, 7) && ask(&mut lines, 5, 8) && !ask(&mut lines, 5, 8));
+        // Read at another revision than what the changes count from, or nobody can tell what changed.
+        lines.follow(7, Some((6, |_| false)));
+        assert!(ask(&mut lines, 7, 7));
+        lines.follow(8, None::<(u64, fn((u64, u64)) -> bool)>);
+        assert!(ask(&mut lines, 8, 7));
+        // What has no id, and what cannot be read, is not kept.
+        for _ in 0..2 {
+            let mut read = false;
+            lines.line(8, (0, 0), || { read = true; Ok(None) }).unwrap();
+            assert!(read);
+            assert!(lines.line(8, (1, 9), || Err("no".into())).is_err());
+        }
+    }
 
     #[test]
     fn footprint_curves_seed_tangents_in_board_coordinates() {

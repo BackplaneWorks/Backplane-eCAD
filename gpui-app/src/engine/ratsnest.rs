@@ -45,6 +45,19 @@ fn boxes_by_run(shapes: impl Iterator<Item = (u64, [f64; 4])>) -> HashMap<u64, [
 /// By net, a digest of its copper, the lines found for it, and per-endpoint copper/owner metadata.
 pub(super) type Known = HashMap<String, (u64, Vec<[XY; 2]>, Vec<crate::canvas::AirwireMeta>)>;
 
+/// The bodies of footprints that were under the pointer, with the drawing and the revision they are of.
+pub(super) type Bodies = (Option<(u64, u64)>, HashMap<u64, Body>);
+/// A footprint without its texts, for telling whether a point is on it.
+pub(super) struct Body {
+    /// The shapes it has in the scene.
+    places: Vec<u32>,
+    drawn: bool,
+    tf_box: [f64; 4],
+    /// Until the hull is asked for.
+    points: Option<Vec<XY>>,
+    hull: Vec<XY>,
+}
+
 struct Digest(u64);
 impl Digest {
     fn add(&mut self, bits: u64) {
@@ -83,66 +96,85 @@ impl Doc {
         Ok(())
     }
 
+    /// The names of all nets, and for each item which of them it has, or `KB_NONE`.
+    fn numbered_nets(&self) -> R<(Vec<&str>, Vec<u32>)> {
+        let (mut names, mut by_name, mut by_place) = (vec![], HashMap::new(), HashMap::new());
+        let mut of = Vec::with_capacity(self.items.len());
+        for t in &self.items {
+            if t.net_len == 0 {
+                of.push(KB_NONE);
+                continue;
+            }
+            of.push(match by_place.get(&(t.net_off, t.net_len)) {
+                Some(&net) => net,
+                None => {
+                    let name = self.text_at(t.net_off, t.net_len)?;
+                    let net = *by_name.entry(name).or_insert_with(|| {
+                        names.push(name);
+                        names.len() as u32 - 1
+                    });
+                    by_place.insert((t.net_off, t.net_len), net);
+                    net
+                }
+            });
+        }
+        Ok((names, of))
+    }
+
     pub(super) fn unrouted(&mut self) -> R<Vec<Unrouted>> {
-        let mut pad_by_shape: HashMap<u32, u64> = HashMap::new();
-        if let Some(scene) = self.scene.as_ref() {
-            for &(shape_idx, piece_id) in scene.pieces.iter() {
-                if super::is_pad(piece_id) {
-                    pad_by_shape.insert(shape_idx, piece_id);
-                }
-            }
-        }
         let jumpers = self.jumpers()?;
-        let mut digests: HashMap<&str, Digest> = HashMap::new();
-        let mut shape_idx = 0u32;
-        if let Some(scene) = self.scene.as_ref()
-            && self.kind == KB_DOC_BOARD
-            && self.owners.len() == scene.items().len()
-        {
-            let copper_layers: HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
-            for (idx, (item, &owner)) in scene.items().iter().zip(&self.owners).enumerate() {
-                let t = self.items[owner as usize];
-                if t.net_len > 0 && copper_layers.contains(&item.layer) && !item.shape.is_text() {
-                    let net = self.text_at(t.net_off, t.net_len)?;
-                    let pad_id = pad_by_shape.get(&(idx as u32)).copied().unwrap_or(0);
-                    let d = digests.entry(net).or_insert(Digest(0));
-                    d.add((item.layer as u32 as u64) << 32 | t.kind as u64);
-                    d.add(item.id);
-                    d.add(pad_id);
-                    d.add(jumpers.get(&owner).map_or(0, |n| u64::from(*n) + 1));
-                    d.shape(&item.shape);
-                }
-            }
-            shape_idx = scene.items().len() as u32;
-        }
-        let _ = shape_idx;
-        let mut known: Known = HashMap::with_capacity(digests.len());
-        let mut changed: HashMap<&str, Vec<(Copper, u64, u64, i32)>> = HashMap::new();
-        for (net, d) in &digests {
-            match self.airwires.get(*net) {
-                Some(old) if old.0 == d.0 => drop(known.insert((*net).into(), old.clone())),
-                _ => drop(changed.insert(net, vec![])),
-            }
-        }
-        if !changed.is_empty() {
-            if let Some(scene) = self.scene.as_ref()
-                && self.kind == KB_DOC_BOARD
-                && self.owners.len() == scene.items().len()
-            {
-                let copper_layers: HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
-                for (idx, (item, &owner)) in scene.items().iter().zip(&self.owners).enumerate() {
-                    let t = self.items[owner as usize];
-                    if t.net_len > 0 && copper_layers.contains(&item.layer) && !item.shape.is_text() {
-                        let net = self.text_at(t.net_off, t.net_len)?;
-                        if let Some(copper) = changed.get_mut(net) {
-                            let pad_id = pad_by_shape.get(&(idx as u32)).copied().unwrap_or(0);
-                            copper.push((Copper::new(item, owner, t.kind).joined(&jumpers), item.id, pad_id, item.layer));
-                        }
+        // A board has many more shapes than items and nets, so what goes for each shape is looked up by number.
+        let scene = self.scene.as_ref().filter(|scene| self.kind == KB_DOC_BOARD && self.owners.len() == scene.items().len());
+        let (names, net_of) = if scene.is_some() { self.numbered_nets()? } else { Default::default() };
+        let copper_layers: HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
+        // Every copper shape that has a net, with the numbers of its net and its pad.
+        let each = |f: &mut dyn FnMut(&Item, u32, Raw, usize, u64)| {
+            let Some(scene) = scene else { return };
+            let mut pads = scene.pieces.iter().filter(|p| super::is_pad(p.1)).peekable();
+            let mut last = (i32::MIN, false);
+            for (i, (item, &owner)) in scene.items().iter().zip(&self.owners).enumerate() {
+                let mut pad = 0;
+                while let Some(p) = pads.next_if(|p| p.0 as usize <= i) {
+                    if p.0 as usize == i {
+                        pad = p.1;
                     }
                 }
+                if last.0 != item.layer {
+                    last = (item.layer, copper_layers.contains(&item.layer));
+                }
+                let net = net_of[owner as usize];
+                if net != KB_NONE && last.1 && !item.shape.is_text() {
+                    f(item, owner, self.items[owner as usize], net as usize, pad);
+                }
             }
+        };
+        let mut digests: Vec<Option<Digest>> = names.iter().map(|_| None).collect();
+        each(&mut |item, owner, t, net, pad| {
+            let d = digests[net].get_or_insert(Digest(0));
+            d.add((item.layer as u32 as u64) << 32 | t.kind as u64);
+            d.add(item.id);
+            d.add(pad);
+            d.add(jumpers.get(&owner).map_or(0, |n| u64::from(*n) + 1));
+            d.shape(&item.shape);
+        });
+        let digests: Vec<Option<u64>> = digests.into_iter().map(|d| d.map(|d| d.0)).collect();
+        let mut known: Known = HashMap::with_capacity(digests.len());
+        let mut changed: Vec<Option<Vec<(Copper, u64, u64, i32)>>> = digests.iter().map(|_| None).collect();
+        for (i, digest) in digests.iter().enumerate() {
+            let Some(digest) = digest else { continue };
+            match self.airwires.get(names[i]) {
+                Some(old) if old.0 == *digest => drop(known.insert(names[i].into(), old.clone())),
+                _ => changed[i] = Some(vec![]),
+            }
+        }
+        if changed.iter().any(Option::is_some) {
+            each(&mut |item, owner, t, net, pad| {
+                if let Some(copper) = &mut changed[net] {
+                    copper.push((Copper::new(item, owner, t.kind).joined(&jumpers), item.id, pad, item.layer));
+                }
+            });
             // The largest first, so that no thread is left alone with it.
-            let mut work: Vec<(&str, Vec<(Copper, u64, u64, i32)>)> = changed.into_iter().collect();
+            let mut work: Vec<(usize, Vec<(Copper, u64, u64, i32)>)> = changed.into_iter().enumerate().filter_map(|(net, copper)| Some((net, copper?))).collect();
             work.sort_by_key(|w| w.1.len());
             let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8).min(work.len().div_ceil(16));
             let work = std::sync::Mutex::new(work);
@@ -175,7 +207,7 @@ impl Doc {
                 let joined = join_with_ids(groups);
                 let mut lines = Vec::with_capacity(joined.len());
                 let mut meta = Vec::with_capacity(joined.len());
-                let net_hash = crate::canvas::net_key(net);
+                let net_hash = crate::canvas::net_key(names[net]);
                 for ([a, b], [ia, ib]) in joined {
                     lines.push([a, b]);
                     let (la, oa, pa) = island_maps[ia].get(&a.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0, 0));
@@ -189,7 +221,7 @@ impl Doc {
                 run();
             });
             for (net, lines, meta) in found.into_inner().unwrap() {
-                known.insert(net.into(), (digests[net].0, lines, meta));
+                known.insert(names[net].into(), (digests[net].unwrap_or_default(), lines, meta));
             }
         }
         let mut out: Vec<Unrouted> = known
@@ -451,10 +483,9 @@ impl Doc {
                 let f_silk = self.layers.iter().find(|l| l.name == "F.SilkS").map(|l| l.id);
                 let b_silk = self.layers.iter().find(|l| l.name == "B.SilkS").map(|l| l.id);
                 let on_silk = |layer: i32| f_silk == Some(layer) || b_silk == Some(layer);
-                let mut pieces_iter = scene.pieces.iter().peekable();
-                for (i, item) in scene.items().iter().enumerate() {
-                    while pieces_iter.next_if(|p| (p.0 as usize) < i).is_some() {}
-                    if !on_silk(item.layer) || !scene.shows(i) {
+                for i in scene.places().on(on_silk) {
+                    let item = &scene.items()[i];
+                    if !scene.shows(i) {
                         continue;
                     }
                     let owner_raw = self
@@ -513,7 +544,7 @@ impl Doc {
                             }
                         }
                     }
-                    let piece_id = pieces_iter.peek().filter(|p| p.0 as usize == i).map(|p| p.1);
+                    let piece_id = scene.piece_at(i);
                     let target_id = if let Some(pid) = piece_id.filter(|&p| !pieces::is_pad(p)) {
                         Some(pid)
                     } else if self
@@ -547,7 +578,7 @@ impl Doc {
                 };
                 if !only { break; }
             }
-            if only && scene.items().iter().enumerate().any(|(i, item)| item.id == area && scene.shows(i)) {
+            if only && scene.places().of(area).any(|i| scene.shows(i)) {
                 found.insert(0, area);
             }
         }
@@ -565,7 +596,7 @@ impl Doc {
     /// Puts the cell that is at `at` before its table, also where the click is on a letter or a line of it.
     fn cells_first(&self, at: XY, t: f64, scene: &Scene, found: &mut Vec<u64>) {
         for &table in self.pieces.table_cells.keys() {
-            if !scene.items().iter().any(|it| it.id == table) {
+            if scene.places().around(table).is_none() {
                 continue;
             }
             let Some(cell) = self.table_cell_at(table, at, t) else { continue };
@@ -886,10 +917,8 @@ impl Doc {
                 }
             }
         } else {
-            for item in scene.items() {
-                if item.id == id {
-                    best = best.min(shape_dist(&item.shape));
-                }
+            for i in scene.places().of(id) {
+                best = best.min(shape_dist(&scene.items()[i].shape));
             }
         }
         best
@@ -918,11 +947,7 @@ impl Doc {
             .get(&id)
             .and_then(|&k| self.items.get(k))
             .is_some_and(|r| matches!(r.kind, KB_ITEM_TEXT | KB_ITEM_FIELD | KB_ITEM_GRAPHIC));
-        is_silk_type
-            && scene
-                .items()
-                .iter()
-                .any(|item| item.id == id && on_silk(item.layer))
+        is_silk_type && scene.places().of(id).any(|i| on_silk(scene.items()[i].layer))
     }
 
     /// Text-free body AABB (`FOOTPRINT::GetBoundingBox(false)`, `footprint.cpp:2413-2450`) for a
@@ -938,13 +963,9 @@ impl Doc {
             .collect();
         let mut core_bbox: Option<[f64; 4]> = None;
         let mut all_bbox: Option<[f64; 4]> = None;
-        let mut pieces_iter = scene.pieces.iter().peekable();
-        for (i, item) in scene.items().iter().enumerate() {
-            while pieces_iter.next_if(|p| (p.0 as usize) < i).is_some() {}
-            if item.id != fp_id {
-                continue;
-            }
-            let piece_id = pieces_iter.peek().filter(|p| p.0 as usize == i).map(|p| p.1);
+        for i in scene.places().of(fp_id) {
+            let item = &scene.items()[i];
+            let piece_id = scene.piece_at(i);
             let is_text_or_img = if has_owners {
                 self.owners
                     .get(i)
@@ -1019,10 +1040,7 @@ impl Doc {
                 return false;
             }
         }
-        scene
-            .items()
-            .iter()
-            .any(|item| item.id == id && item.layer == active_layer)
+        scene.places().of(id).any(|i| scene.items()[i].layer == active_layer)
     }
 
     /// Visible board footprints whose convex body hull (pads + drawings, excluding text fields)
@@ -1075,14 +1093,15 @@ impl Doc {
                     _ => self.items.get(owner.parent as usize).filter(|p| p.kind == KB_ITEM_FOOTPRINT),
                 }
             };
-            let mut places = scene.pieces.iter().peekable();
-            let aabbs = boxes_by_run(scene.items().iter().zip(scene.boxes()).enumerate().filter_map(|(i, (item, b))| {
-                while places.next_if(|p| (p.0 as usize) < i).is_some() {}
+            // Only of those with anything here. The margin is for what gets lost in adding `tol`: the boxes below decide.
+            let far = tol + 1e-6;
+            let near = scene.places().over([at[0] - far, at[1] - far, at[0] + far, at[1] + far]);
+            let aabbs = boxes_by_run(near.flat_map(|(_, places)| places).filter_map(|i| {
+                let (item, b) = (&scene.items()[i], &scene.boxes()[i]);
                 let raw = if has_owners {
                     on_footprint(i)?
                 } else {
-                    let piece = places.peek().filter(|p| p.0 as usize == i).map(|p| p.1);
-                    if piece.is_some_and(|p| !pieces::is_pad(p)) || matches!(item.shape, Shape::Text(..) | Shape::Strokes(..)) {
+                    if scene.piece_at(i).is_some_and(|p| !pieces::is_pad(p)) || matches!(item.shape, Shape::Text(..) | Shape::Strokes(..)) {
                         return None;
                     }
                     self.index.get(&item.id).and_then(|&k| self.items.get(k)).filter(|t| t.kind == KB_ITEM_FOOTPRINT)?
@@ -1104,6 +1123,59 @@ impl Doc {
         if candidates.is_empty() {
             return Vec::new();
         }
+        // A body stays what it is as long as the drawing does. Only what is shown of it can change.
+        let keyed = has_owners.then(|| scene.named_state()).flatten().map(|state| (state, self.rev));
+        let mut kept = self.bodies.borrow_mut();
+        if keyed.is_none() || kept.0 != keyed {
+            *kept = (keyed, HashMap::new());
+        }
+        let mut matched: Vec<(f64, f64, [f64; 4], f64, u64)> = Vec::new();
+        for id in candidates {
+            let body = kept.1.entry(id).or_insert_with(|| self.footprint_body(id, scene));
+            if !body.drawn || !body.places.iter().any(|&i| scene.shows(i as usize)) {
+                continue;
+            }
+            // Two-test collector gate (`collectors.cpp:438,516`): require `at` inside `tf_box ± tol` BEFORE running `convex_hull_2d`,
+            // which also avoids computing hulls for footprints whose text-free box misses `at`.
+            let tf_box = body.tf_box;
+            if at[0] < tf_box[0] - tol
+                || at[0] > tf_box[2] + tol
+                || at[1] < tf_box[1] - tol
+                || at[1] > tf_box[3] + tol
+            {
+                continue;
+            }
+            if let Some(points) = body.points.take() {
+                body.hull = convex_hull_2d(outermost(points));
+            }
+            let hull = &body.hull;
+            let hull_dist = hull_distance(at, hull);
+            if hull_dist <= tol + 1e-9 {
+                let area = convex_hull_area(hull);
+                let (cx, cy) = hull.iter().fold((0.0, 0.0), |acc, p| (acc.0 + p[0], acc.1 + p[1]));
+                let n = hull.len().max(1) as f64;
+                let dist = (at[0] - cx / n).hypot(at[1] - cy / n);
+                matched.push((hull_dist, area, tf_box, dist, id));
+            }
+        }
+        let min_dist = matched.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
+        let tier_limit = min_dist + (if tol > 0.0 { tol * 0.2 } else { 0.0 }) + 1e-9;
+        matched.sort_by(|a, b| {
+            let ta = a.0 <= tier_limit;
+            let tb = b.0 <= tier_limit;
+            (!ta)
+                .cmp(&(!tb))
+                .then_with(|| if ta { std::cmp::Ordering::Equal } else { a.0.total_cmp(&b.0) })
+                .then(a.1.total_cmp(&b.1))
+                .then(a.3.total_cmp(&b.3))
+                .then(a.4.cmp(&b.4))
+        });
+        matched
+    }
+
+    /// What `footprint_bodies_with_area_at` has to know of one footprint, wherever the pointer is.
+    fn footprint_body(&self, id: u64, scene: &Scene) -> Body {
+        let has_owners = self.owners.len() == scene.items().len();
         let annotation_layers: HashSet<i32> = self
             .layers
             .iter()
@@ -1178,25 +1250,17 @@ impl Doc {
                 by_order.get(&owner_idx).copied().unwrap_or(false)
             }
         };
-        // Pass 2: collect hull points, visibility, and text-free body boxes ONLY for the 0–2
-        // AABB-matching footprints.
-        let mut pts_by_fp: HashMap<u64, Vec<XY>> = HashMap::new();
-        let mut user_text_ink: HashMap<(u64, u32), (XY, f64, f64, [f64; 4])> = HashMap::new();
-        let mut has_visible_body: HashSet<u64> = HashSet::new();
-        let mut core_aabbs: HashMap<u64, [f64; 4]> = HashMap::new();
-        let mut all_body_aabbs: HashMap<u64, [f64; 4]> = HashMap::new();
-        let mut last = (0, candidates.contains(&0));
-        let mut pieces_iter = scene.pieces.iter().peekable();
-        for (i, item) in scene.items().iter().enumerate() {
-            // Nearly all shapes are of something else, and those of one item follow each other.
-            if last.0 != item.id {
-                last = (item.id, candidates.contains(&item.id));
-            }
-            if !last.1 {
-                continue;
-            }
-            while pieces_iter.next_if(|p| (p.0 as usize) < i).is_some() {}
-            let piece_id = pieces_iter.peek().filter(|p| p.0 as usize == i).map(|p| p.1);
+        // Its hull points and text-free body box.
+        let (mut points, mut drawn, mut places) = (Vec::new(), false, Vec::new());
+        let mut user_text_ink: BTreeMap<u32, (XY, f64, f64, [f64; 4])> = BTreeMap::new();
+        let mut core_aabb: Option<[f64; 4]> = None;
+        let mut all_body_aabb: Option<[f64; 4]> = None;
+        let grow = |a: &mut Option<[f64; 4]>, b: [f64; 4]| {
+            *a = Some(a.map_or(b, |a| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]));
+        };
+        for i in scene.places().of(id) {
+            let item = &scene.items()[i];
+            let piece_id = scene.piece_at(i);
             let (in_hull, in_text_free) = if has_owners {
                 let owner_idx = self.owners[i];
                 match self.items.get(owner_idx as usize).map(|r| r.kind) {
@@ -1214,24 +1278,12 @@ impl Doc {
             if !in_hull {
                 continue;
             }
-            if scene.shows(i) {
-                has_visible_body.insert(item.id);
-            }
+            places.push(i as u32);
             if in_text_free {
                 let b = item.bounds();
-                all_body_aabbs
-                    .entry(item.id)
-                    .and_modify(|a| {
-                        *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
-                    })
-                    .or_insert(b);
+                grow(&mut all_body_aabb, b);
                 if !annotation_layers.contains(&item.layer) {
-                    core_aabbs
-                        .entry(item.id)
-                        .and_modify(|a| {
-                            *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
-                        })
-                        .or_insert(b);
+                    grow(&mut core_aabb, b);
                 }
             } else if has_owners {
                 // KiCad `PCB_TEXT::buildBoundingHull` (`pcb_text.cpp:756-781, 857-865`): unrotate all rendered ink primitives of an
@@ -1249,7 +1301,7 @@ impl Doc {
                         .get(&key)
                         .map(|&(o, s, c, _)| (o, s, c))
                         .unwrap_or(([mm(raw.at_x), mm(raw.at_y)], 0.0, 1.0));
-                    let entry = user_text_ink.entry((item.id, owner_idx)).or_insert((
+                    let entry = user_text_ink.entry(owner_idx).or_insert((
                         origin,
                         sin,
                         cos,
@@ -1296,74 +1348,34 @@ impl Doc {
             collect_shape_hull_points_with_min(
                 &item.shape,
                 if is_pad { 16.0 } else { 8.0 },
-                pts_by_fp.entry(item.id).or_default(),
+                &mut points,
             );
+            drawn = true;
         }
-        for ((fp_id, _), (origin, sin, cos, [u0, v0, u1, v1])) in user_text_ink {
+        for (origin, sin, cos, [u0, v0, u1, v1]) in user_text_ink.into_values() {
             if u0 <= u1 && v0 <= v1 {
-                let dst = pts_by_fp.entry(fp_id).or_default();
+                drawn = true;
                 for [u, v] in [[u0, v0], [u1, v0], [u1, v1], [u0, v1]] {
-                    dst.push([origin[0] + u * cos + v * sin, origin[1] - u * sin + v * cos]);
+                    points.push([origin[0] + u * cos + v * sin, origin[1] - u * sin + v * cos]);
                 }
             }
         }
-        let mut matched: Vec<(f64, f64, [f64; 4], f64, u64)> = Vec::new();
-        for (id, pts) in pts_by_fp {
-            if !has_visible_body.contains(&id) {
-                continue;
-            }
-            // KiCad `FOOTPRINT::GetBoundingBox(false)` (`footprint.cpp:2413`): always seed ±0.25 mm
-            // around the footprint anchor, unioned with non-annotation body geometry (falling back
-            // to all body geometry when only annotation drawings exist).
-            let anchor_seed = self
-                .index
-                .get(&id)
-                .and_then(|&k| self.items.get(k))
-                .map(|raw| {
-                    let (ax, ay) = (mm(raw.at_x), mm(raw.at_y));
-                    [ax - 0.25, ay - 0.25, ax + 0.25, ay + 0.25]
-                });
-            let tf_box = match (
-                core_aabbs.get(&id).or_else(|| all_body_aabbs.get(&id)).copied(),
-                anchor_seed,
-            ) {
-                (Some(b), Some(s)) => [b[0].min(s[0]), b[1].min(s[1]), b[2].max(s[2]), b[3].max(s[3])],
-                (Some(b), None) => b,
-                (None, Some(s)) => s,
-                (None, None) => [0.0; 4],
-            };
-            // Two-test collector gate (`collectors.cpp:438,516`): require `at` inside `tf_box ± tol` BEFORE running `convex_hull_2d`,
-            // which also avoids computing hulls for footprints whose text-free box misses `at`.
-            if at[0] < tf_box[0] - tol
-                || at[0] > tf_box[2] + tol
-                || at[1] < tf_box[1] - tol
-                || at[1] > tf_box[3] + tol
-            {
-                continue;
-            }
-            let hull = convex_hull_2d(pts);
-            let hull_dist = hull_distance(at, &hull);
-            if hull_dist <= tol + 1e-9 {
-                let area = convex_hull_area(&hull);
-                let (cx, cy) = hull.iter().fold((0.0, 0.0), |acc, p| (acc.0 + p[0], acc.1 + p[1]));
-                let n = hull.len().max(1) as f64;
-                let dist = (at[0] - cx / n).hypot(at[1] - cy / n);
-                matched.push((hull_dist, area, tf_box, dist, id));
-            }
+        // KiCad `FOOTPRINT::GetBoundingBox(false)` (`footprint.cpp:2413`): always seed ±0.25 mm
+        // around the footprint anchor, unioned with non-annotation body geometry (falling back
+        // to all body geometry when only annotation drawings exist).
+        let anchor_seed = self
+            .index
+            .get(&id)
+            .and_then(|&k| self.items.get(k))
+            .map(|raw| {
+                let (ax, ay) = (mm(raw.at_x), mm(raw.at_y));
+                [ax - 0.25, ay - 0.25, ax + 0.25, ay + 0.25]
+            });
+        let mut tf_box = core_aabb.or(all_body_aabb);
+        if let Some(seed) = anchor_seed {
+            grow(&mut tf_box, seed);
         }
-        let min_dist = matched.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
-        let tier_limit = min_dist + (if tol > 0.0 { tol * 0.2 } else { 0.0 }) + 1e-9;
-        matched.sort_by(|a, b| {
-            let ta = a.0 <= tier_limit;
-            let tb = b.0 <= tier_limit;
-            (!ta)
-                .cmp(&(!tb))
-                .then_with(|| if ta { std::cmp::Ordering::Equal } else { a.0.total_cmp(&b.0) })
-                .then(a.1.total_cmp(&b.1))
-                .then(a.3.total_cmp(&b.3))
-                .then(a.4.cmp(&b.4))
-        });
-        matched
+        Body { places, drawn, tf_box: tf_box.unwrap_or_default(), points: Some(points), hull: vec![] }
     }
 
     /// KiCad 17.4 `GuessSelectionCandidates` coverage area score for an exact 1 px board hit:
@@ -1383,14 +1395,12 @@ impl Doc {
         }
         if let Some(raw) = self.index.get(&id).and_then(|&k| self.items.get(k)) {
             if raw.kind == KB_ITEM_TRACK {
-                for item in scene.items() {
-                    if item.id == id {
-                        match item.shape {
-                            Shape::Line(_, _, w) | Shape::Arc(_, _, _, _, w) if w > 0.0 => {
-                                return w * w;
-                            }
-                            _ => {}
+                for i in scene.places().of(id) {
+                    match scene.items()[i].shape {
+                        Shape::Line(_, _, w) | Shape::Arc(_, _, _, _, w) if w > 0.0 => {
+                            return w * w;
                         }
+                        _ => {}
                     }
                 }
             } else if raw.kind == KB_ITEM_VIA {
@@ -1449,10 +1459,11 @@ impl Doc {
         // A piece of a footprint must itself be visible, the footprint only some of it.
         let mut seen = vec![false; hits.len()];
         let mut drawn = vec![false; hits.len()];
-        for (i, (item, &owner)) in scene.items().iter().zip(&self.owners).enumerate() {
-            if !ids.contains(&item.id) {
-                continue;
-            }
+        let mut each = ids.clone();
+        each.sort_unstable();
+        each.dedup();
+        for i in each.iter().flat_map(|&id| scene.places().of(id)) {
+            let (item, owner) = (&scene.items()[i], self.owners[i]);
             let shown = scene.shows(i);
             for (k, &hit) in hits.iter().enumerate() {
                 let whole = self.items[hit as usize].kind == KB_ITEM_FOOTPRINT && ids[k] == item.id;
@@ -1475,7 +1486,12 @@ impl Doc {
         let at_nm = at.map(nm);
         let away = |q: XY| ((at_nm[0] - q[0]).powi(2) + (at_nm[1] - q[1]).powi(2)).sqrt();
         let mut under = vec![];
-        for (shape, owner) in scene.items().iter().zip(&self.owners).filter(|(_, o)| items.contains(o)) {
+        let mut ids: Vec<u64> = items.iter().filter_map(|&i| self.ids.get(i as usize).copied()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut places: Vec<usize> = ids.iter().flat_map(|&id| scene.places().of(id)).filter(|&i| items.contains(&self.owners[i])).collect();
+        places.sort_unstable();
+        for (shape, owner) in places.into_iter().map(|i| (&scene.items()[i], &self.owners[i])) {
             let within = match &shape.shape {
                 Shape::Line(a, b, w) => {
                     let (a, b) = (a.map(nm), b.map(nm));
@@ -1646,6 +1662,28 @@ fn cross2(o: XY, a: XY, b: XY) -> f64 {
 }
 
 /// Andrew's monotone chain 2D convex hull (CCW order, no collinear/duplicate vertices).
+/// Without most of the points that are well inside the others, which the hull does not go by. Sorting them is what
+/// takes time.
+fn outermost(mut pts: Vec<XY>) -> Vec<XY> {
+    if pts.len() < 64 {
+        return pts;
+    }
+    const WAYS: [XY; 8] = [[1., 0.], [1., 1.], [0., 1.], [-1., 1.], [-1., 0.], [-1., -1.], [0., -1.], [1., -1.]];
+    pts.retain(|p| p[0].is_finite() && p[1].is_finite());
+    let along = |w: XY, p: &XY| w[0] * p[0] + w[1] * p[1];
+    let ends = WAYS.map(|w| pts.iter().copied().max_by(|a, b| along(w, a).total_cmp(&along(w, b))).unwrap_or_default());
+    // Between two ends, turned inwards, and how far a point has to be from the line to be left out.
+    let sides: Vec<(XY, XY)> = (0..8).map(|i| (ends[i], ends[(i + 1) % 8])).filter(|(a, b)| a != b).map(|(a, b)| {
+        let (x, y) = (b[0] - a[0], b[1] - a[1]);
+        let long = x.hypot(y);
+        (a, [-y / long, x / long])
+    }).collect();
+    if sides.len() >= 3 {
+        pts.retain(|p| !sides.iter().all(|(a, n)| (p[0] - a[0]) * n[0] + (p[1] - a[1]) * n[1] > 1e-6));
+    }
+    pts
+}
+
 fn convex_hull_2d(mut pts: Vec<XY>) -> Vec<XY> {
     pts.retain(|p| p[0].is_finite() && p[1].is_finite());
     if pts.len() <= 1 {

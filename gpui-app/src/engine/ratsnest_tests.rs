@@ -167,3 +167,26 @@ fn the_box_of_an_item_is_around_all_its_shapes_wherever_they_are() {
     assert_eq!(boxes, [(1, [-5., -1., 3., 7.]), (2, [9., 9., 9., 9.]), (3, [4., 4., 5., 5.])]);
     assert!(super::boxes_by_run(std::iter::empty()).is_empty());
 }
+
+/// The hull of what is left is that of all points.
+#[test]
+fn points_inside_do_not_change_a_hull() {
+    let mut seed = 7u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as f64 / (1u64 << 31) as f64
+    };
+    for count in [70, 300, 3000] {
+        let cloud: Vec<XY> = (0..count).map(|_| [next() * 40. + 100., next() * 25. - 60.]).collect();
+        // Rows of a grid, a circle and a slanted line, whose points lie on the hull or right beside it.
+        let grid: Vec<XY> = (0..count).map(|i| [(i % 20) as f64 * 0.1, (i / 20) as f64 * 0.1]).collect();
+        let round: Vec<XY> = (0..count).map(|i| (i as f64).sin_cos()).map(|(s, c)| [s * 3., c * 3.]).collect();
+        let line: Vec<XY> = (0..count).map(|i| [i as f64 * 0.01, i as f64 * 0.003]).collect();
+        let same: Vec<XY> = vec![[1., 2.]; count];
+        for points in [cloud, grid, round, line, same] {
+            let left = super::outermost(points.clone());
+            assert!(left.len() <= points.len());
+            assert_eq!(super::convex_hull_2d(left), super::convex_hull_2d(points));
+        }
+    }
+}

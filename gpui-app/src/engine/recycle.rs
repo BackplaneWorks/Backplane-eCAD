@@ -222,6 +222,14 @@ impl Before {
         let id = (t.uuid_hi, t.uuid_lo);
         id != (0, 0) && t.kind != KB_ITEM_DIMENSION && self.anew.binary_search(&id).is_err()
     }
+    /// The revision it shows.
+    pub(super) fn rev(&self) -> u64 {
+        self.keep.rev
+    }
+    /// Whether this item is another than it was.
+    pub(super) fn changed(&self, id: (u64, u64)) -> bool {
+        self.anew.binary_search(&id).is_ok()
+    }
     pub(super) fn same_layers(&self, now: &[LayerInfo]) -> bool {
         self.layers == now
     }

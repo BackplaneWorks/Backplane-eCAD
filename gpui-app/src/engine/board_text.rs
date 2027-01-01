@@ -44,6 +44,9 @@ struct Drawn {
 /// So many are kept; more only if one drawing needs them all.
 const MAX_DRAWN: usize = 4096;
 
+/// The texts of one item as its file has them, by their ids.
+type Texts = HashMap<(u64, u64), std::sync::Arc<sexpr::Sexpr>>;
+
 /// The texts known to be in KiCad's own font, plus a pure origin-relative stroke cache
 /// and reusable scratch buffers so repeated labels and post-edit refreshes avoid FFI churn.
 #[derive(Clone, Default)]
@@ -61,7 +64,9 @@ pub(super) struct Fonts {
     brought: (u64, std::sync::Arc<str>),
     /// What the texts of one item say beside what a scene has, as their file does: of the last item asked
     /// for, since its texts follow each other.
-    parts: RefCell<Option<((u64, u64, u64), HashMap<(u64, u64), sexpr::Sexpr>)>>,
+    parts: RefCell<Option<((u64, u64, u64), Texts)>>,
+    /// The same of many items at this revision, read at once for one drawing.
+    read: RefCell<(u64, HashMap<(u64, u64), Texts>)>,
     /// The file just opened has no text in another font.
     pub(super) none: bool,
 }
@@ -76,6 +81,14 @@ impl Fonts {
         let held = contains_bytes(&file, b"(type font)");
         let tree = held.then(|| sexpr::parse(&String::from_utf8_lossy(&file)).ok()).flatten();
         Self { none, brought: marked(tree.as_ref().and_then(brought).unwrap_or_default()), ..Default::default() }
+    }
+    /// What was read for a drawing that is done.
+    pub(super) fn forget_read(&self) {
+        let read = self.read.take().1;
+        if !read.is_empty() {
+            // Taking down so many small pieces holds nobody up there.
+            std::thread::spawn(move || drop(read));
+        }
     }
     /// A drawing is done: if too much is kept, all goes that it did not use.
     fn tidy(&mut self, most: usize) {
@@ -121,34 +134,92 @@ fn sheet_angle(angle: f64) -> f64 {
 }
 
 impl Doc {
+    /// The board's own item that this is in.
+    fn outermost(&self, mut t: Raw) -> Raw {
+        while let Some(up) = self.items.get(t.parent as usize).filter(|_| t.parent != KB_NONE) {
+            t = *up;
+        }
+        t
+    }
     /// A text as the file has it, if there is more to it than usual. One of a footprint or a table is no
     /// item to the engine, so it comes out of the whole.
-    fn as_filed(&self, t: Raw) -> Option<sexpr::Sexpr> {
-        const MORE: [&str; 5] = ["(render_cache", "(face ", "unlocked", "(fp_text_box", "(table"];
-        let mut top = t;
-        while let Some(up) = self.items.get(top.parent as usize).filter(|_| top.parent != KB_NONE) {
-            top = *up;
-        }
+    fn as_filed(&self, t: Raw) -> Option<std::sync::Arc<sexpr::Sexpr>> {
         if t.parent == KB_NONE {
-            return self.expression(t).ok();
+            return self.expression(t).ok().map(Into::into);
         }
-        let key = (self.rev, top.uuid_hi, top.uuid_lo);
+        let top = self.outermost(t);
+        let (own, id) = ((t.uuid_hi, t.uuid_lo), (top.uuid_hi, top.uuid_lo));
+        {
+            let read = self.fonts.read.borrow();
+            if let Some(found) = read.1.get(&id).filter(|_| read.0 == self.rev) {
+                return found.get(&own).cloned();
+            }
+        }
+        let key = (self.rev, id.0, id.1);
         let mut last = self.fonts.parts.borrow_mut();
         if last.as_ref().is_none_or(|l| l.0 != key) {
-            let source = self.source(top).ok()?;
-            let mut found = HashMap::new();
-            if MORE.iter().any(|m| source.contains(m)) {
-                Self::texts_in(&sexpr::parse(&source).ok()?, &mut found);
-            }
-            *last = Some((key, found));
+            *last = Some((key, Self::special_texts(&self.source(top).ok()?)?));
         }
-        last.as_ref()?.1.get(&(t.uuid_hi, t.uuid_lo)).cloned()
+        last.as_ref()?.1.get(&own).cloned()
     }
-    fn texts_in(n: &sexpr::Sexpr, found: &mut HashMap<(u64, u64), sexpr::Sexpr>) {
+    /// The texts in an item that say more than usual.
+    fn special_texts(source: &str) -> Option<Texts> {
+        const MORE: [&str; 5] = ["(render_cache", "(face ", "unlocked", "(fp_text_box", "(table"];
+        let mut found = HashMap::new();
+        if MORE.iter().any(|m| source.contains(m)) {
+            Self::texts_in(&sexpr::parse(source).ok()?, &mut found);
+        }
+        Some(found)
+    }
+    /// Read what the file has of these texts, where there are many. Only the engine is asked one by one.
+    pub(super) fn read_letterings<'a>(&self, prims: impl Iterator<Item = &'a kicad_scene_Prim>) {
+        if self.kind != KB_DOC_BOARD || self.fonts.read.borrow().0 == self.rev && !self.fonts.read.borrow().1.is_empty() {
+            return;
+        }
+        let (mut tops, mut seen) = (vec![], HashSet::new());
+        for p in prims.filter(|p| p.kind == KB_PRIM_TEXT) {
+            let Some(&t) = self.items.get(p.item as usize) else { continue };
+            let angle = mm(p.x2);
+            if t.kind == KB_ITEM_PAD || t.parent == KB_NONE || (t.uuid_hi, t.uuid_lo) == (0, 0) || self.fonts.none && Self::upright(t, None, angle) == angle {
+                continue;
+            }
+            let top = self.outermost(t);
+            if (top.uuid_hi, top.uuid_lo) != (0, 0) && seen.insert((top.uuid_hi, top.uuid_lo)) {
+                tops.push(top);
+            }
+        }
+        if tops.len() < 8 {
+            return;
+        }
+        // They are taken apart on other threads while the next ones are read.
+        let (send, sources) = std::sync::mpsc::channel::<((u64, u64), String)>();
+        let sources = std::sync::Mutex::new(sources);
+        let work = || {
+            let mut out = vec![];
+            loop {
+                let Ok((id, source)) = sources.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return out };
+                out.extend(Self::special_texts(&source).map(|found| (id, found)));
+            }
+        };
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).clamp(2, 8) - 1;
+        let found = std::thread::scope(|scope| {
+            let started: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+            for top in tops {
+                // One that cannot be read is asked for again with its text.
+                if let Ok(source) = self.source(top) {
+                    _ = send.send(((top.uuid_hi, top.uuid_lo), source));
+                }
+            }
+            drop(send);
+            started.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        *self.fonts.read.borrow_mut() = (self.rev, found);
+    }
+    fn texts_in(n: &sexpr::Sexpr, found: &mut Texts) {
         for c in n.items() {
             match c.key() {
                 "fp_text" | "property" | "fp_text_box" | "table_cell" => {
-                    found.extend(board_edits::identity(c).and_then(|u| uuid_words(&u.arg(0))).map(|id| (id, c.clone())));
+                    found.extend(board_edits::identity(c).and_then(|u| uuid_words(&u.arg(0))).map(|id| (id, c.clone().into())));
                 }
                 "table" | "cells" => Self::texts_in(c, found),
                 _ => {}
@@ -363,10 +434,10 @@ impl Doc {
         let sheet = self.kind == KB_DOC_SCHEMATIC;
         let known = self.kind == KB_DOC_BOARD && (t.uuid_hi, t.uuid_lo) != (0, 0);
         let own = if known && (turned || !plain) { self.as_filed(t) } else { None };
-        let angle = turn(own.as_ref());
-        let mut font = own.as_ref().and_then(|n| Self::outlines(n, text));
+        let angle = turn(own.as_deref());
+        let mut font = own.as_deref().and_then(|n| Self::outlines(n, text));
         let mut bars = vec![];
-        let face = if sheet { body_face.map(str::to_owned).or_else(|| self.sheet_face(t)) } else { own.as_ref().and_then(Self::face) };
+        let face = if sheet { body_face.map(str::to_owned).or_else(|| self.sheet_face(t)) } else { own.as_deref().and_then(Self::face) };
         let named = face.is_some();
         let mut laid_line_nm: Option<i64> = None;
         if let Some(face) = face.filter(|_| {

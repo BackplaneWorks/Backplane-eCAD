@@ -709,31 +709,8 @@ impl Picker for Pick<'_> {
     }
     fn within_lasso(&mut self, polygon: &[XY], touching: bool) -> Vec<u64> {
         let _span = crate::profiler::scope("edit", "marquee_within");
-        let mut hits: HashMap<u64, (bool, bool)> = HashMap::new();
-        for (i, item) in self.scene.items().iter().enumerate() {
-            if !self.scene.shows(i) {
-                continue;
-            }
-            let h = crate::engine::select_tools::lasso_hits_shape(
-                &item.shape,
-                item.bounds(),
-                polygon,
-                touching,
-            );
-            hits.entry(item.id)
-                .and_modify(|(any_h, all_h)| {
-                    *any_h |= h;
-                    *all_h &= h;
-                })
-                .or_insert((h, h));
-        }
-        let mut out = Vec::new();
-        for (id, (any_h, all_h)) in hits {
-            if (if touching { any_h } else { all_h }) && self.allowed(id) {
-                out.push(id);
-            }
-        }
-        out
+        let hits = lassoed(self.scene, polygon, touching);
+        hits.into_iter().filter(|&id| self.allowed(id)).collect()
     }
     fn route_start(&mut self, raw: XY, at: XY, layer: &str, way: super::tools::Way) -> Option<Start> {
         let mut reach = self.reach(false);
@@ -917,11 +894,11 @@ impl Picker for Pick<'_> {
                 ids
             }
         };
-        let item_bounds = cached_item_bounds(self.scene);
+        let places = self.scene.places();
         let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
             let mut merged: Option<Rect> = None;
             for &(leaf, depth) in leaves {
-                let Some(&[x0, y0, x1, y1]) = item_bounds.get(&leaf) else { continue };
+                let Some([x0, y0, x1, y1]) = places.around(leaf) else { continue };
                 let pad = 0.25 * (depth as f64);
                 let b = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
                 merged = Some(merged.map_or(b, |m| shared::union(m, b)));
@@ -945,11 +922,11 @@ impl Picker for Pick<'_> {
                 ids
             }
         };
-        let item_bounds = cached_item_bounds(self.scene);
+        let places = self.scene.places();
         let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
             let mut merged: Option<Rect> = None;
             for &(leaf, depth) in leaves {
-                let Some(&[x0, y0, x1, y1]) = item_bounds.get(&leaf) else { continue };
+                let Some([x0, y0, x1, y1]) = places.around(leaf) else { continue };
                 let pad = 0.25 * (depth as f64);
                 let b = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
                 merged = Some(merged.map_or(b, |m| shared::union(m, b)));
@@ -991,18 +968,6 @@ impl Picker for Pick<'_> {
         let found = self.doc.connects(at);
         self.ok(found)
     }
-}
-
-/// Precompute per-item bounding boxes in a single O(S) pass using `Scene::boxes()`,
-/// including hidden shapes just as `Scene::among()` does for whole IDs.
-fn cached_item_bounds(scene: &Scene) -> HashMap<u64, Rect> {
-    let mut out: HashMap<u64, Rect> = HashMap::new();
-    for (item, &b) in scene.items().iter().zip(scene.boxes()) {
-        out.entry(item.id)
-            .and_modify(|cur| *cur = shared::union(*cur, b))
-            .or_insert(b);
-    }
-    out
 }
 
 /// Resolve and guard `Edit::Delete` edits produced by `Mode::Delete` clicks (`pcb_control.cpp:856-891`):
@@ -1067,33 +1032,32 @@ fn overlap(a: Rect, b: Rect) -> bool {
 fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, allowed: &mut dyn FnMut(u64) -> bool) -> Vec<u64> {
     let grow = |a: &mut Option<Rect>, b: Rect| *a = Some(a.map_or(b, |a| shared::union(a, b)));
     // What an item has by itself, and with its pieces.
-    let mut boxes: HashMap<u64, [Option<Rect>; 2]> = HashMap::new();
+    let mut boxes: Vec<(u64, [Option<Rect>; 2])> = vec![];
     // A pin is inside when its line is, whatever its name and number do.
     let lines = pins && !touching;
     let mut parts: HashMap<u64, (u64, [Option<Rect>; 2])> = HashMap::new();
-    let mut next = scene.pieces.iter().peekable();
-    let scene_boxes = scene.boxes();
-    for (i, item) in scene.items().iter().enumerate() {
-        while next.next_if(|p| (p.0 as usize) < i).is_some() {}
-        let piece = next.peek().filter(|p| p.0 as usize == i).map(|p| p.1);
-        if !scene.shows(i) {
-            continue;
-        }
-        let b = scene_boxes.get(i).copied().unwrap_or_else(|| item.bounds());
-        let all = boxes.entry(item.id).or_default();
-        grow(&mut all[1], b);
-        match piece {
-            Some(piece) => {
-                if is_pad(piece) {
-                    grow(&mut all[0], b);
+    // What is nowhere near `area`, shown or not, can neither be in it nor touch it.
+    for (id, places) in scene.places().over(area) {
+        let mut all = [None; 2];
+        for i in places.filter(|&i| scene.shows(i)) {
+            let b = scene.boxes()[i];
+            grow(&mut all[1], b);
+            match scene.piece_at(i) {
+                Some(piece) => {
+                    if is_pad(piece) {
+                        grow(&mut all[0], b);
+                    }
+                    let part = &mut parts.entry(piece).or_insert((id, [None; 2])).1;
+                    grow(&mut part[1], b);
+                    if !lines || is_sheet_field(piece) || !scene.items()[i].shape.is_text() {
+                        grow(&mut part[0], b);
+                    }
                 }
-                let part = &mut parts.entry(piece).or_insert((item.id, [None; 2])).1;
-                grow(&mut part[1], b);
-                if !lines || is_sheet_field(piece) || !item.shape.is_text() {
-                    grow(&mut part[0], b);
-                }
+                None => grow(&mut all[0], b),
             }
-            None => grow(&mut all[0], b),
+        }
+        if all[1].is_some() {
+            boxes.push((id, all));
         }
     }
     let [x, y, r, b] = area;
@@ -1112,6 +1076,20 @@ fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, allowed: &mut d
     }
     ids.sort_unstable();
     ids
+}
+
+/// The items a lasso goes around, or with `touching` those it reaches at all.
+fn lassoed(scene: &Scene, polygon: &[XY], touching: bool) -> Vec<u64> {
+    let Some(around) = polygon.iter().map(|p| [p[0], p[1], p[0], p[1]]).reduce(shared::union) else { return vec![] };
+    // Rounding must not keep out what the closer look would take.
+    let around = [around[0] - 1e-6, around[1] - 1e-6, around[2] + 1e-6, around[3] + 1e-6];
+    let hit = |i: &usize| crate::engine::select_tools::lasso_hits_shape(&scene.items()[*i].shape, scene.boxes()[*i], polygon, touching);
+    let near = scene.places().over(around).filter_map(|(id, places)| {
+        let mut shown = places.filter(|&i| scene.shows(i)).peekable();
+        shown.peek()?;
+        (if touching { shown.any(|i| hit(&i)) } else { shown.all(|i| hit(&i)) }).then_some(id)
+    });
+    near.collect()
 }
 
 /// What the reading thread hands over.
@@ -1217,8 +1195,18 @@ impl Sheet {
     fn refresh(&mut self) -> Result<(), String> {
         let _span = crate::profiler::scope("edit", "sheet_refresh");
         self.shown = self.doc.revision();
-        self.scene.refresh_from(self.doc.scene()?);
-        self.unrouted = self.doc.unrouted()?;
+        let next = self.doc.scene()?;
+        let (scene, doc) = (&mut self.scene, &mut self.doc);
+        self.unrouted = if next.items().len() < canvas::LARGE {
+            scene.refresh_from(next);
+            doc.unrouted()
+        } else {
+            // The two take the longest here and have nothing to do with each other.
+            std::thread::scope(|scope| {
+                scope.spawn(|| scene.refresh_from(next));
+                doc.unrouted()
+            })
+        }?;
         self.layers = self.doc.layers()?;
         self.theme_preset = None;
         self.refresh_net_colors();
@@ -1231,8 +1219,8 @@ impl Sheet {
         self.tools.spreading.lead = None;
         // A variable of the project can have changed what a label is called.
         self.free_ends = None;
-        let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).chain(self.scene.pieces.iter().map(|p| p.1)).collect();
-        self.tools.selection.retain(|id| live.contains(id));
+        let (scene, pieces) = (&self.scene, self.scene.pieces_if(self.tools.selection.iter().copied()));
+        self.tools.selection.retain(|id| scene.places().around(*id).is_some() || pieces.contains(id));
         if let Some(gid) = self.entered_group
             && !self.doc.is_group(gid).unwrap_or(false)
         {
@@ -21178,6 +21166,99 @@ mod editor_for_tests {
         assert!(!behind.goes_on(&behind, soon));
     }
 
+    /// What a look at every shape of the scene gives, as it was done before there was an index.
+    fn within_all(scene: &Scene, area: Rect, touching: bool, pins: bool) -> Vec<u64> {
+        use super::{is_pad, is_sheet_field, shared::union};
+        use std::collections::BTreeMap;
+        let grow = |a: &mut Option<Rect>, b: Rect| *a = Some(a.map_or(b, |a| union(a, b)));
+        let (mut boxes, mut parts) = (BTreeMap::<u64, [Option<Rect>; 2]>::new(), BTreeMap::<u64, (u64, [Option<Rect>; 2])>::new());
+        for (i, item) in scene.items().iter().enumerate().filter(|(i, _)| scene.shows(*i)) {
+            let (b, piece) = (item.bounds(), scene.pieces.iter().find(|p| p.0 as usize == i).map(|p| p.1));
+            let all = boxes.entry(item.id).or_default();
+            grow(&mut all[1], b);
+            if piece.is_none_or(is_pad) {
+                grow(&mut all[0], b);
+            }
+            if let Some(piece) = piece {
+                let part = &mut parts.entry(piece).or_insert((item.id, [None; 2])).1;
+                grow(&mut part[1], b);
+                if !(pins && !touching) || is_sheet_field(piece) || !item.shape.is_text() {
+                    grow(&mut part[0], b);
+                }
+            }
+        }
+        let holds = |b: Option<Rect>| b.is_some_and(|b| if touching { super::overlap(b, area) } else { b[0] >= area[0] && b[1] >= area[1] && b[2] <= area[2] && b[3] <= area[3] });
+        let mut ids: Vec<u64> = boxes.iter().filter(|(_, b)| holds(b[0].or(b[1]))).map(|b| *b.0).collect();
+        let whole = ids.clone();
+        let apart = |fields: bool| parts.iter().filter(move |(id, _)| !is_pad(**id) && is_sheet_field(**id) == fields)
+            .filter(|(_, (owner, b))| holds(b[0].or(b[1])) && !whole.contains(owner)).map(|p| *p.0).collect::<Vec<_>>();
+        ids.extend(apart(true));
+        if !pins || ids.is_empty() {
+            ids.extend(apart(false));
+        }
+        if ids.is_empty() {
+            ids.extend(parts.iter().filter(|(id, (_, b))| is_pad(**id) && holds(b[0])).map(|p| *p.0));
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn boxes_and_lassos_find_what_a_look_at_every_shape_finds() {
+        use super::{lassoed, within};
+        use crate::canvas::{Item, Shape};
+        let mut seed = 11u64;
+        let mut next = move |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        // Shapes of 300 items all over the list, each item in one neighbourhood, some of it on a hidden layer or a piece.
+        let mut pieces = vec![];
+        let items: Vec<Item> = (0..2500u32).map(|i| {
+            let id = next(300) + 1;
+            let at = [(id * 37 % 101) as f64 + next(5) as f64, (id * 53 % 97) as f64 + next(5) as f64];
+            let text = next(6) == 0;
+            if text || next(5) == 0 {
+                // Numbers of pads, of fields, and of neither.
+                let sort = [1u64 << 49, 1 << 50, 0][id as usize % 3];
+                pieces.push((i, (1 << 51) + sort + id * 2 + u64::from(text)));
+            }
+            let shape = match next(3) {
+                _ if text => Shape::Text(at, "A1".into(), 1., 0.),
+                0 => Shape::Circle(at, 0.5, 0.1),
+                1 => Shape::Line(at, [at[0] + 3., at[1] + 1.], 0.2),
+                _ => Shape::Polygon(vec![at, [at[0] + 2., at[1]], [at[0], at[1] + 2.]].into(), 0.),
+            };
+            Item { id, layer: next(4) as i32, color: 0, shape }
+        }).collect();
+        let mut scene = Scene::new(items);
+        scene.pieces = pieces.into();
+        let areas: Vec<Rect> = (0..60).map(|_| {
+            let [x, y, w, h] = [100, 100, 40, 40].map(|below| next(below) as f64);
+            [x, y, x + w, y + h]
+        }).collect();
+        for hidden in [vec![], vec![2], vec![0, 1, 3], vec![0, 1, 2, 3]] {
+            scene.hidden = hidden.into_iter().collect();
+            for &area in areas.iter().chain(&[[-10., -10., 300., 300.], [500., 500., 600., 600.]]) {
+                for (touching, pins) in [(true, true), (true, false), (false, true), (false, false)] {
+                    assert_eq!(within(&scene, area, touching, pins, &mut |_| true), within_all(&scene, area, touching, pins), "{area:?} {touching} {pins}");
+                }
+                let [x, y, r, b] = area;
+                let polygon = [[x, y], [r, y + 1.], [(x + r) / 2., b], [x - 2., b + 3.]];
+                for touching in [true, false] {
+                    let mut all = std::collections::BTreeMap::<u64, (bool, bool)>::new();
+                    for (_, item) in scene.items().iter().enumerate().filter(|(i, _)| scene.shows(*i)) {
+                        let hit = crate::engine::select_tools::lasso_hits_shape(&item.shape, item.bounds(), &polygon, touching);
+                        let e = all.entry(item.id).or_insert((false, true));
+                        *e = (e.0 || hit, e.1 && hit);
+                    }
+                    let want: Vec<u64> = all.into_iter().filter(|(_, (any, every))| if touching { *any } else { *every }).map(|h| h.0).collect();
+                    assert_eq!(lassoed(&scene, &polygon, touching), want);
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_outline_is_read_once_for_a_revision() {
         use super::{EditorMode, OutlineOf, Outlined, outlined};
@@ -21408,5 +21489,77 @@ mod editor_for_tests {
             res.is_ok(),
             d_refresh.as_secs_f64() * 1000.0,
         );
+    }
+
+    #[test]
+    #[ignore = "real Blood library and KB_TEST_BOARD: clicks, small boxes, panels and memory over several moves"]
+    fn profile_clicks_and_repeated_moves() {
+        let src = std::path::PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("board.kicad_pcb");
+        std::fs::copy(&src, &copy).unwrap();
+        let mut sheet = Sheet::new(Sheet::load(&copy, Some([0., 0., 1400., 900.])).unwrap());
+        sheet.view.measure([0., 0., 1400., 900.]);
+        let filter = ui::SelectionFilterState::default();
+        let took = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.;
+        // The middle and the slowest twentieth, in ms.
+        let said = |mut all: Vec<f64>| {
+            all.sort_by(f64::total_cmp);
+            format!("median {:.3} p95 {:.3} max {:.3}", all[all.len() / 2], all[all.len() * 19 / 20], all[all.len() - 1])
+        };
+        let rss = || std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find(|l| l.starts_with("VmRSS"))
+            .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0) / 1024;
+        let [x0, y0, x1, y1] = sheet.scene.bounds();
+        let spots: Vec<[f64; 2]> = (0..300u32).map(|i| [x0 + (x1 - x0) * f64::from(i * 37 % 300) / 300., y0 + (y1 - y0) * f64::from(i * 91 % 300) / 300.]).collect();
+        let all: Vec<u64> = sheet.picking(&filter).1.within([x0, y0, x1, y1], true);
+        let mut per_step = |sheet: &mut Sheet, name: &str| {
+            let (mut hits, mut found) = (vec![], 0u64);
+            for &at in &spots {
+                let t = std::time::Instant::now();
+                found = found.wrapping_mul(31).wrapping_add(sheet.picking(&filter).1.hit(at).unwrap_or(0));
+                hits.push(took(t));
+            }
+            eprintln!("{name}: hit {} (sum {found:x})", said(hits));
+            let (mut boxes, mut found) = (vec![], 0u64);
+            for &[x, y] in &spots {
+                for touching in [true, false] {
+                    let t = std::time::Instant::now();
+                    for id in sheet.picking(&filter).1.within([x, y, x + 12., y + 9.], touching) {
+                        found = found.wrapping_mul(31).wrapping_add(id);
+                    }
+                    boxes.push(took(t));
+                }
+            }
+            eprintln!("{name}: marquee 12x9 mm {} (sum {found:x})", said(boxes));
+            let times = |f: &mut dyn FnMut()| said((0..50).map(|_| { let t = std::time::Instant::now(); f(); took(t) }).collect());
+            eprintln!("{name}: dirty {}", times(&mut || _ = sheet.doc.dirty()));
+            eprintln!("{name}: turn {}", times(&mut || _ = sheet.doc.turn().unwrap()));
+            eprintln!("{name}: behind {}", times(&mut || _ = sheet.doc.behind()));
+            eprintln!("{name}: zones {}", times(&mut || _ = sheet.doc.zones().unwrap()));
+        };
+        per_step(&mut sheet, "opened");
+        let mut last = rss();
+        eprintln!("RSS {last} MB");
+        for i in 0..8 {
+            let delta = if i % 2 == 0 { [5., 2.] } else { [-5., -2.] };
+            let t = std::time::Instant::now();
+            sheet.doc.apply(&Edit::Move { ids: all.clone(), delta }).unwrap();
+            let applied = took(t);
+            let t = std::time::Instant::now();
+            sheet.refresh().unwrap();
+            let now = rss();
+            eprintln!("move {i}: apply {applied:.0} sheet.refresh {:.1} RSS {now} MB ({:+})", took(t), now as i64 - last as i64);
+            last = now;
+        }
+        let t = std::time::Instant::now();
+        let unrouted = sheet.doc.unrouted().unwrap().len();
+        eprintln!("unrouted {unrouted}: {:.1}", took(t));
+        per_step(&mut sheet, "moved");
+        // Open twice, as with agents at work, and with changes that are not on disk.
+        let _other = Document::join(&copy).unwrap();
+        per_step(&mut sheet, "shared");
+        let t = std::time::Instant::now();
+        drop(sheet.doc.zones());
+        eprintln!("zones again {:.1}", took(t));
     }
 }

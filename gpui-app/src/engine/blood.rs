@@ -117,6 +117,8 @@ pub mod stitching;
 pub mod outset;
 #[path = "recut.rs"]
 mod recut;
+#[path = "paint.rs"]
+mod paint;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
 #[path = "zone_settings.rs"]
@@ -413,6 +415,8 @@ struct Doc {
     scene: Option<Scene>,
     /// For the next scene to be made from this one, on a board that allows it.
     keep: Option<recycle::Keep>,
+    known_dirty: KnownDirty,
+    zone_lines: std::cell::RefCell<figures::ZoneLines>,
     layout: Option<std::sync::Arc<crate::canvas::worksheet::Layout>>,
     page: Option<crate::editors::page_settings::PageSettings>,
     /// The record each of the scene's shapes was drawn for.
@@ -435,6 +439,7 @@ struct Doc {
     optimized: track_drag::optimize::Tally,
     classes_known: nets::Classes,
     airwires: ratsnest::Known,
+    bodies: std::cell::RefCell<ratsnest::Bodies>,
     sheet_nets: std::sync::Arc<sheet_nets::SheetNets>,
     /// Which view this is: each numbers its items by itself.
     view: std::sync::Arc<()>,
@@ -557,6 +562,29 @@ pub(super) fn dispatch(name: &str, input: &Value) -> Result<Value, String> {
         )
     })?;
     serde_json::from_slice(&reply).map_err(|e| format!("Invalid Blood reply: {e}"))
+}
+
+/// Whether the document was unsaved when it was last asked, with the revision it had and the one on disk then. Asking
+/// makes the engine go over the whole scene, and as long as both are the same the answer is too.
+#[derive(Default)]
+struct KnownDirty(std::cell::Cell<Option<(u64, u64, bool)>>);
+impl KnownDirty {
+    /// `disk` is what was on disk before `dirty` was asked for. `None` from an engine that cannot tell.
+    fn keep(&self, rev: u64, disk: Option<u64>, dirty: bool) {
+        self.0.set(disk.map(|disk| (rev, disk, dirty)));
+    }
+    /// `ask` gives the document's revision and whether it is unsaved.
+    fn or_ask(&self, rev: u64, disk: Option<u64>, ask: impl FnOnce() -> R<(u64, bool)>) -> R<bool> {
+        if let Some((at, was, dirty)) = self.0.get()
+            && (at, Some(was)) == (rev, disk)
+        {
+            return Ok(dirty);
+        }
+        let (at, dirty) = ask()?;
+        // Of a later revision than the one here it is an answer, but not one to keep.
+        self.keep(rev, disk.filter(|_| at == rev), dirty);
+        Ok(dirty)
+    }
 }
 
 struct Profile(Option<std::time::Instant>);
@@ -683,12 +711,16 @@ impl Doc {
         let h = self.h;
         let a = api();
         let _turn = self.shown_scene();
+        // Asked for before the rest: after a save in between, what is kept goes by another revision and is not used.
+        let on_disk = Session::saved_revision(self).ok().flatten();
         let mut info = kicad_ffi_Info::default();
         status("info", waited(|| unsafe { a.kb_doc_info(h, &mut info) }))?;
         profile.mark("blood_info");
         let before = self.set_aside(info.kind, info.revision);
+        self.zone_lines.get_mut().follow(info.revision, before.as_ref().map(|b| (b.rev(), |id| b.changed(id))));
         self.kind = info.kind;
         self.rev = info.revision;
+        self.known_dirty.keep(info.revision, on_disk, info.dirty != 0);
         self.redo_count = info.redo_count;
         self.remote_keys.get_mut().clear();
         // A document that is read anew can be at the same revision as the one before.
@@ -834,7 +866,30 @@ impl Doc {
             self.text_boxes.clear();
         }
         let mut new_text_boxes: Vec<((u64, u64), (XY, f64, f64, [f64; 4]))> = Vec::new();
-        for p in fresh.map_or(&whole[..], |f| f).iter().flat_map(|r| &prims[r.clone()]).copied() {
+        let fresh = fresh.map_or(&whole[..], |f| f);
+        // On a board nearly all is copper and lines, which needs only these lists to be drawn. The rest is drawn here,
+        // each where it comes among them.
+        let paint = (info.kind == KB_DOC_BOARD).then(|| paint::Paint {
+            items: &self.items,
+            ids: &self.ids,
+            points: &pts,
+            areas: &self.looks.areas,
+            colors: &colors,
+            copper: &copper_ids,
+            back_non_copper: &back_non_copper,
+            th_pads: &th_pads,
+            front,
+            back,
+        });
+        let mut painted = paint.as_ref().map(|paint| paint.all(fresh, &prims));
+        profile.mark("scene_paint");
+        let rest: Vec<usize> = painted.as_mut().map_or_else(|| fresh.iter().cloned().flatten().collect(), |p| std::mem::take(&mut p.left));
+        self.read_letterings(rest.iter().map(|&i| &prims[i]));
+        profile.mark("scene_read");
+        for p in rest.into_iter().map(|i| prims[i]) {
+            if let Some(painted) = &mut painted {
+                painted.up_to_next(&mut passes);
+            }
             if p.kind == KB_PRIM_TEXT && slice(&self.strings, p.first, p.count)?.windows(2).any(|w| w == b"${" || w == b"@{") {
                 let mut t = self.items[p.item as usize];
                 while t.parent != KB_NONE {
@@ -848,18 +903,10 @@ impl Doc {
                 .ok_or("Invalid Blood primitive owner")?;
             let layer = p.layer;
             let kind = self.items[p.item as usize].kind;
-            let is_th_pad = info.kind == KB_DOC_BOARD
-                && kind == KB_ITEM_PAD
-                && th_pads.get(p.item as usize).copied().unwrap_or(false)
-                && copper_ids.contains(&layer);
-            let color = if p.flags & (KB_FLAG_HOLE | KB_FLAG_BACKGROUND) != 0
-                || layer == KB_LAYER_HOLE as i32
-            {
-                0x10161eff
-            } else if is_th_pad {
-                crate::canvas::TH_PAD_COLOR
-            } else {
-                *colors.get(&layer).unwrap_or(&0x9ca3afff)
+            let color = match &paint {
+                Some(paint) => paint.color(&p, kind),
+                None if p.flags & (KB_FLAG_HOLE | KB_FLAG_BACKGROUND) != 0 || layer == KB_LAYER_HOLE as i32 => 0x10161eff,
+                None => *colors.get(&layer).unwrap_or(&0x9ca3afff),
             };
             let (body, body_face) = if kind == KB_ITEM_SYMBOL && layer == KB_LAYER_SYMBOL as i32 {
                 self.looks.of_body(self.items[p.item as usize], p.kind == KB_PRIM_TEXT, &mut drawn)
@@ -879,35 +926,8 @@ impl Doc {
                     KB_LAYER_JUNCTION | KB_LAYER_NO_CONNECT => 5,
                     _ => 6,
                 }
-            } else if info.kind != KB_DOC_BOARD {
-                1
-            } else if layer == KB_LAYER_HOLE as i32 {
-                8
-            } else if kind == KB_ITEM_ZONE {
-                0
-            } else if back_non_copper.contains(&layer) {
-                // Back silkscreen, fab, courtyard, mask, and paste sit below copper when viewed from the front.
-                0
-            } else if matches!(kind, KB_ITEM_TRACK | KB_ITEM_PAD | KB_ITEM_VIA) {
-                if is_th_pad || kind == KB_ITEM_VIA {
-                    6
-                } else {
-                    let base = if Some(layer) == front {
-                        5
-                    } else if Some(layer) == back {
-                        3
-                    } else {
-                        1
-                    };
-                    base + usize::from(kind != KB_ITEM_TRACK)
-                }
             } else {
-                7
-            };
-            let color = if info.kind == KB_DOC_BOARD && kind == KB_ITEM_ZONE && p.flags & KB_FLAG_FILLED != 0 {
-                (color & 0xffffff00) | 0x52
-            } else {
-                color
+                paint.as_ref().map_or(1, |paint| paint.pass(&p, kind))
             };
             let out = &mut passes[pass];
             if infer && kind == KB_ITEM_WIRE && p.kind == KB_PRIM_POLYLINE {
@@ -1088,6 +1108,10 @@ impl Doc {
                 }
             }
         }
+        if let Some(painted) = painted {
+            painted.rest(&mut passes);
+        }
+        profile.mark("scene_letters");
         // Planes and inner tracks lie as they do in the board, seen from the front.
         let depth: HashMap<i32, usize> = self.layers.iter().filter(|l| l.copper).map(|l| {
             let name = l.name.as_str();
@@ -1149,10 +1173,14 @@ impl Doc {
             }
         };
         if info.kind == KB_DOC_BOARD {
-            for (n, pass) in passes.iter_mut().enumerate() {
-                pass.sort_by_key(|(i, _)| rank(n, i));
+            let sort = |(n, pass): (usize, &mut Vec<(Item, u32)>)| pass.sort_by_cached_key(|(i, _)| rank(n, i));
+            if passes.iter().map(Vec::len).sum::<usize>() < paint::FEW {
+                passes.iter_mut().enumerate().for_each(sort);
+            } else {
+                std::thread::scope(|scope| passes.iter_mut().enumerate().for_each(|pass| _ = scope.spawn(|| sort(pass))));
             }
         }
+        profile.mark("scene_sort");
         if infer {
             let dots = joints.dots(&self.items, &passes[1], |id| self.looks.dot(id, None));
             passes[5].extend(dots);
@@ -1161,6 +1189,7 @@ impl Doc {
         if self.lay_out_wanted()? {
             return self.refresh();
         }
+        self.fonts.forget_read();
         if info.kind == KB_DOC_BOARD {
             let cuts = self.layers.iter().find(|l| l.name == "Edge.Cuts").map(|l| l.id);
             let edges: Vec<Shape> = passes.iter().flatten().filter(|(i, _)| Some(i.layer) == cuts).map(|(i, _)| i.shape.clone()).collect();
@@ -1253,7 +1282,15 @@ impl Doc {
         if self.kind == KB_DOC_BOARD {
             scene.copper_layers = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
             scene.tethers = self.drawn_tethers();
-            scene.net_labels = self.drawn_net_labels(&scene);
+            scene.net_labels = if scene.items().len() < paint::FEW {
+                self.drawn_net_labels(&scene)
+            } else {
+                // The first click after an edit has the places of all shapes at hand.
+                std::thread::scope(|scope| {
+                    scope.spawn(|| _ = scene.places());
+                    self.drawn_net_labels(&scene)
+                })
+            };
             scene.hidden.extend(
                 self.layers
                     .iter()
@@ -1506,7 +1543,7 @@ impl Reader {
             let _turn = agents::background();
             self.doc.refresh()?;
             self.changes = self.doc.since(self.base)?;
-            self.unsaved = self.doc.unsaved()?;
+            self.unsaved = self.doc.unsaved_known()?;
         }
         if self.doc.classes_stale() && self.doc.nets_wanted().is_some() {
             match self.doc.nets_reader().read() {
@@ -1638,10 +1675,19 @@ impl Doc {
     fn copy(&self) -> (&str, Option<&str>) {
         self.here.as_ref().map_or((&self.project, None), |(project, path)| (project, Some(path)))
     }
+    /// The document's revision and whether it has changes that are not on disk, from the engine.
+    fn ask_unsaved(&self) -> R<(u64, bool)> {
+        let mut info = kicad_ffi_Info::default();
+        status("info", waited(|| unsafe { api().kb_doc_info(self.h, &mut info) }))?;
+        Ok((info.revision, info.dirty != 0))
+    }
     fn source(&self, t: Raw) -> R<String> {
-        let raw = read(256, |p, n, r| unsafe {
+        // With too little room the engine writes it twice, and these are long.
+        let room = if matches!(t.kind, KB_ITEM_FOOTPRINT | KB_ITEM_ZONE) { 1 << 18 } else { 1024 };
+        let mut raw = read(room, |p, n, r| unsafe {
             api().kb_item_sexpr(self.h, 0, t.uuid_hi, t.uuid_lo, p, n, r)
         })?;
+        raw.shrink_to_fit();
         decode_snapshot(raw)
     }
     fn expression(&self, t: Raw) -> R<sexpr::Sexpr> {
@@ -2322,9 +2368,10 @@ impl Session for Doc {
         self.changes(self.rev, 1)?["revision"].as_u64().ok_or_else(|| "Missing revision".into())
     }
     fn unsaved(&self) -> R<bool> {
-        let mut info = kicad_ffi_Info::default();
-        status("info", waited(|| unsafe { api().kb_doc_info(self.h, &mut info) }))?;
-        Ok(info.dirty != 0)
+        Ok(self.ask_unsaved()?.1)
+    }
+    fn unsaved_known(&self) -> R<bool> {
+        self.known_dirty.or_ask(self.rev, self.saved_revision()?, || self.ask_unsaved())
     }
     fn since(&mut self, revision: u64) -> R<Vec<Change>> {
         let log = self.changes(revision, 4096)?;
@@ -2424,6 +2471,8 @@ impl Session for Doc {
         self.layers = std::mem::take(&mut doc.layers);
         self.scene = doc.scene.take();
         self.keep = doc.keep.take();
+        self.known_dirty = std::mem::take(&mut doc.known_dirty);
+        self.zone_lines = std::mem::take(&mut doc.zone_lines);
         self.owners = std::mem::take(&mut doc.owners);
         self.text_boxes = std::mem::take(&mut doc.text_boxes);
         self.dimensions = std::mem::take(&mut doc.dimensions);
@@ -3973,5 +4022,48 @@ mod read_tests {
         let mut calls = 0;
         assert!(read(4, |_: *mut u8, _, _| { calls += 1; KB_E_SMALL }).is_err());
         assert_eq!(calls, 1);
+    }
+}
+
+#[cfg(test)]
+mod known_dirty_tests {
+    use super::KnownDirty;
+
+    #[test]
+    fn it_is_asked_again_after_an_edit_a_save_and_what_an_agent_did() {
+        let known = KnownDirty::default();
+        // What the engine would say, and how often it was asked.
+        let asked = std::cell::Cell::new(0);
+        let ask = |rev: u64, disk: Option<u64>, says: (u64, bool)| {
+            let was = asked.get();
+            let got = known.or_ask(rev, disk, || {
+                asked.set(asked.get() + 1);
+                Ok(says)
+            });
+            (got.unwrap(), asked.get() > was)
+        };
+        // As read with the scene.
+        known.keep(5, Some(5), false);
+        assert_eq!(ask(5, Some(5), (5, true)), (false, false));
+        // An edit, and the same again for each move of the mouse.
+        assert_eq!(ask(6, Some(5), (6, true)), (true, true));
+        assert_eq!(ask(6, Some(5), (6, false)), (true, false));
+        // Saved here or by an agent: the revision stays, the one on disk does not.
+        assert_eq!(ask(6, Some(6), (6, false)), (false, true));
+        assert_eq!(ask(6, Some(6), (6, true)), (false, false));
+        // Undone after that, which is a revision of its own.
+        assert_eq!(ask(7, Some(6), (7, true)), (true, true));
+        // A file that is saved from an older revision.
+        assert_eq!(ask(7, Some(4), (7, true)), (true, true));
+        // An agent was faster than this view: the answer is not about what is shown here.
+        assert_eq!(ask(8, Some(4), (9, true)), (true, true));
+        assert_eq!(ask(8, Some(4), (8, false)), (false, true));
+        // An engine that cannot tell what is on disk is asked each time.
+        for _ in 0..2 {
+            assert_eq!(ask(8, None, (8, true)), (true, true));
+        }
+        // Nothing is kept of an answer that did not come.
+        assert!(known.or_ask(10, Some(4), || Err("busy".into())).is_err());
+        assert_eq!(ask(10, Some(4), (10, false)), (false, true));
     }
 }
