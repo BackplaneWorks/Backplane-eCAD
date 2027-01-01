@@ -4,6 +4,15 @@ namespace kicad_cli.upgrade;
 /// A symbol library as KiCad 10.99 would save it, or why this cannot do it.
 pub fn upgrade_symbols(src: str, lossy: bool = false) -> str fails { NoUpgrade } { symbols_made(src, false, 0, lossy)? }
 
+/// The library `src` with each symbol as KiCad has it once it is read.
+priv fn words_known(src: str) -> str fails { NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in (kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }).parts() {
+        out.push(if x is .List(_) && x.is("symbol") { symbol_words(x, false)? } else { x.clone() })
+    }
+    kicad_sexpr.Tree.List(move out).pretty()
+}
+
 /// `fresh` is a library that was only just made from another kind, and never read as a file. `sorts`: see `Sheet`.
 priv fn symbols_made(src: str, fresh: bool, sorts: u64 = 0, lossy: bool = false) -> str fails { NoUpgrade } {
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
@@ -171,7 +180,7 @@ pub fn run_symbols(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, s
     let lost = library_losses(src)
     for l in behind { lost.push(l.clone()) }
     if !lost.is_empty() && !lossy { say_losses("sym upgrade", input, lost, true); return 2 }
-    let text = symbol_fonts(upgrade_symbols(src, lossy)?, .Some(kicad_cli.plot.places_here()))?
+    let text = symbol_fonts(upgrade_symbols(words_known(src)?, lossy)?, .Some(kicad_cli.plot.places_here()))?
     if !lost.is_empty() { say_losses("sym upgrade", input, lost, false) }
     if out_is_dir {
         let entries = eeschema.symbol_format.read(text) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
