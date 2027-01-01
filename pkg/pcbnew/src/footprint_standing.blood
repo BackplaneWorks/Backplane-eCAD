@@ -1,0 +1,39 @@
+namespace pcbnew.footprint_library;
+
+// What is drawn on a footprint of a board, when the footprint moves, turns or goes to the other side. KiCad keeps dimensions,
+// barcodes and pictures in board coordinates, so they have to be carried along; tables, text boxes and points stand in
+// the footprint's own frame and change only when it is turned over.
+
+/// Whether `turned_over` knows this child.
+pub fn turns_over(kind: str) -> bool { kind is "dimension" | "barcode" | "image" | "table" | "fp_text_box" | "point" }
+
+/// A dimension or picture of a footprint that goes from one place to another on the same side.
+pub fn carried(x: kicad_sexpr.Tree, from: Spot, to: Spot, version: i64) -> kicad_sexpr.Tree {
+    let f = Frame { x: from.x, y: from.y, angle: from.angle, back: false, absolute: version < OWN_FRAME }
+    let g = Frame { x: to.x, y: to.y, angle: to.angle, back: false, absolute: f.absolute }
+    let s = Spot { x: to.x, y: to.y, angle: to.angle, back: false }
+    match x.head() {
+        "dimension" => lay_dimension(dimension(x, f), s, g),
+        "image" => {
+            try { lay_picture(picture(x, f, version, |_: str| .None)?, s, g, version, |_: str| .None)? } catch { _ => x.clone() }
+        },
+        _ => x.clone(),
+    }
+}
+
+/// A child, for which `turns_over` holds, of a footprint that goes to the other side: from `from` to `to`, whose sides differ.
+/// Points are in the footprint's coordinates in any format here.
+pub fn turned_over(x: kicad_sexpr.Tree, from: Spot, to: Spot, version: i64, over: (str) -> Option<Over>) -> kicad_sexpr.Tree fails { Refused } {
+    let f = Frame { x: from.x, y: from.y, angle: from.angle, back: from.back, absolute: version < OWN_FRAME }
+    let g = Frame { x: to.x, y: to.y, angle: to.angle, back: to.back, absolute: f.absolute }
+    let flip = Frame { x: 0, y: 0, angle: 0, back: true, absolute: f.absolute }
+    match x.head() {
+        "dimension" => lay_dimension(dimension(x, f), to, g),
+        "barcode" => lay_barcode(barcode(x, f), to, g),
+        "image" => lay_picture(picture(x, f, version, over)?, to, g, version, over)?,
+        "table" => table(x, flip),
+        "fp_text_box" => textbox(x, flip),
+        "point" => mirror_point(x),
+        _ => x.clone(),
+    }
+}

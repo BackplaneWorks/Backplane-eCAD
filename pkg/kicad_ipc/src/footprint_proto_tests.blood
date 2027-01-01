@@ -36,7 +36,7 @@ test "FootprintInstance encodes position, orientation, layer, mandatory and cust
     assert(int(part(pad, 7), 1) == 10000000 && int(part(pad, 7), 2) == 20800000)
 }
 
-test "FootprintInstance UpdateItems moves, rotates, flips layer, locks and updates fields losslessly" {
+test "FootprintInstance UpdateItems moves, rotates, names the side, locks and updates fields losslessly" {
     let upd = std.bytes.Bytes.new()
     put_id(mut upd, 1, "00000000-0000-4000-8000-000000007777")
     put_vec2(mut upd, 2, 25000000, 35000000)
@@ -48,8 +48,9 @@ test "FootprintInstance UpdateItems moves, rotates, flips layer, locks and updat
 
     let .Some(res) = fp_apply_proto(SAMPLE_FP_SEXPR, upd.view_of()) else { assert(false); return }
     assert(res.contains("(layer \"B.Cu\")"))
-    assert(res.contains("(layer \"B.SilkS\")"))
-    assert(res.contains("(layers \"B.Cu\" \"B.Mask\" \"B.Paste\")"))
+    // KiCad sets only the side; FlipItems turns what is on it over.
+    assert(res.contains("(layer \"F.SilkS\")"))
+    assert(res.contains("(layers \"F.Cu\" \"F.Mask\" \"F.Paste\")"))
     assert(res.contains("(locked yes)"))
     assert(res.contains("\"4.7k\""))
     assert(res.contains("RC0603FR-0710KL"))
@@ -256,4 +257,42 @@ test "a zone without an id gets one, and goes with the next footprint" {
     // One that is there without an id, in a placed footprint, goes as well.
     let .Ok(gone) = footprint_updated(SAMPLE_FP_SEXPR.replace("(attr smd)", "(attr smd)\n\t$zone"), first.view_of(), "", Around {}) else { assert false; return }
     assert !gone.contains("(zone")
+}
+
+test "dimensions, pictures, tables, text boxes, barcodes and points go along and turn over" {
+    let sample = r#"(footprint "X" (layer "F.Cu") (at 10 20)
+      (dimension (type orthogonal) (layer "F.Fab") (uuid "a") (pts (xy 11 20) (xy 14 22)) (height 3) (orientation 1)
+        (format (prefix "") (suffix "") (units 3) (units_format 0) (precision 2)) (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 2) (extension_height 0.5) (extension_offset 0))
+        (gr_text "2.00" (at 12 21 0) (layer "F.Fab") (uuid "b") (effects (font (size 1 1) (thickness 0.15)))))
+      (image (at 13 20) (layer "F.SilkS") (uuid "c") (data "bm9uZQ=="))
+      (point (at 2 1) (size 1) (layer "F.SilkS") (uuid "d"))
+      (fp_text_box "box" (start 1 2) (end 5 4) (layer "F.SilkS") (uuid "e") (effects (font (size 1 1)) (justify left top))))"#
+    let msg = std.bytes.Bytes.new()
+    put_vec2(mut msg, 2, 30000000, 20000000)
+    put_angle(mut msg, 3, 90.0)
+    let .Some(turned) = fp_apply_proto(sample, msg.view_of()) else { assert(false); return }
+    let t = kicad_sexpr.tree(turned) catch { _ => { assert(false); return } }
+    let d = t.find("dimension") ?? kicad_sexpr.atom("")
+    let pts = d.find("pts") ?? kicad_sexpr.atom("")
+    assert pts.items()[1].arg(0) == "30" && pts.items()[1].arg(1) == "19" && pts.items()[2].arg(0) == "32" && pts.items()[2].arg(1) == "16"
+    // Measured again along the axis that it keeps.
+    assert d.value("orientation", 0) == "1" && (d.find("gr_text") ?? kicad_sexpr.atom("")).arg(0) == "3.00"
+    let pic = t.find("image") ?? kicad_sexpr.atom("")
+    assert (pic.find("at") ?? kicad_sexpr.atom("")).arg(0) == "30" && (pic.find("at") ?? kicad_sexpr.atom("")).arg(1) == "17" && pic.value("rotate", 0) == "90"
+    let .Some(over) = fp_flip_sexpr(sample, 1) else { assert(false); return }
+    let t = kicad_sexpr.tree(over) catch { _ => { assert(false); return } }
+    let d = t.find("dimension") ?? kicad_sexpr.atom("")
+    let pts = d.find("pts") ?? kicad_sexpr.atom("")
+    assert pts.items()[1].arg(0) == "9" && pts.items()[2].arg(0) == "6" && pts.items()[2].arg(1) == "22" && d.value("layer", 0) == "B.Fab"
+    // No picture is in there: it moves, and stays what it is.
+    let pic = t.find("image") ?? kicad_sexpr.atom("")
+    assert (pic.find("at") ?? kicad_sexpr.atom("")).arg(0) == "7" && pic.value("layer", 0) == "B.SilkS" && pic.value("data", 0) == "bm9uZQ=="
+    // A point keeps its layer, as in KiCad.
+    let p = t.find("point") ?? kicad_sexpr.atom("")
+    assert (p.find("at") ?? kicad_sexpr.atom("")).arg(1) == "-1" && p.value("layer", 0) == "F.SilkS"
+    let box = t.find("fp_text_box") ?? kicad_sexpr.atom("")
+    assert box.value("layer", 0) == "B.SilkS" && (box.find("start") ?? kicad_sexpr.atom("")).arg(1) == "-2" && box.value("angle", 0) == "180"
+    let .Some(back) = fp_flip_sexpr(over, 1) else { assert(false); return }
+    let t = kicad_sexpr.tree(back) catch { _ => { assert(false); return } }
+    assert ((t.find("dimension") ?? kicad_sexpr.atom("")).find("pts") ?? kicad_sexpr.atom("")).items()[2].arg(0) == "14"
 }

@@ -1477,7 +1477,7 @@ priv fn flip_items(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs
         }
         let text_old = old ?? ""
         if opening(text_old) == "(footprint" {
-            let .Some(updated) = fp_flip_sexpr(in_library(text_old, d.version), direction) else {
+            let .Some(updated) = fp_flip_sexpr(in_library(text_old, d.version), direction, d.version) else {
                 row.code = 7
                 row.words = "failed to flip footprint $id"
                 rows.push(move row)
