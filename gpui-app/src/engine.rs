@@ -726,6 +726,10 @@ trait Session {
     fn mend_places(&mut self, _actor: &str, _path: &Path) -> Result<Option<String>, String> {
         Ok(None)
     }
+    /// Nets that a board with numbered nets has by name get their number. Whether there were any.
+    fn mend_nets(&mut self, _actor: &str, _path: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
     fn write_charts(&mut self, _actor: &str) -> Result<(), String> {
         Ok(())
     }
@@ -1299,6 +1303,15 @@ impl Document {
         doc.notice = doc.mutate(Actor::Person, Step::Edit, |engine, id| engine.mend_places(id, path)).unwrap_or_else(|e| {
             Some(format!("KiCad 10 cannot open this board, and it could not be repaired: {e}"))
         });
+        let nets = match doc.mutate(Actor::Person, Step::Edit, |engine, id| engine.mend_nets(id, path)) {
+            Ok(false) => None,
+            Ok(true) => Some("KiCad 9 and older could not open this board, as some of its nets had no number. They have one now. Save the board to keep that".to_owned()),
+            Err(e) => Some(format!("KiCad 9 and older cannot open this board, and its nets could not be repaired: {e}")),
+        };
+        doc.notice = match (doc.notice.take(), nets) {
+            (Some(places), Some(nets)) => Some(format!("{places}. {nets}")),
+            (places, nets) => places.or(nets),
+        };
         Ok(doc)
     }
     /// From now on this is what `open_shared` finds for the file, not one that was opened before. Until

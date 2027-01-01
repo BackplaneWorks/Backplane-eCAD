@@ -28,6 +28,26 @@ fn names_become_the_numbers_of_the_board() {
     assert_eq!(codes.added, [(2, "B".to_string()), (4, "C".to_string())]);
 }
 
+#[test]
+fn a_number_that_only_an_item_says_is_taken() {
+    let board = parse(
+        r#"(kicad_pcb (net 0 "") (net 2 "A") (segment (net 4)) (zone (net 5) (net_name "Z")) (gr_text "(net 6)")
+            (footprint "L:P" (pad "1" (net 1 "GND")) (pad "2" (net 2 "OTHER")) (pad "3" (net "VCC"))))"#,
+    )
+    .unwrap();
+    let mut codes = Codes::of_board(&board);
+    // The list goes before a pad that says another name for its number.
+    assert_eq!(codes.added, [(5, "Z".to_string()), (1, "GND".to_string())]);
+    assert_eq!(["A", "GND", "Z", "VCC", "OTHER"].map(|n| codes.code(n)), [2, 1, 5, 3, 6]);
+}
+
+#[test]
+fn a_name_is_found_however_it_is_spaced() {
+    for (text, found) in [(r#"(net "A")"#, true), ("(net\n\t\t\"A\")", true), (r#"(net  "A")"#, true), (r#"(net 1 "A")"#, false), (r#"(net_name "A")"#, false), ("(net", false)] {
+        assert_eq!(says_names(text.as_bytes()), found, "{text}");
+    }
+}
+
 /// Every kind of copper gets new nets on a board that lists its nets, only the empty one, or none.
 /// With `KICAD_TEST_NETS` the boards are left in that folder for KiCad 8 and 9 to open.
 #[test]
@@ -152,25 +172,31 @@ fn an_older_board_gets_no_microvia_stack() {
     fs::remove_dir_all(&folder).unwrap();
 }
 
-/// A board that an earlier version wrote names into has numbers again once it is saved, with and without its list.
+/// A board that an earlier version wrote names into gets numbers when it is opened, with and without its list.
 #[test]
 #[ignore = "requires the real Blood library"]
-fn a_board_with_names_among_its_numbers_is_mended_by_saving() {
+fn a_board_with_names_among_its_numbers_is_mended_when_opened() {
     let keep = std::env::var_os("KICAD_TEST_NETS").map(std::path::PathBuf::from);
     let folder = keep.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("kb-netmend-{}", std::process::id())));
     fs::create_dir_all(&folder).unwrap();
-    for (form, table, gnd) in [("one", r#"(net 0 "") (net 7 "GND")"#, 7), ("none", "", 1)] {
+    // In the last one another pad has number 1, which the list does not say.
+    let other = r#"(footprint "a:b" (layer "F.Cu") (uuid "11111111-0000-4000-8000-000000000006") (at 60 50) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VCC") (uuid "11111111-0000-4000-8000-000000000007")))"#;
+    for (form, table, other, gnd) in [("one", r#"(net 0 "") (net 7 "GND")"#, "", 7), ("none", "", "", 1), ("taken", "", other, 2)] {
         let file = folder.join(format!("20241229-mended-{form}.kicad_pcb"));
         fs::write(&file, format!(
             r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {table}
             (footprint "a:b" (layer "F.Cu") (uuid "11111111-0000-4000-8000-000000000001") (at 40 50) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "GND") (uuid "11111111-0000-4000-8000-000000000002")))
+            {other}
             (segment (start 40 50) (end 45 50) (width 0.2) (layer "F.Cu") (net "GND") (uuid "11111111-0000-4000-8000-000000000003"))
             (via (at 45 50) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND") (uuid "11111111-0000-4000-8000-000000000004"))
             (gr_text "(net \"GND\")" (at 10 10) (layer "F.Cu") (uuid "11111111-0000-4000-8000-000000000005") (effects (font (size 1 1) (thickness 0.15)))))"#
         )).unwrap();
         let mut doc = Document::open(&file).unwrap();
-        let before = doc.text().unwrap();
-        doc.save().unwrap();
+        assert!(doc.dirty() && doc.take_notice().is_some_and(|n| n.contains("Save the board")));
+        // As Ctrl+S does it, which leaves a board without changes alone.
+        let mut saving = doc.begin_save().unwrap().unwrap();
+        saving.write().unwrap();
+        doc.finish_save(saving).unwrap();
         let text = fs::read_to_string(&file).unwrap();
         let board = parse(&text).unwrap();
         for n in board.all("segment").chain(board.all("via")) {
@@ -178,12 +204,13 @@ fn a_board_with_names_among_its_numbers_is_mended_by_saving() {
         }
         assert_eq!(board.at(&["footprint", "pad", "net"]).unwrap().compact(), format!(r#"(net {gnd} "GND")"#));
         assert_eq!(board.all("net").filter(|n| n.arg(1) == "GND").count(), 1, "{text}");
+        assert_eq!(board.all("net").filter(|n| n.arg(1) == "VCC").count(), usize::from(form == "taken"), "{text}");
         assert!(board.get("gr_text").unwrap().arg(0).contains("GND"));
-        // Saving once more changes nothing, and it is one step.
-        doc.save().unwrap();
-        assert!(fs::read_to_string(&file).unwrap() == text);
+        let mut again = Document::open(&file).unwrap();
+        assert!(!again.dirty() && again.take_notice().is_none());
+        // It is one step.
         doc.undo().unwrap();
-        assert!(doc.text().unwrap() == before);
+        assert!(says_names(doc.text().unwrap().as_bytes()));
     }
     if keep.is_none() {
         fs::remove_dir_all(&folder).unwrap();

@@ -2317,6 +2317,9 @@ impl Session for Doc {
     fn mend_places(&mut self, actor: &str, path: &Path) -> R<Option<String>> {
         Doc::mend_places(self, actor, path)
     }
+    fn mend_nets(&mut self, actor: &str, path: &Path) -> R<bool> {
+        Doc::mend_nets(self, actor, path)
+    }
     fn board_version(&self) -> R<i64> {
         self.file_version()
     }
@@ -2324,7 +2327,6 @@ impl Session for Doc {
         Doc::put_sections(self, actor, label, sections)
     }
     fn write_charts(&mut self, actor: &str) -> R<()> {
-        Doc::mend_nets(self, actor)?;
         Doc::write_charts(self, actor)
     }
     fn new_drawing(&self, kind: &str, layer: &str) -> R<(String, String)> {

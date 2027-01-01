@@ -27,6 +27,15 @@ fn any_named(n: &Sexpr) -> bool {
     has_nets(n) && n.items().iter().any(|c| named(c).is_some() || any_named(c))
 }
 
+/// Whether the file has a net by name only anywhere, however it is spaced.
+fn says_names(text: &[u8]) -> bool {
+    text.windows(4).enumerate().filter(|(_, w)| w == b"(net").any(|(i, _)| {
+        let rest = &text[i + 4..];
+        let gap = rest.iter().take_while(|c| c.is_ascii_whitespace()).count();
+        rest.get(gap) == Some(&b'"')
+    })
+}
+
 struct Codes {
     of: HashMap<String, u32>,
     used: HashSet<u32>,
@@ -34,6 +43,35 @@ struct Codes {
     added: Vec<(u32, String)>,
 }
 impl Codes {
+    /// The list of the board, and what its items say that the list leaves out. Such a number is taken, and a name
+    /// that a pad or zone gives it joins the list.
+    fn of_board(board: &Sexpr) -> Codes {
+        let mut codes = Codes { of: HashMap::new(), used: HashSet::from([0]), next: 1, added: vec![] };
+        for net in board.all("net") {
+            if let Ok(code) = net.arg(0).parse() {
+                codes.used.insert(code);
+                codes.of.entry(net.arg(1)).or_insert(code);
+            }
+        }
+        let listed = codes.used.clone();
+        codes.see(board, &listed);
+        codes
+    }
+    fn see(&mut self, n: &Sexpr, listed: &HashSet<u32>) {
+        for c in n.items().iter().filter(|c| has_nets(c)) {
+            if let Some(net) = c.get("net").filter(|net| named(net).is_none()) {
+                if let Ok(code) = net.arg(0).parse::<u32>() {
+                    let name = if net.items().len() > 2 { net.arg(1) } else { c.get("net_name").map(|n| n.arg(0)).unwrap_or_default() };
+                    if !listed.contains(&code) && !name.is_empty() && !self.of.contains_key(&name) && !self.of.values().any(|c| *c == code) {
+                        self.of.insert(name.clone(), code);
+                        self.added.push((code, name));
+                    }
+                    self.used.insert(code);
+                }
+            }
+            self.see(c, listed);
+        }
+    }
     fn code(&mut self, name: &str) -> u32 {
         if name.is_empty() {
             return 0;
@@ -90,13 +128,7 @@ impl Doc {
             return Ok(None);
         }
         let board = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
-        let mut codes = Codes { of: HashMap::new(), used: HashSet::from([0]), next: 1, added: vec![] };
-        for net in board.all("net") {
-            if let Ok(code) = net.arg(0).parse() {
-                codes.used.insert(code);
-                codes.of.entry(net.arg(1)).or_insert(code);
-            }
-        }
+        let mut codes = Codes::of_board(&board);
         for n in items {
             codes.number(n);
         }
@@ -111,14 +143,14 @@ impl Doc {
         Ok(Some((section_id(ADDED)?, format!("({ADDED} {})", lines.join("\n\t")))))
     }
 
-    /// Earlier versions wrote nets by name into such a board, and the `KiCad` it is for does not open it any more.
-    /// Gives them their numbers, as one step of its own.
-    pub(super) fn mend_nets(&mut self, actor: &str) -> R<()> {
+    /// Until bp.18.8 drawn tracks and others got their net by name on such a board too, and the `KiCad` it is for does
+    /// not open it any more. They get their numbers, in one step that can be undone and has to be saved.
+    pub(super) fn mend_nets(&mut self, actor: &str, path: &Path) -> R<bool> {
         if self.kind != KB_DOC_BOARD || !(1..super::fill::NAMED_NETS_SINCE).contains(&self.file_version()?) {
-            return Ok(());
+            return Ok(false);
         }
-        if !self.render()?.windows(6).any(|w| w == b"(net \"") {
-            return Ok(());
+        if !std::fs::read(path).is_ok_and(|text| says_names(&text)) {
+            return Ok(false);
         }
         let mut batch = Batch::default();
         for t in self.items.clone().into_iter().filter(|t| t.parent == KB_NONE && t.uuid_hi | t.uuid_lo != 0) {
@@ -128,9 +160,9 @@ impl Doc {
             }
         }
         if batch.put.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        self.commit_batch(actor, "Number nets", batch).map(|_| ())
+        self.commit_batch(actor, "Nets in this board's format", batch).map(|_| true)
     }
 }
 
