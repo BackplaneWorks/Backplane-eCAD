@@ -141,6 +141,17 @@ priv fn libops_parse_sym_lib(raw: str) -> Vec<(str, str)> {
     out
 }
 
+/// The text of a symbol library that is about to be written anew: "" when there is none yet. One that cannot be read
+/// must not pass for an empty one, or its other symbols are lost.
+priv fn libops_library_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return .Ok("") }
+    let raw = std.sys.Fs.read_text(path) catch { _ => return .Err("cannot read '$path'; it was left as it is") }
+    if raw.trim().is_empty() { return .Ok("") }
+    let nodes = kicad_sexpr.parse(raw) catch { _ => return .Err("'$path' is damaged; it was left as it is") }
+    if nodes.is_empty() || !nodes[0].list || head(raw, nodes, 0) != "kicad_symbol_lib" { return .Err("'$path' is not a KiCad symbol library; it was left as it is") }
+    .Ok(raw)
+}
+
 /// Replace the name of a top-level `(footprint "old" ...)` or `(symbol "old" ...)` S-expr.
 priv fn libops_rename_sexpr(raw: str, new_name: str) -> str {
     let nodes = kicad_sexpr.parse(raw) catch { _ => return raw.clone() }
@@ -242,7 +253,7 @@ priv fn handle_delete_library_items(s: Server, body: [u8]) -> Reply needs { std.
     let o = std.bytes.Bytes.new()
     if ltype == 2 {
         for nm in names {
-            let fp_path = "${trim_trailing_sep(lib_path)}/$nm.kicad_mod"
+            let fp_path = "${trim_trailing_sep(lib_path)}/${kicad_sexpr.item_file_name(nm)}.kicad_mod"
             if std.sys.Fs.exists(fp_path) ?? false {
                 let ok = (try { std.sys.Fs.remove(fp_path)?; true } catch { _ => false })
                 if ok {
@@ -260,7 +271,10 @@ priv fn handle_delete_library_items(s: Server, body: [u8]) -> Reply needs { std.
                 libops_put_item_result(mut o, lib_nick, nm, LIS_NOT_FOUND, "", false, "")
                 continue
             }
-            let raw = std.sys.Fs.read_text(fp) catch { _ => "" }
+            let raw = match libops_library_text(fp) {
+                .Ok(t) => t,
+                .Err(why) => { libops_put_item_result(mut o, lib_nick, nm, LIS_FAILED, "", false, why); continue }
+            }
             let syms = libops_parse_sym_lib(raw)
             let keep: Vec<(str, str)> = []
             for sym in syms { if sym.0 != nm { keep.push((sym.0.clone(), sym.1.clone())) } }
@@ -275,7 +289,7 @@ priv fn handle_delete_library_items(s: Server, body: [u8]) -> Reply needs { std.
             }
         }
     } else {
-        let raw = std.sys.Fs.read_text(lib_path) catch { _ => "" }
+        let raw = match libops_library_text(lib_path) { .Ok(t) => t, .Err(why) => return refuse(BAD, why) }
         let syms = libops_parse_sym_lib(raw)
         let changed = false
         for nm in names {
@@ -379,7 +393,7 @@ priv fn handle_import_library_items(s: Server, body: [u8]) -> Reply needs { std.
             let src_nm = item.0
             if !want_names.is_empty() && !want_names.contains(src_nm) { continue }
             let dst_nm = if renames.lookup(src_nm) is .Some(rn) { rn.clone() } else { src_nm.clone() }
-            let dst_path = "${trim_trailing_sep(lib_path)}/$dst_nm.kicad_mod"
+            let dst_path = "${trim_trailing_sep(lib_path)}/${kicad_sexpr.item_file_name(dst_nm)}.kicad_mod"
             let existed = std.sys.Fs.exists(dst_path) ?? false
             let src_tag = if dst_nm != src_nm { src_nm.clone() } else { "" }
             if existed && !overwrite {
@@ -418,7 +432,10 @@ priv fn handle_import_library_items(s: Server, body: [u8]) -> Reply needs { std.
             }
             let out_sexpr = if dst_nm != src_nm { libops_rename_sexpr(item.1, dst_nm) } else { item.1.clone() }
             let dst_path = existing_file ?? "${trim_trailing_sep(lib_path)}/${kicad_sexpr.item_file_name(dst_nm)}.kicad_sym"
-            let orig_file = if existed { std.sys.Fs.read_text(dst_path) catch { _ => "" } } else { "" }
+            let orig_file = match libops_library_text(dst_path) {
+                .Ok(t) => t,
+                .Err(why) => { libops_put_item_result(mut o, target_nick, dst_nm, LIS_FAILED, src_tag, false, why); continue }
+            }
             let file_syms = libops_parse_sym_lib(orig_file)
             let at_opt: Option<u64> = .None
             for i in 0..file_syms.len() { if file_syms[i].0 == dst_nm { at_opt = .Some(i) } }
@@ -433,7 +450,7 @@ priv fn handle_import_library_items(s: Server, body: [u8]) -> Reply needs { std.
             libops_put_item_result(mut o, target_nick, dst_nm, LIS_SAVED, src_tag, existed, "")
         }
     } else {
-        let orig = std.sys.Fs.read_text(lib_path) catch { _ => "" }
+        let orig = match libops_library_text(lib_path) { .Ok(t) => t, .Err(why) => return refuse(BAD, why) }
         let existing = libops_parse_sym_lib(orig)
         let changed = false
         for item in sources {
@@ -478,87 +495,22 @@ priv fn handle_save_library_items(s: Server, body: [u8]) -> Reply needs { std.sy
     if target_nick.is_empty() { return refuse(BAD, "library is required") }
     let items = every(body, 3)
     if items.is_empty() { return refuse(BAD, "at least one item is required") }
-    let overwrite = uint(body, 4) != 0
     let lib_path = match libops_resolve_nickname(s, ltype, target_nick, true) {
         .Ok(p) => p,
         .Err(r) => return r,
     }
+    let wanted = if ltype == 1 { "kiapi.schematic.types.SchematicSymbol" } else { "kiapi.board.types.Footprint" }
     let o = std.bytes.Bytes.new()
     for f in items {
-        let ab = body[f.from..f.to]
-        let type_url = text(ab, 1)
-        let val = part(ab, 2)
-        let nm = if type_url.ends_with("Footprint") {
-            let lid = part(val, 1)
-            let ent = text(lid, 2)
-            if !ent.is_empty() { ent } else { text(val, 2) }
-        } else {
-            text(val, 1)
-        }
-        if nm.is_empty() {
-            libops_put_item_result(mut o, target_nick, "", LIS_FAILED, "", false, "item has no name")
-            continue
-        }
-        if ltype == 2 {
-            let _ = std.sys.Fs.make_dir_all(lib_path) catch { _ => {} }
-            let dst = "${trim_trailing_sep(lib_path)}/$nm.kicad_mod"
-            let existed = std.sys.Fs.exists(dst) ?? false
-            if existed && !overwrite {
-                libops_put_item_result(mut o, target_nick, nm, LIS_EXISTS, "", false, "already in the library; set overwrite to replace it")
-                continue
-            }
-            let sexpr = "(footprint ${quoted(nm)}\n\t(version 20241229)\n\t(generator \"pcbnew\")\n\t(layer \"F.Cu\")\n)\n"
-            kicad_cli.paths.save_bytes(dst, std.bytes.of_str(sexpr)) catch {
-                _ => {
-                    libops_put_item_result(mut o, target_nick, nm, LIS_FAILED, "", false, "failed to write $dst")
-                    continue
-                }
-            }
-            libops_put_item_result(mut o, target_nick, nm, LIS_SAVED, "", existed, "")
-        } else if lib_is_symdir(lib_path) {
-            let _ = std.sys.Fs.make_dir_all(lib_path) catch { _ => {} }
-            let existing_file = libops_symdir_find(lib_path, nm)
-            let existed = existing_file.is_some()
-            if existed && !overwrite {
-                libops_put_item_result(mut o, target_nick, nm, LIS_EXISTS, "", false, "already in the library; set overwrite to replace it")
-                continue
-            }
-            let sexpr = "(symbol ${quoted(nm)}\n\t(in_bom yes)\n\t(on_board yes)\n)"
-            let dst_path = existing_file ?? "${trim_trailing_sep(lib_path)}/${kicad_sexpr.item_file_name(nm)}.kicad_sym"
-            let orig_file = if existed { std.sys.Fs.read_text(dst_path) catch { _ => "" } } else { "" }
-            let file_syms = libops_parse_sym_lib(orig_file)
-            let at_opt: Option<u64> = .None
-            for i in 0..file_syms.len() { if file_syms[i].0 == nm { at_opt = .Some(i) } }
-            if at_opt is .Some(at) { file_syms[at] = (nm.clone(), sexpr) } else { file_syms.push((nm.clone(), sexpr)) }
-            let rendered = libops_render_sym_lib(orig_file, file_syms)
-            kicad_cli.paths.save_bytes(dst_path, std.bytes.of_str(rendered)) catch {
-                _ => {
-                    libops_put_item_result(mut o, target_nick, nm, LIS_FAILED, "", false, "failed to write $dst_path")
-                    continue
-                }
-            }
-            libops_put_item_result(mut o, target_nick, nm, LIS_SAVED, "", existed, "")
-        } else {
-            let orig = std.sys.Fs.read_text(lib_path) catch { _ => "" }
-            let existing = libops_parse_sym_lib(orig)
-            let found_at: Option<u64> = .None
-            for i in 0..existing.len() { if existing[i].0 == nm { found_at = .Some(i) } }
-            let existed = found_at.is_some()
-            if existed && !overwrite {
-                libops_put_item_result(mut o, target_nick, nm, LIS_EXISTS, "", false, "already in the library; set overwrite to replace it")
-                continue
-            }
-            let sexpr = "(symbol ${quoted(nm)}\n\t(in_bom yes)\n\t(on_board yes)\n)"
-            if found_at is .Some(at) { existing[at] = (nm.clone(), sexpr) } else { existing.push((nm.clone(), sexpr)) }
-            let rendered = libops_render_sym_lib(orig, existing)
-            kicad_cli.paths.save_bytes(lib_path, std.bytes.of_str(rendered)) catch {
-                _ => {
-                    libops_put_item_result(mut o, target_nick, nm, LIS_FAILED, "", false, "failed to write $lib_path")
-                    continue
-                }
-            }
-            libops_put_item_result(mut o, target_nick, nm, LIS_SAVED, "", existed, "")
-        }
+        let any = body[f.from..f.to]
+        let url = text(any, 1)
+        let right = url == wanted || url.ends_with("/$wanted")
+        let name = if right { text(part(part(any, 2), 1), 2) } else { "" }
+        // Nothing may say that an item is saved when its pins, pads and drawing are not.
+        let why = if !right { "a ${if ltype == 1 { "symbol" } else { "footprint" }} library takes $wanted items, not $url" }
+            else if name.is_empty() { "the ${if ltype == 1 { "symbol" } else { "footprint" }} needs id.entry_name (its name in the library)" }
+            else { "this server cannot store an item from a message yet, and the library is as it was; give its text to ImportLibraryItems as source_text" }
+        libops_put_item_result(mut o, target_nick, name, LIS_FAILED, "", false, why)
     }
     put_text(mut o, 2, lib_path)
     good("kiapi.backplane.LibraryItemsResult", move o)
