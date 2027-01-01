@@ -64,7 +64,8 @@ static HANDLE create_pipe_instance(const char *name) {
     );
 }
 
-static int arm_listener(WinPipeListener *l) {
+/* 1 when it waits for a client, 0 when it cannot, -1 when a client came and left before it waited. */
+static int arm_once(WinPipeListener *l) {
     l->pending = create_pipe_instance(l->pipe_name);
     if (l->pending == INVALID_HANDLE_VALUE) return 0;
     l->connected = 0;
@@ -97,6 +98,14 @@ static int arm_listener(WinPipeListener *l) {
     CloseHandle(l->pending);
     l->pending = INVALID_HANDLE_VALUE;
     l->ov.hEvent = NULL;
+    return err == ERROR_NO_DATA ? -1 : 0;
+}
+
+static int arm_listener(WinPipeListener *l) {
+    for (int i = 0; i < 100; i++) {
+        int r = arm_once(l);
+        if (r >= 0) return r;
+    }
     return 0;
 }
 
@@ -118,7 +127,9 @@ int64_t kb_winpipe_listen(const uint8_t *name, size_t len) {
 /* Returns client HANDLE (>0) when connected, 0 when none ready, -1 on error. */
 int64_t kb_winpipe_accept(int64_t listener_raw) {
     WinPipeListener *l = (WinPipeListener *)(uintptr_t)listener_raw;
-    if (!l || l->pending == INVALID_HANDLE_VALUE) return -1;
+    if (!l) return -1;
+    /* The last pipe could not be made: try again, or no client would ever get in. */
+    if (l->pending == INVALID_HANDLE_VALUE) return arm_listener(l) ? 0 : -1;
     DWORD dummy = 0;
     if (!l->connected && !GetOverlappedResult(l->pending, &l->ov, &dummy, FALSE)) {
         DWORD err = GetLastError();
