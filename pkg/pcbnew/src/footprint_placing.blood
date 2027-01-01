@@ -163,3 +163,43 @@ pub fn laid_out(file: kicad_sexpr.Tree, name: str, id: str, s: Spot, version: i6
     }
     .List(move out)
 }
+
+// The same with every layer of the other side.
+priv fn other_sides(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let .List(items) = t else { return t.clone() }
+    if t.head() == "layer" || t.head() == "layers" { return .List(flip_layers(items)) }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items { out.push(other_sides(x)) }
+    .List(move out)
+}
+
+/// Whether KiCad moves and turns this child along when the place of its footprint comes after it, or our versions 18.3 to
+/// 18.7, which wrote it so, did not turn it over.
+pub fn follows_place(kind: str) -> bool {
+    kind is "pad" | "dimension" | "barcode" | "image" | "table" | "fp_text_box" | "point"
+}
+
+/// A child that stands in front of its footprint's place as it has to be when the place comes first. Those versions wrote
+/// dimensions, barcodes and pictures as they are in the library; for the back they gave everything its layers, but turned only
+/// texts, pads, zones and plain shapes over. None when it can stay.
+pub fn behind_place(x: kicad_sexpr.Tree, s: Spot, version: i64, over: (str) -> Option<Over>) -> Option<kicad_sexpr.Tree> {
+    let kind = x.head()
+    if kind == "pad" || !follows_place(kind) || s.scaled { return .None }
+    let f = Frame { x: s.x, y: s.y, angle: s.angle, back: s.back, absolute: version < OWN_FRAME }
+    let front = if s.back { other_sides(x) } else { x.clone() }
+    try {
+        .Some(if kind == "dimension" { lay_dimension(front, s, f) }
+            else if kind == "barcode" { lay_barcode(front, s, f) }
+            else if kind == "image" { lay_picture(front, s, f, version, over)? }
+            else if !s.back { return .None }
+            else if kind == "point" && f.absolute {
+                // The older formats have it in board coordinates.
+                let at = front.find("at")?
+                let (px, py) = local(Frame { x: s.x, y: s.y, angle: s.angle, back: false, absolute: true }, num(at, 0), num(at, 1))
+                front.with("at", onto(s, .List([kicad_sexpr.atom("at"), dec(px), dec(py)]), "at"))
+            }
+            else if kind == "table" { table(front, f) }
+            else if kind == "fp_text_box" { textbox(front, f) }
+            else { mirror_point(front) })
+    } catch { _ => .None }
+}

@@ -500,17 +500,23 @@ priv fn with_ids(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
     (try o.to_str()).ok()
 }
 
-/// The board with the place of every footprint in front of its parts. KiCad turns the pads it has read before the place along
-/// with it, and our earlier versions wrote the place of footprints from a library last. None when all of them are right.
+/// The board with the place of every footprint in front of its parts. KiCad moves and turns the pads, dimensions, barcodes and
+/// pictures that it has read before the place along with it, and our versions 18.3 to 18.7 wrote the place of footprints from a
+/// library last. None when all of them are right.
 priv fn with_places_first(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
     let o = std.bytes.Bytes.new()
     let done: u64 = 0
+    let version: i64 = 0
     let i: u64 = 2
     while i < nodes.len() {
         let at = i
         i = nodes[at].after
-        if !nodes[at].list || head(text, nodes, at) != "footprint" { continue }
+        if !nodes[at].list { continue }
+        let kind = head(text, nodes, at)
+        if kind == "version" && at + 2 < nodes[at].after { version = std.num.parse_i64(atom(text, nodes, at + 2)) ?? 0 }
+        if kind != "footprint" { continue }
         let first: u64 = 0
+        let moved: Vec<u64> = []
         let pad = false
         let j = at + 2
         while j < nodes[at].after {
@@ -519,17 +525,27 @@ priv fn with_places_first(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
             if !nodes[k].list { continue }
             let h = head(text, nodes, k)
             if h == "at" || h == "transform" {
-                if pad {
-                    o.push_str(text[done..nodes[first].start])
-                    o.push_str(text[nodes[k].start..nodes[k].end])
-                    o.push_str("\n\t\t")
-                    o.push_str(text[nodes[first].start..nodes[k].start])
-                    done = nodes[k].end
+                if !pad && moved.is_empty() { break }
+                o.push_str(text[done..nodes[first].start])
+                o.push_str(text[nodes[k].start..nodes[k].end])
+                o.push_str("\n\t\t")
+                done = nodes[first].start
+                if !moved.is_empty() {
+                    let side = if kicad_sexpr.child(text, nodes, at, "layer") is .Some(l) { text[nodes[l].start..nodes[l].end].clone() } else { "" }
+                    let s = pcbnew.footprint_library.spot_of(kicad_sexpr.tree("(footprint $side ${text[nodes[k].start..nodes[k].end]})") catch { _ => return .None })
+                    for m in moved {
+                        let .Some(new) = pcbnew.footprint_library.behind_place(kicad_sexpr.build(text, nodes, m), s, version, |packed: str| picture_over(packed)) else { continue }
+                        o.push_str(text[done..nodes[m].start])
+                        o.push_str(new.pretty().trim())
+                        done = nodes[m].end
+                    }
                 }
+                o.push_str(text[done..nodes[k].start])
+                done = nodes[k].end
                 break
             }
             if first == 0 && !(h is "version" | "generator" | "generator_version" | "layer" | "uuid" | "tstamp" | "tedit" | "locked" | "placed") { first = k }
-            if h == "pad" { pad = true }
+            if h == "pad" { pad = true } else if pcbnew.footprint_library.follows_place(h) { moved.push(k) }
         }
     }
     if done == 0 { return .None }

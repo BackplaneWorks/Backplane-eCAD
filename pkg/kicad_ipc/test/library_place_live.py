@@ -1,13 +1,16 @@
-"""library_place_live.py PACKAGE KICAD [-v]: 60 library footprints with a dimension, barcode, table or picture, at five angles on both
+"""library_place_live.py PACKAGE KICAD [OLDPACKAGE] [-v]: 60 library footprints with a dimension, barcode, table or picture, at five angles on both
 sides of a board, in an older and in the newest format. KiCad's own server places them; ours places them, updates emptied ones from the
 library, swaps them in by netlist, and opens a board that has the places behind the parts, as earlier versions wrote it. KiCad reads
-all of them, and every child must be as in its own. KICAD is a KiCad 17.5 folder. Needs Pillow."""
+all of them, and every child must be as in its own. KICAD is a KiCad 17.5 folder; with OLDPACKAGE, a released 18.3 to 18.7, a board
+that this one wrote is opened, too, and opening the result again must change nothing. Needs Pillow."""
 import base64, collections, hashlib, io, os, re, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
-here = os.path.dirname(os.path.abspath(__file__)); V = "-v" in sys.argv; pkg, kic = map(os.path.abspath, [x for x in sys.argv[1:] if x != "-v"][:2])
+here = os.path.dirname(os.path.abspath(__file__)); V = "-v" in sys.argv; old187 = ([x for x in sys.argv[1:] if x != "-v"] + [""])[2]; pkg, kic = map(os.path.abspath, [x for x in sys.argv[1:] if x != "-v"][:2])
 # The footprints, the layers and the reader are those of the test for saving drawings.
 exec(compile(open(here + "/library_drawings_live.py").read().split("bad = 0; T0")[0].replace("only = a[2]", "only = None and a[2]"), "drawings", "exec"))
 from PIL import Image
+K["box"] = lambda s: f'(fp_text_box "box" (start 1 2) (end 5 4) (margins 0.5 0.6 0.7 0.8) {L(s, "X.SilkS")} {uid()} {E("left top")} (border yes) (stroke (width 0.1) (type solid)))'
+K["point"] = lambda s: f'(point (at 2 1) (size 1) {L(s, "X.SilkS")} {uid()})'
 T = E(); HEAD = '(generator "pcbnew") (generator_version "10.0")'; names = {f"F{i}": k for i, k in enumerate(K)}
 spots = [(n, an, s, 30 + 25 * (i * 10 + j * 2 + (s == "B") - (i * 10 + j * 2 + (s == "B")) // 40 * 40), 30 + 25 * ((i * 10 + j * 2 + (s == "B")) // 40)) for i, n in enumerate(names) for j, an in enumerate(A) for s in "FB"]
 board_angle = lambda an, s: (180 - an if s == "B" else an) % 360
@@ -33,15 +36,16 @@ def emptied(ver, lib):
         o.append(f'\n(footprint "{lib}:{n}" {L1("Cu")} (uuid "{sym(i)}") {at} (path "/{sym(i)}") (property "Reference" "U{i}" (at 0 5 {r}) {L1("SilkS")} {T}) (property "Value" "{n}" (at 0 6 {r}) {L1("Fab")} {T}) (attr smd) (pad "1" smd rect (at 0 0 {r}) (size 1 1) (layers "{s}.Cu") (net "N") (pinfunction "PF")))')
     return board(ver, "".join(o))
 def places_last(t):
-    # As the versions before this one wrote a footprint they placed.
-    nodes = []; depth = 0; start = {}; out = []; done = 0; place = None
+    # The place stands behind the pads, which KiCad then turns along, and in front of the drawings, which must stay.
+    out = []; done = 0; depth = 0; start = {}; kids = []
     for m in re.finditer(r'"(?:[^"\\]|\\.)*"|[()]', t):
-        if m.group() == "(":
-            depth += 1; start[depth] = m.start()
+        if m.group() == "(": depth += 1; start[depth] = m.start(); kids = [] if depth == 2 else kids
         elif m.group() == ")":
             a0 = start[depth]
-            if depth == 3 and re.match(r"\((at|transform)\b", t[a0:a0 + 12]): place = (a0, m.end())
-            if depth == 2 and t.startswith("(footprint", a0) and place: out += [t[done:place[0]], t[place[1]:m.start()], t[slice(*place)]]; done = m.start(); place = None
+            if depth == 3: kids.append(t[a0:m.end()])
+            if depth == 2 and t.startswith("(footprint", a0) and kids:
+                late = lambda k: re.match(r"\((dimension|barcode|image|table|fp_text_box|point)\b", k); place = [k for k in kids if re.match(r"\((at|transform)\b", k)]
+                out += [t[done:t.index(kids[0], a0)], "\n".join([k for k in kids if k not in place and not late(k)] + place + [k for k in kids if late(k)])]; done = m.start()
             depth -= 1
     return "".join(out) + t[done:]
 def pixels(n):
@@ -53,8 +57,8 @@ def parts(t): return {(round(float(p[1]), 3), round(float(p[2]), 3)): pixels(x) 
 def job(task):
     who, ver, how, text = task; new = ver > 20260616; q = tempfile.mkdtemp(prefix=f"{how}{ver}", dir=top); w = lambda n, t: open(f"{q}/{n}", "w").write(t)
     w("fp-lib-table", f'(fp_lib_table (version 7) (lib (name "L") (type "KiCad") (uri "{top}/{"new" if new else "old"}.pretty") (options "") (descr "")))'); w("b.kicad_pro", "{}"); w("b.kicad_pcb", text)
-    env = dict(os.environ, XDG_CACHE_HOME=q + "/c", KICAD_CONFIG_HOME=q + "/cfg"); env.pop("KICAD_SHARE", None); ours = who == "ours"
-    p = subprocess.Popen(([pkg + "/bin/kicad-blood-ipc"] if ours else [kic + "/bin/kicad-cli", "api-server"]) + ["--socket", q + "/s", "--parent-pid", str(os.getpid())], env=dict(env, KICAD_RUNTIME=pkg) if ours else env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env = dict(os.environ, XDG_CACHE_HOME=q + "/c", KICAD_CONFIG_HOME=q + "/cfg"); env.pop("KICAD_SHARE", None); ours = who != "kicad"; run = old187 if who == "old" else pkg
+    p = subprocess.Popen(([run + "/bin/kicad-blood-ipc"] if ours else [kic + "/bin/kicad-cli", "api-server"]) + ["--socket", q + "/s", "--parent-pid", str(os.getpid())], env=dict(env, KICAD_RUNTIME=run) if ours else env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         a = None
         for _ in range(600):
@@ -94,17 +98,21 @@ with tempfile.TemporaryDirectory(prefix="pl", ignore_cleanup_errors=True) as top
         rest = {(v, h): ex.submit(job, ("ours", v, h, emptied(v, l))) for v in VERS for h, l in (("update", "L"), ("import", "OLD"))}
         last = {v: places_last(first[v].result()[0]) for v in VERS}
         rest |= {(v, "reopen"): ex.submit(job, ("ours", v, "reopen", last[v])) for v in VERS}
+        if old187:
+            written = ex.submit(job, ("old", VERS[0], "place", board(VERS[0]))).result()[0]
+            rest[VERS[0], "as the old one saved it"] = ex.submit(job, ("ours", VERS[0], "reopen", written))
         all_of = {**{(v, "place"): first[v] for v in VERS}, **rest}
         for (v, h), f in sorted(all_of.items()):
-            t, o = f.result(); k = kicad[v].result()[1]; n_ok = 0; seen = collections.defaultdict(list)
+            t, o = f.result(); again = h in ("reopen", "as the old one saved it") and ex.submit(job, ("ours", v, "reopen", t)).result()[0] != t; bad += again
+            k = kicad[v].result()[1]; n_ok = 0; seen = collections.defaultdict(list)
             for n, an, s, x, y in spots:
                 by = lambda z: {q: sorted((c for c in z if isinstance(c, list) and c[0] + (c[1] if c[0] == "property" else "") == q), key=str) for q in {c[0] + (c[1] if c[0] == "property" else "") for c in z if isinstance(c, list)}}
                 p, q = by(k[x, y]), by(o.get((x, y), [])); r = [(h2, d) for h2 in sorted(set(p) | set(q)) for d in diff(p.get(h2, []), q.get(h2, []))]
                 if h == "update": r = [z for z in r if z[0] not in ('property"Reference"', 'property"Value"')]  # these stay as they are on the board
                 if r: seen[names[n], s].append((an, r))
                 else: n_ok += 1
-            ids = re.findall(r'\n\s*\(footprint "[^"]*"[\s\S]{0,80}?\(uuid "([^"]+)"', t); kept = h in ("place", "reopen") or len(re.findall(r'\(net "N"\)', t)) >= len(spots) and (h == "import" or t.count('"PF"') == len(spots))
-            print(f"{v} {h}: {n_ok} of {len(spots)} as KiCad places them" + ("" if kept else "; the pads lost their net") + ("" if len(set(ids)) == len(spots) else f"; only {len(set(ids))} ids"))
-            bad += len(spots) - n_ok + (not kept) + (len(set(ids)) != len(spots))
+            ids = re.findall(r'\n\s*\(footprint "[^"]*"[\s\S]{0,80}?\(uuid "([^"]+)"', t); kept = h not in ("update", "import") or len(re.findall(r'\(net "N"\)', t)) >= len(spots) and (h == "import" or t.count('"PF"') == len(spots))
+            print(f"{v} {h}: {n_ok} of {len(spots)} as KiCad places them" + ("; opening it again changes it" if again else "") + ("" if kept else "; the pads lost their net") + ("" if len(set(ids)) == len(spots) or "old" in h else f"; only {len(set(ids))} ids"))
+            bad += len(spots) - n_ok + (not kept) + (len(set(ids)) != len(spots) and "old" not in h)
             for (n, s), l in list(seen.items())[:99 if V else 4]: print(f"   {n} {s}: {len(l)} differ; at {l[0][0]}: {str(l[0][1][:3])[:600 if V else 250]}")
 sys.exit(bool(bad))
