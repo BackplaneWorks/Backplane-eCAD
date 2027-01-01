@@ -130,8 +130,9 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
         let shown = q.text.clone()
         if b.texts[b.items[i].sub].column is .Some(w) { shown = font.broken(shown, w, st.width, st.height, st.thick, face) }
         if start != end && shown == saved { continue }
-        let parts = (try font.uses[face - 1].font.pieces(shown, l)).ok() ?? []
-        if parts.is_empty() || !bars && parts.any({ g => g.bar }) { continue }
+        // A font that draws nothing, as one of emoji, leaves an empty list; one that is not read leaves none.
+        let .Some(parts) = (try font.uses[face - 1].font.pieces(shown, l)).ok() else { continue }
+        if !bars && parts.any({ g => g.bar }) { continue }
         // KiCad 17.4 crashes on a bar over a text without a thickness. Ours is as thick as on the screen.
         let pen = if st.thick > 0 { st.thick } else { b.texts[b.items[i].sub].thick }
         let out = std.bytes.Bytes.new()

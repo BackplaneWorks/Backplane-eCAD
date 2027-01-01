@@ -165,7 +165,7 @@ def drawn():
 WORDS = [".Foo", "a .Foo_Bar b", ".Revision", ".Title", ".Comment3", ".Comment", ".Variant", ".KiCad_Version", ".Print_Date", ".Layer_Name", ".Designator",
          ".PCB_File_Name_No_Path", "'.Foo' on '.Layer_Name' '.Revision'x", "${X} ${LAYER} ${REFERENCE}", ".VersionControl_RevNumber", "${VCSHASH}", "${PROJECTNAME}", "${A ${LAYER}}", "${R1:VALUE}|${R1:${LAYER}}",
          "@{1+2}", "x${}y", "${NET_NAME(1)}|", "${FILEPATH}", "${open", "\\${LAYER}"]
-FACES = ["No Such Font", "Courier New", "Wingdings", "Times New Roman", ".", "x" * 32, "Arial Narrow", "\u5b8b\u4f53", "Arial, Bold", ":bold", "-", "", "KiCad Font", "KiCad Fonts", "Arial\0\udc0a",
+FACES = ["No Such Font", "Noto Color Emoji", "Courier New", "Wingdings", "Times New Roman", ".", "x" * 32, "Arial Narrow", "\u5b8b\u4f53", "Arial, Bold", ":bold", "-", "", "KiCad Font", "KiCad Fonts", "Arial\0\udc0a",
          "Arial\0ab\ud83d\ude00", "Arial\0\ud83dx"]
 
 
