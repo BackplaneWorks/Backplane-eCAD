@@ -105,6 +105,20 @@ def cases():
 ID = re.compile(rb"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
+# What changes from run to run: the time, which has one digit for an early hour on Windows and a narrow space on a Mac, and the names of files being written.
+CLOCK = re.compile(rb"(?m)^\d?\d:\d\d:\d\d(( |\xe2\x80\xaf)[AP]M)?: ")
+PASSING = re.compile(rb"[^\\/'\n]+\.tmp\b")
+# KiCad's own package for Windows has no settings for its fonts and says so on every start.
+NO_FONTS = re.compile(rb"(?m)^Fontconfig error: Cannot load default config file[^\n]*\n")
+
+
+def tidied(b, top):
+    if os.name == "nt": b = NO_FONTS.sub(b"", b.replace(b"\r\n", b"\n"))
+    for path, word in ((top, b"TOP"), (top.parent, b"PLACE")):
+        for form in {str(path), path.as_posix(), str(path).replace("\\", "\\\\")}: b = b.replace(form.encode(), word)
+    return ID.sub(b"ID", PASSING.sub(b"NEW.tmp", CLOCK.sub(b"", b)))
+
+
 def run(cli, case, target, place):
     name, home, ask, change, more, then = case
     top = Path(tempfile.mkdtemp(dir=place)).resolve()
@@ -112,7 +126,7 @@ def run(cli, case, target, place):
     for f, text in {**BASE, **change}.items():
         if text is None: continue
         p = Path(os.path.normpath(d / f)); p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(text if isinstance(text, bytes) else text.replace("TOPDIR", str(top)).encode())
+        p.write_bytes(text if isinstance(text, bytes) else text.replace("TOPDIR", top.as_posix()).encode())
     (top / "LIBDIR").mkdir(); (top / "LIBDIR/b.kicad_sym").write_text(BASE["lib/a.kicad_sym"])
     if then: then(d)
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")} | {"BLOOD_KICAD_NO_BRIDGE": "1"}
@@ -122,7 +136,7 @@ def run(cli, case, target, place):
         code, said = r.returncode, r.stdout + b"\n--\n" + r.stderr
     except subprocess.TimeoutExpired: code, said = "timeout", b""
     if then: subprocess.run(["chmod", "-R", "u+rwX", str(top)])
-    tidy = lambda b: ID.sub(b"ID", re.sub(rb"(?m)^\d\d:\d\d:\d\d( [AP]M)?: ", b"", b.replace(str(top).encode(), b"TOP").replace(str(top.parent).encode(), b"PLACE")))
+    tidy = lambda b: tidied(b, top)
     files = {str(p.relative_to(top)): tidy(p.read_bytes()) for root in ("OUT", "r.txt", "r.json") for p in ([top / root] if (top / root).is_file() else (top / root).rglob("*")) if p.is_file()}
     shutil.rmtree(top)
     return code, tidy(said).decode(errors="replace"), files
