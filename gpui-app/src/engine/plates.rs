@@ -559,8 +559,22 @@ pub(super) fn flip_footprint_table(table: &mut Sexpr) {
         flip_text(cell);
     }
     if let Some(cells) = table.get_mut("cells") {
-        for row in cells.items_mut()[1..].chunks_exact_mut(columns) {
-            row.reverse();
+        mirror_rows(cells, columns);
+    }
+}
+/// The first column stays the one that is read first. A cell keeps those it covers behind it.
+fn mirror_rows(cells: &mut Sexpr, columns: usize) {
+    for row in cells.items_mut()[1..].chunks_mut(columns) {
+        let mut parts: Vec<Vec<Sexpr>> = vec![];
+        let mut rest = row.iter().cloned();
+        while let Some(cell) = rest.next() {
+            let reach = cell.get("span").and_then(|s| s.num(0)).map_or(1, |s| (s as usize).max(1));
+            let mut part = vec![cell];
+            part.extend(rest.by_ref().take(reach - 1));
+            parts.push(part);
+        }
+        for (to, cell) in row.iter_mut().zip(parts.into_iter().rev().flatten()) {
+            *to = cell;
         }
     }
 }
@@ -795,20 +809,7 @@ pub(super) fn flip(n: &mut Sexpr) {
             }
             let Some(all) = n.get_mut("cells") else { return };
             all.items_mut().iter_mut().filter(|c| c.key() == "table_cell").for_each(boxed);
-            // The first column stays the one that is read first. A cell keeps those it covers behind it.
-            for row in all.items_mut()[1..].chunks_mut(across) {
-                let mut parts: Vec<Vec<Sexpr>> = vec![];
-                let mut rest = row.iter().cloned();
-                while let Some(cell) = rest.next() {
-                    let reach = cell.get("span").and_then(|s| s.num(0)).map_or(1, |s| (s as usize).max(1));
-                    let mut part = vec![cell];
-                    part.extend(rest.by_ref().take(reach - 1));
-                    parts.push(part);
-                }
-                for (to, cell) in row.iter_mut().zip(parts.into_iter().rev().flatten()) {
-                    *to = cell;
-                }
-            }
+            mirror_rows(all, across);
         }
         _ => {}
     }
