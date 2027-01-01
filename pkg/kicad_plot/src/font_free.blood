@@ -92,7 +92,7 @@ pub fn FreeFont.first_chars(f: FreeFont) -> Vec<u64> {
     let out: Vec<u64> = Vec.filled(f.s.f.glyphs, 0)
     let m = f.s.f.map
     let runs: Vec<(u64, u64)> = []
-    if f.s.f.map_kind == 12 {
+    if f.s.f.map_kind >= 12 {
         for i in 0..low(f.s.f.u32(m + 12).to_i64(), 100000).to_u64() { runs.push((f.s.f.u32(m + 16 + 12 * i), f.s.f.u32(m + 20 + 12 * i))) }
     } else if f.s.f.map_kind == 6 { runs.push((f.s.f.u16(m + 6), f.s.f.u16(m + 6) + f.s.f.u16(m + 8))) } else {
         let twice = f.s.f.u16(m + 6)

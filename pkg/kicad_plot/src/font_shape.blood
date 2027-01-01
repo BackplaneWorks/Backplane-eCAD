@@ -536,6 +536,7 @@ fn SizedFont.shape_placed(mut s: SizedFont, text: [u64], apart: bool = false) ->
 fn SizedFont.letter_box(mut s: SizedFont, g: u64) -> LetterBox fails { Unsupported } {
     let o = Outline.new()
     let left: i64 = 0
+    if s.f.dots { return LetterBox { x: 0, y: 0, w: 0, h: 0 } }
     if s.f.cff.is_empty() { left = s.load(g, 0, mut o)?.left } else { o = s.cff_outline(g, true)? }
     if o.x.is_empty() { return LetterBox { x: 0, y: 0, w: 0, h: 0 } }
     let (x0, x1, y0, y1) = (o.x[0], o.x[0], o.y[0], o.y[0])

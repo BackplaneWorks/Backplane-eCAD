@@ -5,6 +5,8 @@ namespace kicad_plot
 /// The parts of a font file that are used, and where they are in it.
 struct FontFile {
     d: Vec<u8>
+    /// How much of `d` is the file itself.
+    size: u64 = 0
     tables: Map<u64, (u64, u64)>
     upem: i64
     flags: u64
@@ -20,6 +22,8 @@ struct FontFile {
     vary: Vec<Vary>
     /// Its PostScript letters, when it has those.
     cff: Vec<CffFont>
+    /// Its letters are pictures, which FreeType doesn't scale and has no outlines for.
+    dots: bool = false
 }
 
 /// A font at one size, and the interpreter for its programs.
@@ -69,16 +73,35 @@ fn tag_of(name: str) -> u64 {
 // Where a table starts and how long it is, nothing for one that isn't there.
 fn FontFile.table(f: FontFile, name: str) -> (u64, u64) { (try f.tables.get(tag_of(name))).ok() ?? (0, 0) }
 
+/// Where a font starts in a file of resources, as Macs have them, or nothing when it is none.
+fn FontFile.suitcase_font(f: FontFile, number: u64) -> Option<u64> {
+    let (data, map, long, size) = (f.u32(0), f.u32(4), f.u32(8), f.u32(12))
+    if data < 16 || map < data + long || map + size > f.d.len() || size < 30 || f.u32(0) == 0x74746366 { return .None }
+    let kinds = map + f.u16(map + 24)
+    for k in 0..f.u16(kinds) + 1 {
+        let r = kinds + 2 + 8 * k
+        if f.u32(r) != tag_of("sfnt") || number > f.u16(r + 4) { continue }
+        // The fonts are in the order of their numbers.
+        let all: Vec<(u64, u64)> = []
+        for i in 0..f.u16(r + 4) + 1 { let q = kinds + f.u16(r + 6) + 12 * i; all.push((f.u16(q), data + f.u32(q + 4) % 0x1000000 + 4)) }
+        all.sort_by() { a, b => a.0.cmp(b.0) }
+        return .Some(all[number].1)
+    }
+    .None
+}
+
 // `number` is that of a font in a file that holds several, and above 16 bits that of a shape.
 fn read_font(move d: Vec<u8>, number: u64) -> FontFile fails { Unsupported } {
-    let f = FontFile { d: move d, tables: Map.new(), upem: 0, flags: 0, wide_places: false, glyphs: 0, advances: 0, map: 0, map_kind: 0, up: 0, down: 0, vary: [], cff: [] }
+    let f = FontFile { size: d.len(), d: move d, tables: Map.new(), upem: 0, flags: 0, wide_places: false, glyphs: 0, advances: 0, map: 0, map_kind: 0, up: 0, down: 0, vary: [], cff: [] }
     let face = number & 0xFFFF
     if is_old_font(f.d.view_of()) { return if number == 0 { read_type1(f.d.view_of())? } else { fail Unsupported { what: NO_FONT } } }
-    let start = if f.u32(0) == 0x74746366 && face < f.u32(8) { f.u32(12 + 4 * face) } else if face == 0 { 0 } else { fail Unsupported { what: NO_FONT } }
+    let home = f.suitcase_font(face)
+    let start = if home is .Some(h) { h } else if f.u32(0) == 0x74746366 && face < f.u32(8) { f.u32(12 + 4 * face) } else if face == 0 { 0 } else { fail Unsupported { what: NO_FONT } }
+    let shift = home ?? 0
     if f.u32(start) != 0x00010000 && f.u32(start) != 0x74727565 && f.u32(start) != 0x4F54544F { fail Unsupported { what: NO_FONT } }
     for i in 0..f.u16(start + 4) {
         let r = start + 12 + 16 * i
-        let (at, size) = (f.u32(r + 8), f.u32(r + 12))
+        let (at, size) = (f.u32(r + 8) + shift, f.u32(r + 12))
         if at + size <= f.d.len() { let _ = f.tables.insert(f.u32(r), (at, size)) }
     }
     let (head, _) = f.table("head")
@@ -96,16 +119,17 @@ fn read_font(move d: Vec<u8>, number: u64) -> FontFile fails { Unsupported } {
     // FreeType takes the last table for all of Unicode, else the last for its first plane.
     let (cmap, _) = f.table("cmap")
     let best: u64 = 0
+    let (whole, signs) = ((0u64, 0u64), (0u64, 0u64))
     for i in 0..f.u16(cmap + 2) {
         let r = cmap + 4 + 8 * i
         let (who, how) = (f.u16(r), f.u16(r + 2))
         let at = cmap + f.u32(r + 4)
         let kind = f.u16(at)
-        let rank: u64 = if who == 3 && how == 10 || who == 0 && how == 4 { 2 } else if who == 3 && how == 1 || who == 0 && how != 5 { 1 } else { 0 }
-        if rank == 0 || rank < best || kind != 4 && kind != 12 && kind != 6 { continue }
+        if who == 3 && how == 0 && signs.0 == 0 && is_map_kind(kind) { signs = (at, kind) }
+        let rank: u64 = if who == 3 && how == 10 || who == 0 && how == 4 { 2 } else if who == 3 && how == 1 || who == 0 && how != 5 || who == 2 && how == 1 { 1 } else { 0 }
+        if rank == 0 || rank < best || !is_map_kind(kind) { continue }
         best = rank
-        f.map = at
-        f.map_kind = kind
+        whole = (at, kind)
     }
     if f.table("fvar").0 != 0 {
         let .Some(v) = f.shape_of(number >> 16) else { fail Unsupported { what: NO_FONT } }
@@ -113,21 +137,31 @@ fn read_font(move d: Vec<u8>, number: u64) -> FontFile fails { Unsupported } {
         f.up += f.measure_delta("hasc")
         f.down += f.measure_delta("hdsc")
     } else if number >= 0x10000 { fail Unsupported { what: NO_FONT } }
-    if f.upem == 0 || best == 0 { fail Unsupported { what: NO_FONT } }
+    if f.upem == 0 { fail Unsupported { what: NO_FONT } }
+    f.dots = f.table("sbix").0 != 0
     if f.table("glyf").0 == 0 || f.table("loca").0 == 0 {
+        if f.table("CFF ").0 == 0 && f.table("CFF2").0 == 0 && (f.table("CBLC").0 != 0 || f.table("EBLC").0 != 0 || f.table("bloc").0 != 0) { f.dots = true }
+    }
+    if !f.dots && (f.table("glyf").0 == 0 || f.table("loca").0 == 0) {
         let .Some(c) = f.read_cff() else { fail Unsupported { what: NO_FONT } }
         f.cff.push(c)
     }
+    f.choose_map(whole, signs)
     move f
 }
 
 /// The letter for a character, 0 when the font has none.
 fn FontFile.glyph_of(f: FontFile, c: u64) -> u64 {
+    let g = f.letter_at(c)
+    if f.glyphs != 0 && g >= f.glyphs { 0 } else { g }
+}
+
+priv fn FontFile.letter_at(f: FontFile, c: u64) -> u64 {
     let m = f.map
-    if f.map_kind == 12 {
+    if f.map_kind >= 12 {
         for i in 0..low(f.u32(m + 12).to_i64(), 1000000).to_u64() {
             let r = m + 16 + 12 * i
-            if c >= f.u32(r) && c <= f.u32(r + 4) { return f.u32(r + 8) + c - f.u32(r) }
+            if c >= f.u32(r) && c <= f.u32(r + 4) { return if f.map_kind == 13 { f.u32(r + 8) } else { f.u32(r + 8) + c - f.u32(r) } }
         }
         return 0
     }
@@ -155,7 +189,7 @@ fn FontFile.glyph_of(f: FontFile, c: u64) -> u64 {
 
 /// Whether the font has every character of some runs, which are in order.
 fn FontFile.has_all(f: FontFile, runs: [(u64, u64)]) -> bool {
-    if f.map_kind != 12 {
+    if f.map_kind != 12 && f.map_kind != 13 {
         for (a, b) in runs { for c in a..b + 1 { if f.glyph_of(c) == 0 { return false } } }
         return true
     }
@@ -197,9 +231,9 @@ pub fn size_font(move d: Vec<u8>, points: i64, face: u64 = 0) -> SizedFont fails
     let (prep, prep_size) = f.table("prep")
     let (cvt, cvt_size) = f.table("cvt ")
     let height = (points * 1152 + 36) / 72
-    let asked = div_fix(height, f.upem)
+    let asked = if f.dots { 0x10000 } else { div_fix(height, f.upem) }
     let ppem = (height + 32) >> 6
-    let scale = if f.flags & 8 != 0 { div_fix(ppem * 64, f.upem) } else { asked }
+    let scale = if f.flags & 8 != 0 && !f.dots { div_fix(ppem * 64, f.upem) } else { asked }
     let values: Vec<i64> = []
     for i in 0..cvt_size / 2 { values.push(f.i16(cvt + 2 * i)) }
     f.vary_values(mut values)
@@ -250,6 +284,7 @@ pub fn SizedFont.count(s: SizedFont) -> u64 { s.f.glyphs }
 
 /// The outline of a letter.
 pub fn SizedFont.outline(mut s: SizedFont, g: u64) -> Outline fails { Unsupported } {
+    if s.f.dots { return Outline.new() }
     if (try s.known.get(g)).ok() is .Some(o) { return o.clone() }
     if !s.programs || !s.f.cff.is_empty() {
         let o = if s.f.cff.is_empty() { s.auto_outline(g)? } else { s.cff_outline(g)? }

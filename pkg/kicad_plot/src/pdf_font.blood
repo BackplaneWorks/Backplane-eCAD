@@ -151,7 +151,7 @@ fn Pdf.write_file(mut p: Pdf, i: u64, font: Font) {
     if face.glyphs.is_empty() { return }
     let use = font.uses[face.face - 1]
     let upem = use.font.face.f.upem
-    let data = p.stream(use.font.face.f.d)
+    let data = p.stream(use.font.face.f.d[0..use.font.face.f.size])
     let map = std.bytes.Bytes.new()
     map.push_byte(0)
     map.push_byte(0)

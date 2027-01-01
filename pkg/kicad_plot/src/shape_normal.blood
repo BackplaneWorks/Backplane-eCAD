@@ -26,7 +26,7 @@ fn FontFile.variant_of(f: FontFile, c: u64, pick: u64) -> u64 {
     0
 }
 
-struct Normal { way: u64, marks_placed: bool, old_bengali: bool = false }
+struct Normal { way: u64, marks_placed: bool }
 
 /// A character that takes the place of the one in hand.
 fn LetterRow.put_char(mut r: LetterRow, c: u64, g: u64) {
@@ -38,10 +38,19 @@ fn LetterRow.put_char(mut r: LetterRow, c: u64, g: u64) {
     r.out.push(move s)
 }
 
-fn Normal.split(n: Normal, f: FontFile, c: u64) -> Option<(u64, u64)> { char_split(c) }
+fn Normal.split(n: Normal, f: FontFile, c: u64) -> Option<(u64, u64)> {
+    if n.way == WAY_INDIC && (c == 0x931 || c == 0x9DC || c == 0x9DD || c == 0xB94) { return .None }
+    if n.way == WAY_KHMER && (c >= 0x17BE && c <= 0x17C0 || c == 0x17C4 || c == 0x17C5) { return .Some((0x17C1, c)) }
+    char_split(c)
+}
 
 fn Normal.join(n: Normal, f: FontFile, a: u64, b: u64) -> Option<u64> {
     if n.way == WAY_HEBREW { if char_join(a, b) is .Some(c) { return .Some(c) }; return if n.marks_placed { .None } else { join_hebrew(a, b) } }
+    if n.way == WAY_INDIC || n.way == WAY_KHMER || n.way == WAY_ALL_OTHER {
+        let k = char_kind(a)
+        if k >= KIND_SPACING_MARK && k <= KIND_MARK { return .None }
+        if n.way == WAY_INDIC && a == 0x9AF && b == 0x9BC { return .Some(0x9DF) }
+    }
     char_join(a, b)
 }
 

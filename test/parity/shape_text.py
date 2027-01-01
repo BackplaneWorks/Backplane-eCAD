@@ -5,6 +5,7 @@ shape_text.py PROBE KICAD_LIB_FOLDER [LANGUAGE ...]
 
 PROBE is pkg/shape_probe. The fonts are those of this computer that fontconfig lists for a language. Compared are the letters, their
 order, their widths, where they are put and the character each comes from. FONTS=3 takes so many fonts of each language, LINES=40 so many lines made up of its letters, SEED another choice.
+SUITE=harfbuzz/test/shape/data takes the fonts there instead, with the texts of HarfBuzz's own tests and LINES lines made up of each font's own characters.
 """
 import ctypes as C, os, random, subprocess, sys, tempfile, unicodedata
 
@@ -33,6 +34,10 @@ core = C.c_void_p(); ft.FT_Init_FreeType(C.byref(core))
 def theirs(path, lines):
     face = C.c_void_p()
     if ft.FT_New_Face(core, path.encode(), C.c_long(0), C.byref(face)): return ['no font'] * len(lines)
+    # As OUTLINE_FONT::SelectCharmap does.
+    whole, signs = C.c_int(0x756E6963), C.c_int(0x73796D62)
+    if ft.FT_Select_Charmap(face, whole) or not any(ft.FT_Get_Char_Index(face, C.c_ulong(ord(c))) for c in 'Aa0 '):
+        if ft.FT_Select_Charmap(face, signs): ft.FT_Select_Charmap(face, whole)
     ft.FT_Set_Char_Size(face, C.c_long(0), C.c_long(POINTS), C.c_uint(1152), C.c_uint(0))
     font, out = C.c_void_p(hb.hb_ft_font_create_referenced(face)), []
     for text in lines:
@@ -53,20 +58,54 @@ def made(language, pick):
     return [''.join(chr(pick.choice(ODD if n % 3 == 2 and pick.random() < .35 else chars)) for _ in range(pick.randint(1, 9))) for n in range(LINES)]
 
 
+def suite(top):
+    """The fonts of HarfBuzz's tests, the texts tried with each and lines of each font's own characters."""
+    texts = {}
+    for folder, _, names in sorted(os.walk(top)):
+        for name in names:
+            if name.endswith(('.ttf', '.otf', '.ttc', '.otc')): texts.setdefault(os.path.join(folder, name), [])
+            if not name.endswith('.tests'): continue
+            for line in open(os.path.join(folder, name), encoding='utf-8', errors='replace'):
+                part = line.strip().split(';')
+                if len(part) > 2 and part[0][:1] not in '#@' and part[2].startswith('U+'):
+                    text = [int(c.strip()[2:], 16) for c in part[2].split(',')]
+                    if not any(c < 32 or 0xD800 <= c < 0xE000 or c > 0x10FFFF for c in text): texts.setdefault(os.path.normpath(os.path.join(folder, part[0])), []).append(''.join(map(chr, text)))
+    ft.FT_Get_First_Char.restype = ft.FT_Get_Next_Char.restype = C.c_ulong
+    for path in sorted(texts):
+        face, g, pick = C.c_void_p(), C.c_uint(), random.Random(f'{SEED} {os.path.basename(path)}')
+        if ft.FT_New_Face(core, path.encode(), C.c_long(0), C.byref(face)): continue
+        chars, c = [], ft.FT_Get_First_Char(face, C.byref(g))
+        while g.value and len(chars) < 20000:
+            if c >= 32 and not 0xD800 <= c < 0xE000 and unicodedata.category(chr(c)) != 'Cc': chars.append(c)
+            c = ft.FT_Get_Next_Char(face, C.c_ulong(c), C.byref(g))
+        for n in range(LINES if chars else 0):
+            near = chars
+            if len(chars) > 300: k = pick.randrange(len(chars)); near = chars[max(0, k - 60):k + 60]
+            texts[path].append(''.join(chr(pick.choice(ODD if n % 3 == 2 and pick.random() < .35 else near)) for _ in range(pick.randint(1, 9))))
+        yield path, list(dict.fromkeys(texts[path]))
+
+
 def main():
     total = 0; wrong = 0; left = 0
-    for language in WANTED or BLOCKS:
-        found = subprocess.run(['fc-list', ':lang=' + {'marks': 'en'}.get(language, language), 'file'], capture_output=True, text=True).stdout.split('\n')
-        fonts = sorted({f.rstrip(': ') for f in found if f.rstrip(': ').endswith(('.ttf', '.otf', '.ttc', '.otc'))}); pick = random.Random(f'{SEED} {language}'); pick.shuffle(fonts)
-        cases = [(f, t) for f in fonts[:FONTS] for t in made(language, pick)]
+    groups = {}
+    if 'SUITE' in os.environ:
+        for path, lines in suite(os.environ['SUITE']):
+            if not WANTED or any(w in path for w in WANTED): groups.setdefault(path.split('/')[-3], []).extend((path, t) for t in lines)
+    for language in groups or WANTED or BLOCKS:
+        cases = groups.get(language)
+        if cases is None:
+            found = subprocess.run(['fc-list', ':lang=' + {'marks': 'en'}.get(language, language), 'file'], capture_output=True, text=True).stdout.split('\n')
+            fonts = sorted({f.rstrip(': ') for f in found if f.rstrip(': ').endswith(('.ttf', '.otf', '.ttc', '.otc'))}); pick = random.Random(f'{SEED} {language}'); pick.shuffle(fonts)
+            cases = [(f, t) for f in fonts[:FONTS] for t in made(language, pick)]
+        fonts = list(dict.fromkeys(a for a, _ in cases))
         with tempfile.NamedTemporaryFile('w', suffix='.txt', dir=os.environ.get('BP_TMP')) as f:
             f.write(''.join(f'{a}\t{POINTS}\t{t}\n' for a, t in cases)); f.flush()
             subprocess.run([PROBE, f.name, f.name + '.out'], check=True); ours = open(f.name + '.out').read().split('\n')[:-1]; os.remove(f.name + '.out')
-        want = [w for a in fonts[:FONTS] for w in theirs(a, [t for b, t in cases if b == a])]
+        want = [w for a in fonts for w in theirs(a, [t for b, t in cases if b == a])]
         assert len(ours) == len(want) == len(cases), (language, len(ours), len(cases))
         bad = [(c, o, w) for c, o, w in zip(cases, ours, want) if o != w and o != '?']; gone = ours.count('?')
         print(f'{language}: {len(cases) - len(bad) - gone} of {len(cases)} the same, {gone} left to KiCad, {len(bad)} differ', flush=True)
-        for (a, t), o, w in [(c, o, "") for c, o in zip(cases, ours) if o == "?"][:int(os.environ.get("LEFT", 0))] + bad[:int(os.environ.get('SHOW', 2))]: print('  ', os.path.basename(a), [f'{ord(c):04X}' for c in t], '\n      KiCad', w, '\n      ours ', o)
+        for (a, t), o, w in [(c, o, w) for c, o, w in zip(cases, ours, want) if o == '?'][:int(os.environ.get("LEFT", 0))] + bad[:int(os.environ.get('SHOW', 2))]: print('  ', os.path.basename(a), [f'{ord(c):04X}' for c in t], '\n      KiCad', w, '\n      ours ', o)
         total += len(cases); wrong += len(bad); left += gone
     print(f'{total - wrong - left} of {total} the same, {left} left to KiCad, {wrong} differ'); sys.exit(bool(wrong))
 

@@ -1,0 +1,230 @@
+/// Syllables, for the scripts whose letters move and change within one (hb-ot-shaper-syllabic.cc, hb-ot-shaper-vowel-constraints.cc and
+/// the grammars of HarfBuzz 12.3.2, Old MIT license).
+namespace kicad_plot
+
+const ACT_INDIC_FIND: u64 = 3
+const ACT_INDIC_FIRST: u64 = 4
+const ACT_INDIC_LAST: u64 = 5
+const ACT_KHMER_FIND: u64 = 6
+const ACT_KHMER_ORDER: u64 = 7
+const ACT_MYANMAR_FIND: u64 = 8
+const ACT_MYANMAR_ORDER: u64 = 9
+const ACT_OTHER_FIND: u64 = 10
+const ACT_FORGET: u64 = 11
+const ACT_OTHER_REPH: u64 = 12
+const ACT_OTHER_PREF: u64 = 13
+const ACT_OTHER_ORDER: u64 = 14
+
+/// Where a letter stands in its syllable.
+const AT_REPH: u64 = 1
+const AT_PRE_M: u64 = 2
+const AT_PRE_C: u64 = 3
+const AT_BASE: u64 = 4
+const AT_AFTER_MAIN: u64 = 5
+const AT_BEFORE_SUB: u64 = 7
+const AT_BELOW: u64 = 8
+const AT_AFTER_SUB: u64 = 9
+const AT_BEFORE_POST: u64 = 10
+const AT_POST: u64 = 11
+const AT_AFTER_POST: u64 = 12
+const AT_SIGNS: u64 = 13
+const AT_END: u64 = 14
+
+/// Whether a letter is of one of the kinds in `flags`, a bit for each; never when it was made of several.
+fn Letter.any_of(s: Letter, flags: u64) -> bool { s.props & WAS_JOINED == 0 && s.sort < 64 && flags >> s.sort & 1 != 0 }
+
+/// The same whatever became of it.
+fn Letter.was_of(s: Letter, flags: u64) -> bool { s.sort < 64 && flags >> s.sort & 1 != 0 }
+
+fn Letter.one_of_many(s: Letter) -> bool { s.props & WAS_JOINED != 0 && s.props & WAS_SPLIT == 0 }
+
+/// Takes the letter at `from` back to `to`, which is after it.
+fn LetterRow.sink(mut r: LetterRow, from: u64, to: u64) {
+    let s = r.at[from].clone()
+    for k in from..to { r.at[k] = r.at[k + 1].clone() }
+    r.at[to] = move s
+}
+
+fn LetterRow.flip(mut r: LetterRow, from: u64, to: u64) {
+    let (a, b) = (from, to)
+    while a + 1 < b {
+        b -= 1
+        let s = r.at[a].clone()
+        r.at[a] = r.at[b].clone()
+        r.at[b] = move s
+        a += 1
+    }
+}
+
+/// The ends of the syllables.
+fn LetterRow.syllables(r: LetterRow) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for k in 1..r.at.len() + 1 { if k == r.at.len() || r.at[k].syllable != r.at[start].syllable { out.push((start, k)); start = k } }
+    out
+}
+
+/// Gives every letter the number of its syllable times 16 and that syllable's kind. `seen` are the places that the grammar looks at.
+fn LetterRow.find_syllables(mut r: LetterRow, table: str, seen: [u64]) {
+    let (from, serial) = (0u64, 1u64)
+    while from < seen.len() {
+        let (state, k, end, kind) = (0u64, from, from + 1, 15u64)
+        while k < seen.len() {
+            let next = shape_hex(table, state * 129 + 1 + 2 * r.at[seen[k]].sort)
+            if next == 0 { break }
+            state = next - 1
+            k += 1
+            let done = shape_digit(table, state * 129)
+            if done != 15 { end = k; kind = done }
+        }
+        for i in seen[from]..if end < seen.len() { seen[end] } else { r.at.len() } { r.at[i].syllable = serial * 16 + kind }
+        serial = if serial == 15 { 1 } else { serial + 1 }
+        from = end
+    }
+}
+
+fn LetterRow.all_places(r: LetterRow) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..r.at.len() { out.push(i) }; out }
+
+/// Puts a dotted circle where a syllable lacks its letter, after one of the kind `reph` if there is.
+fn LetterRow.add_circles(mut r: LetterRow, f: FontFile, broken: u64, sort: u64, reph: u64, place: u64) {
+    let any = false
+    for s in r.at { if s.syllable & 15 == broken && s.syllable != 0 { any = true } }
+    let g = f.glyph_of(0x25CC)
+    if !any || g == 0 { return }
+    let last: u64 = 0
+    r.start()
+    while r.i < r.at.len() {
+        let s = r.at[r.i].clone()
+        if s.syllable != last && s.syllable & 15 == broken {
+            last = s.syllable
+            while r.i < r.at.len() && r.at[r.i].syllable == last && r.at[r.i].sort == reph { r.next() }
+            r.out.push(Letter { c: 0x25CC, g, mask: s.mask, from: s.from, syllable: last, sort, act: place })
+        } else { r.next() }
+    }
+    r.finish()
+}
+
+/// Puts a dotted circle between two characters that together look like another vowel.
+fn split_vowels(p: ShapePlan, mut r: LetterRow) {
+    let rows: Vec<u64> = []
+    for k in 0..VOWEL_PAIRS.len() / 16 { if VOWEL_PAIRS[k * 16..k * 16 + 4] == p.script { rows.push(k * 16 + 4) } }
+    if rows.is_empty() { return }
+    r.start()
+    while r.i + 1 < r.at.len() {
+        let (a, b, hit) = (r.at[r.i].c, r.at[r.i + 1].c, false)
+        for at in rows { if hex_six(VOWEL_PAIRS, at) == a && hex_six(VOWEL_PAIRS, at + 6) == b { hit = true } }
+        if p.script == "Deva" && a == 0x930 && b == 0x94D && r.i + 2 < r.at.len() { if r.at[r.i + 2].c == 0x907 { r.next(); hit = true } }
+        r.next()
+        if hit {
+            r.put_as(0x25CC)
+            r.out[r.out.len() - 1].goes_on = false
+            r.next()
+        }
+    }
+    r.finish()
+}
+
+/// Whether the lookups of a feature's stage would do anything to just these letters. When `alone`, rules that look at the neighbours
+/// don't count.
+fn FontFile.would(f: FontFile, p: ShapePlan, base: u64, name: str, glyphs: [u64], alone: bool) -> bool {
+    let .Some(t) = p.feature(name) else { return false }
+    let list = base + f.u16(base + 8)
+    for u in p.stages[t.stage] {
+        if u.index >= f.u16(list) { continue }
+        let at = list + f.u16(list + 2 + 2 * u.index)
+        for n in 0..f.u16(at + 4) {
+            let (sub, kind) = (at + f.u16(at + 6 + 2 * n), f.u16(at))
+            if kind == 7 { kind = f.u16(sub + 2); sub += f.u32(sub + 4) }
+            if f.would_by(sub, kind, glyphs, alone) { return true }
+        }
+    }
+    false
+}
+
+fn FontFile.would_by(f: FontFile, at: u64, kind: u64, glyphs: [u64], alone: bool) -> bool {
+    let form = f.u16(at)
+    if kind <= 3 || kind == 8 { return glyphs.len() == 1 && f.covers(at + f.u16(at + 2), glyphs[0]) is .Some(_) }
+    if kind == 4 {
+        let k = f.covers(at + f.u16(at + 2), glyphs[0]) ?? return false
+        if k >= f.u16(at + 4) { return false }
+        let set = at + f.u16(at + 6 + 2 * k)
+        for j in 0..f.u16(set) {
+            let q = set + f.u16(set + 2 + 2 * j)
+            if f.u16(q + 2) != glyphs.len() { continue }
+            let same = true
+            for i in 1..glyphs.len() { if f.u16(q + 2 + 2 * i) != glyphs[i] { same = false } }
+            if same { return true }
+        }
+        return false
+    }
+    if kind != 5 && kind != 6 { return false }
+    let chain = kind == 6
+    if form == 3 {
+        let (list, count) = (at + 6, f.u16(at + 2))
+        if chain {
+            let q = at + 4 + 2 * f.u16(at + 2)
+            count = f.u16(q)
+            list = q + 2
+            if alone && (f.u16(at + 2) != 0 || f.u16(list + 2 * count) != 0) { return false }
+        }
+        if count != glyphs.len() { return false }
+        for i in 0..count { if f.covers(at + f.u16(list + 2 * i), glyphs[i]) is .None { return false } }
+        return true
+    }
+    if form != 1 && form != 2 { return false }
+    let (classes, sets, k) = (0u64, at + 4, 0u64)
+    if form == 1 { k = f.covers(at + f.u16(at + 2), glyphs[0]) ?? return false } else {
+        classes = at + f.u16(at + if chain { 6 } else { 4 })
+        sets = at + if chain { 10 } else { 6 }
+        k = f.class_of(classes, glyphs[0])
+    }
+    if k >= f.u16(sets) || f.u16(sets + 2 + 2 * k) == 0 { return false }
+    let set = at + f.u16(sets + 2 + 2 * k)
+    for j in 0..f.u16(set) {
+        let q = set + f.u16(set + 2 + 2 * j)
+        let (count, list) = (f.u16(q), q + 4)
+        if chain {
+            let b = q + 2 + 2 * f.u16(q)
+            count = f.u16(b)
+            list = b + 2
+            if alone && (f.u16(q) != 0 || count > 0 && f.u16(list + 2 * (count - 1)) != 0) { continue }
+        }
+        if count != glyphs.len() { continue }
+        let same = true
+        for i in 1..count {
+            let v = f.u16(list + 2 * (i - 1))
+            if (if form == 1 { glyphs[i] } else { f.class_of(classes, glyphs[i]) }) != v { same = false }
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// What the characters are to the syllables of the scripts of India, Khmer and Myanmar.
+fn note_indic(mut r: LetterRow) {
+    for i in 0..r.at.len() {
+        let (sort, place) = (INDIC_USUAL & 255, INDIC_USUAL >> 8)
+        if run_with(INDIC_RUNS, 16, r.at[i].c) is .Some(at) { sort = shape_hex(INDIC_RUNS, at + 12); place = shape_hex(INDIC_RUNS, at + 14) }
+        r.at[i].sort = sort
+        r.at[i].act = place
+    }
+}
+
+/// What is done between two stages for the scripts with syllables.
+fn FontFile.syllable_act(f: FontFile, p: ShapePlan, gsub: u64, mut r: LetterRow, act: u64) {
+    match act {
+        3 => r.find_syllables(INDIC_TABLE, r.all_places())
+        4 => f.order_indic(p, gsub, mut r)
+        5 => f.reorder_indic(p, mut r)
+        6 => r.find_syllables(KHMER_TABLE, r.all_places())
+        7 => f.order_khmer(p, mut r)
+        8 => r.find_syllables(MYANMAR_TABLE, r.all_places())
+        9 => f.order_myanmar(mut r)
+        10 => find_other(p, mut r)
+        11 => { for i in 0..r.at.len() { r.at[i].props = r.at[i].props & ~WAS_CHANGED } }
+        12 => note_reph(p, mut r)
+        13 => note_pref(mut r)
+        14 => f.order_other(mut r)
+        _ => {}
+    }
+}

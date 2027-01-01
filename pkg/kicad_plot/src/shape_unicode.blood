@@ -9,6 +9,8 @@ fn hex_six(d: str, at: u64) -> u64 {
 
 fn shape_hex(d: str, at: u64) -> u64 { let (a, b) = (d.byte(at).to_u64(), d.byte(at + 1).to_u64()); (if a >= 97 { a - 87 } else { a - 48 }) * 16 + (if b >= 97 { b - 87 } else { b - 48 }) }
 
+fn shape_digit(d: str, at: u64) -> u64 { let c = d.byte(at).to_u64(); if c >= 97 { c - 87 } else { c - 48 } }
+
 /// Where the record that holds `c` starts, of those of `wide` letters that start with a first and a last character.
 fn run_with(d: str, wide: u64, c: u64) -> Option<u64> {
     let (lo, hi) = (0u64, d.len() / wide)

@@ -346,8 +346,8 @@ fn FontFacts.look(mut f: FontFacts, tongue: str, letters: [(str, Vec<(u64, u64)>
         let (who, how, at) = (be16(d, r), be16(d, r + 2), be32(d, r + 4))
         let kind = be16(d, at)
         if who == 3 && how == 0 { signs = true }
-        let rank: u64 = if who == 3 && how == 10 || who == 0 && how == 4 { 2 } else if who == 3 && how == 1 || who == 0 && how != 5 { 1 } else { 0 }
-        if rank == 0 || rank < best || kind != 4 && kind != 12 && kind != 6 { continue }
+        let rank: u64 = if who == 3 && how == 10 || who == 0 && how == 4 { 2 } else if who == 3 && how == 1 || who == 0 && how != 5 || who == 2 && how == 1 { 1 } else { 0 }
+        if rank == 0 || rank < best || !is_map_kind(kind) { continue }
         best = rank
         map.map = at
         map.map_kind = kind
@@ -358,6 +358,7 @@ fn FontFacts.look(mut f: FontFacts, tongue: str, letters: [(str, Vec<(u64, u64)>
         return
     }
     map.d = move d
+    if !old { let (at, kind) = (map.map, map.map_kind); map.use_map(at, kind) }
     f.traits.insert("symbol", [a_number(0.0, true)])
     let best_gap: u64 = 2
     for (name, runs) in letters {

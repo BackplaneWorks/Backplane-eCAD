@@ -35,6 +35,8 @@ struct ShapePlan {
     script: str
     leftward: bool
     way: u64 = 0
+    /// The way before Apple's tables have their say.
+    own_way: u64 = 0
     gsub_script: u64 = 0
     gpos_script: u64 = 0
     /// Whether the font has rules for just this script.
@@ -141,7 +143,7 @@ fn writing_way(script: str, gsub: u64) -> u64 {
 
 priv const OTHER_WAYS: str = "Tibt Mong Sinh Buhd Hano Tglg Tagb Limb Tale Bugi Khar Sylo Tfng Bali Nkoo Phag Cham Kali Lepc Rjng Saur Sund Egyp Java Kthi Mtei Lana Tavt Batk Brah Mand Cakm Plrd Shrd Takr Dupl Gran Khoj Sind Mahj Mani Modi Hmng Phlp Sidd Tirh Ahom Mult Adlm Bhks Marc Newa Gonm Soyo Zanb Dogr Gong Rohg Maka Medf Sogo Sogd Elym Nand Hmnp Wcho Chrs Diak Kits Yezi Cpmn Ougr Tnsa Toto Vith Kawi Nagm Gara Gukh Krai Onao Sunu Todr Tutg Berf Sidt Tayo Tols"
 
-fn FontFile.plan(f: FontFile, script: Option<u64>, extra: str, apart: bool) -> ShapePlan {
+fn FontFile.plan(f: FontFile, script: Option<u64>, extra: str, apart: bool, apple: bool) -> ShapePlan {
     let (gsub, gpos) = (f.table("GSUB").0, f.table("GPOS").0)
     if gsub != 0 && f.u16(gsub) == 0 { gsub = 0 }
     if gpos != 0 && f.u16(gpos) == 0 { gpos = 0 }
@@ -150,7 +152,8 @@ fn FontFile.plan(f: FontFile, script: Option<u64>, extra: str, apart: bool) -> S
     let (one, one_at) = f.script_at(gsub, tags)
     let (two, two_at) = f.script_at(gpos, tags)
     let (one_sys, two_sys) = (f.system_at(one_at), f.system_at(two_at))
-    let p = ShapePlan { script: name.clone(), leftward, gsub_script: one, gpos_script: two, way: writing_way(name, one), found: one != 0 && tags.contains(one) }
+    let p = ShapePlan { script: name.clone(), leftward, gsub_script: one, gpos_script: two, way: writing_way(name, one), own_way: writing_way(name, one), found: one != 0 && tags.contains(one) }
+    if apple && p.way != WAY_PLAIN { p.way = WAY_PLAIN_MARKS }
     p.add("rvrn", FOR_ALL)
     p.pause(ACT_NONE)
     if leftward { p.add("rtla", FOR_ALL); p.add("rtlm", 0) } else { p.add("ltra", FOR_ALL); p.add("ltrm", FOR_ALL) }
@@ -210,9 +213,11 @@ fn use_of(t: Feature) -> Use { Use { index: 0, mask: t.mask, zwnj: t.flags & NOT
 
 /// The features that a way of writing asks for.
 fn ShapePlan.ask_for_way(mut p: ShapePlan, has_rclt: bool) {
-    if p.way == WAY_ARABIC { p.ask_arabic(has_rclt) } else if p.way == WAY_HANGUL { for n in ["ljmo", "vjmo", "tjmo"] { p.add(n, 0) } }
+    if p.way == WAY_ARABIC { p.ask_arabic(has_rclt) } else if p.way == WAY_HANGUL { for n in ["ljmo", "vjmo", "tjmo"] { p.add(n, 0) } } else if p.way == WAY_INDIC { p.ask_indic() } else if p.way == WAY_KHMER { p.ask_khmer() } else if p.way == WAY_MYANMAR { p.ask_myanmar() } else if p.way == WAY_ALL_OTHER { p.ask_other() }
 }
 
 fn ShapePlan.override_for_way(mut p: ShapePlan) {
     if p.way == WAY_HANGUL { p.add("calt", FOR_ALL, 0) }
+    if p.way == WAY_KHMER { p.add("clig", FOR_ALL) }
+    if p.way == WAY_INDIC || p.way == WAY_KHMER { p.add("liga", FOR_ALL, 0) }
 }

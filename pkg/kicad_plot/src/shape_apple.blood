@@ -1,0 +1,645 @@
+/// The rules of Apple's own tables: morx and mort change letters, kerx, kern and trak move them (hb-aat-layout*.hh of HarfBuzz 12.3.2, Old
+/// MIT license).
+namespace kicad_plot
+
+const GONE: u64 = 0xFFFF
+
+/// A table of states: what comes next for a state and a class of letters. `wide` tells morx and kerx from the older mort and kern.
+struct Machine { at: u64, wide: bool, classes: u64, class_at: u64, states: u64, entries: u64, size: u64 }
+
+struct Apple {
+    /// Where the table ends.
+    until: u64
+    leftward: bool
+    turned: bool = false
+    /// The letters that were in the line, of which a table has to know one; kept only for lines of four or more.
+    seen: Vec<u64> = []
+    keeps: bool = false
+    left: i64
+    /// The letters that wait for a ligature or for kerning.
+    stack: Vec<u64> = []
+    depth: u64 = 0
+    mark: u64 = 0
+    marked: bool = false
+    ended: bool = false
+}
+
+/// A number of a table of values by letters, at most four bytes wide.
+fn FontFile.value_for(f: FontFile, at: u64, g: u64, size: u64) -> Option<u64> {
+    let form = f.u16(at)
+    if form == 0 { return if g < f.glyphs { .Some(f.bytes_at(at + 2 + g * size, size)) } else { .None } }
+    if form == 8 {
+        let first = f.u16(at + 2)
+        return if g >= first && g - first < f.u16(at + 4) { .Some(f.bytes_at(at + 6 + (g - first) * size, size)) } else { .None }
+    }
+    if form != 2 && form != 4 && form != 6 { return .None }
+    let (unit, lo, hi) = (f.u16(at + 2), 0u64, f.u16(at + 4))
+    let words = if form == 6 { 1u64 } else { 2 }
+    if hi > 0 { let last = at + 12 + (hi - 1) * unit; if f.u16(last) == 0xFFFF && (words == 1 || f.u16(last + 2) == 0xFFFF) { hi -= 1 } }
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let p = at + 12 + m * unit
+        let first = if form == 6 { f.u16(p) } else { f.u16(p + 2) }
+        if g < first { hi = m } else if g > f.u16(p) { lo = m + 1 } else {
+            return .Some(if form == 4 { f.bytes_at(at + f.u16(p + 4) + (g - first) * size, size) } else { f.bytes_at(p + 2 * words, size) })
+        }
+    }
+    .None
+}
+
+/// The same where there are values of any width, and 0 for letters without one.
+fn FontFile.value_or_none(f: FontFile, at: u64, g: u64, size: u64) -> u64 {
+    if f.u16(at) != 10 { return f.value_for(at, g, size) ?? 0 }
+    let (own, first) = (f.u16(at + 2), f.u16(at + 4))
+    if own <= 4 && g >= first && g - first < f.u16(at + 6) { f.bytes_at(at + 8 + (g - first) * own, own) } else { 0 }
+}
+
+/// Whether a table of values speaks of a letter.
+fn FontFile.knows_letter(f: FontFile, at: u64, g: u64) -> bool {
+    if f.u16(at) == 10 { let first = f.u16(at + 4); return g >= first && g - first < f.u16(at + 6) }
+    g != GONE && f.value_for(at, g, 2) is .Some(_)
+}
+
+fn FontFile.bytes_at(f: FontFile, at: u64, size: u64) -> u64 { let v: u64 = 0; for k in 0..size { v = v * 256 + f.u8(at + k) }; v }
+
+fn FontFile.offset_at(f: FontFile, at: u64, wide: bool) -> u64 { if wide { f.u32(at) } else { f.u16(at) } }
+
+fn FontFile.machine(f: FontFile, at: u64, wide: bool, more: u64) -> Machine {
+    let w = if wide { 4u64 } else { 2 }
+    Machine { at, wide, classes: f.offset_at(at, wide), class_at: at + f.offset_at(at + w, wide), states: at + f.offset_at(at + 2 * w, wide), entries: at + f.offset_at(at + 3 * w, wide), size: 4 + more }
+}
+
+fn FontFile.class_told(f: FontFile, m: Machine, g: u64) -> Option<u64> {
+    if m.wide { return f.value_for(m.class_at, g, 2) }
+    let first = f.u16(m.class_at)
+    if g >= first && g - first < f.u16(m.class_at + 2) { .Some(f.u8(m.class_at + 4 + g - first)) } else { .None }
+}
+
+fn FontFile.entry(f: FontFile, m: Machine, state: i64, class: u64) -> u64 {
+    let k = if class >= m.classes { 1u64 } else { class }
+    let w = if m.wide { 2i64 } else { 1 }
+    let at = m.states.to_i64() + (state * m.classes.to_i64() + k.to_i64()) * w
+    if at < 0 { return m.entries }
+    m.entries + f.bytes_at(at.to_u64(), w.to_u64()) * m.size
+}
+
+fn FontFile.next_state(f: FontFile, m: Machine, entry: u64) -> i64 {
+    let v = f.u16(entry).to_i64()
+    if m.wide || m.classes == 0 { v } else { (v - (m.states - m.at).to_i64()) / m.classes.to_i64() }
+}
+
+/// What entries do, by the kind of table.
+const DOES_TURN: u64 = 0
+const DOES_CONTEXT: u64 = 1
+const DOES_JOIN: u64 = 2
+const DOES_ADD: u64 = 5
+const DOES_KERN: u64 = 6
+const DOES_HANG: u64 = 7
+
+fn FontFile.acts(f: FontFile, m: Machine, does: u64, e: u64) -> bool {
+    let flags = f.u16(e + 2)
+    match does {
+        0 => flags & 15 != 0
+        1 => f.u16(e + 4) != 0xFFFF || f.u16(e + 6) != 0xFFFF
+        2 => if m.wide { flags & 0x2000 != 0 } else { flags & 0x3FFF != 0 }
+        5 => flags & 0x3FF != 0 && (f.u16(e + 4) != 0xFFFF || f.u16(e + 6) != 0xFFFF)
+        6 => if m.wide { f.u16(e + 4) != 0xFFFF } else { flags & 0x3FFF != 0 }
+        _ => f.u16(e + 4) != 0xFFFF,
+    }
+}
+
+/// Whether a line of these letters can leave the first state.
+fn Apple.may_start(a: Apple, f: FontFile, r: LetterRow, m: Machine, does: u64) -> bool {
+    let many = m.classes > 512
+    for k in 0..if a.keeps { a.seen.len() } else { r.at.len() } {
+        let g = if a.keeps { a.seen[k] } else { r.at[k].g }
+        let class = if g == GONE { 2 } else { match f.class_told(m, g) { .Some(v) => v, .None => continue } }
+        if many { if g != GONE { return true }; continue }
+        if class >= m.classes { continue }
+        let e = f.entry(m, 0, class)
+        if f.next_state(m, e) != 0 || f.u16(e + 2) & 0x8000 != 0 || f.acts(m, does, e) { return true }
+    }
+    false
+}
+
+fn Apple.note(mut a: Apple, g: u64) { if a.keeps { a.seen.push(g) } }
+
+fn Apple.ready(mut a: Apple, r: LetterRow) {
+    a.keeps = r.at.len() >= 4
+    a.seen = []
+    for s in r.at { a.note(s.g) }
+}
+
+/// Makes the letter another one where it is.
+fn Shaping.put(l: Shaping, f: FontFile, mut s: Letter, g: u64) {
+    s.g = g
+    if l.kinds != 0 { s.props = l.props_of(f, g) }
+}
+
+/// Goes through the line from state to state.
+fn Apple.drive(mut a: Apple, mut l: Shaping, f: FontFile, mut r: LetterRow, m: Machine, does: u64, p: u64) {
+    let moves = does == DOES_JOIN || does == DOES_ADD
+    if moves { r.start() } else { r.i = 0; r.moving = false }
+    a.stack = []
+    a.depth = 0
+    a.mark = 0
+    a.marked = false
+    if does == DOES_JOIN { for _ in 0..64 { a.stack.push(0) } }
+    let (state, end) = (0i64, 0u64)
+    while true {
+        let class = if r.i >= r.at.len() { 0 } else if r.at[r.i].g == GONE { 2 } else { f.class_told(m, r.at[r.i].g) ?? 1 }
+        let e = f.entry(m, state, class)
+        let next = f.next_state(m, e)
+        let stays = f.u16(e + 2) & 0x4000 != 0
+        match does {
+            0 => end = a.turn_round(mut r, f.u16(e + 2), end)
+            1 => a.by_context(l, f, mut r, m, e)
+            2 => a.join(l, f, mut r, m, e)
+            5 => a.insert(l, f, mut r, m, e)
+            6 => a.kern_back(mut l, f, mut r, m, e, p)
+            _ => a.hang_on(mut l, f, mut r, m, e),
+        }
+        state = next
+        if r.i >= r.at.len() { break }
+        if !stays { r.next() } else { a.left -= 1; if a.left < 0 { r.next() } }
+    }
+    if moves { r.finish() }
+    // Rules that go round for ever: HarfBuzz stops after so many steps of its own count.
+    if a.left < 0 { l.failed = true }
+}
+
+/// Puts up to two letters at each end of a stretch on its other side.
+fn Apple.turn_round(mut a: Apple, mut r: LetterRow, flags: u64, was: u64) -> u64 {
+    let end = was
+    if flags & 0x8000 != 0 { a.mark = r.i }
+    if flags & 0x2000 != 0 { end = std.num.min(r.i + 1, r.at.len()) }
+    let verb = flags & 15
+    if verb == 0 || a.mark >= end { return end }
+    let map: [u64; 16] = [0x00, 0x10, 0x01, 0x11, 0x20, 0x30, 0x02, 0x03, 0x12, 0x13, 0x21, 0x31, 0x22, 0x32, 0x23, 0x33]
+    let (one, two) = (map[verb] >> 4, map[verb] & 15)
+    let (left, right) = (std.num.min(one, 2u64), std.num.min(two, 2u64))
+    let start = a.mark
+    if end - start < left + right || end - start > MAX_CONTEXT { return end }
+    r.merge(start, std.num.min(r.i + 1, r.at.len()))
+    r.merge(start, end)
+    let row: Vec<Letter> = []
+    for k in end - right..end { row.push(r.at[k].clone()) }
+    for k in start + left..end - right { row.push(r.at[k].clone()) }
+    for k in start..start + left { row.push(r.at[k].clone()) }
+    let n = row.len()
+    if one == 3 { let s = row[n - 1].clone(); row[n - 1] = row[n - 2].clone(); row[n - 2] = move s }
+    if two == 3 { let s = row[0].clone(); row[0] = row[1].clone(); row[1] = move s }
+    for k in 0..n { r.at[start + k] = row[k].clone() }
+    end
+}
+
+/// What a letter becomes in one of a table's lists.
+fn FontFile.swap_for(f: FontFile, m: Machine, which: u64, g: u64, until: u64) -> Option<u64> {
+    let list = m.at + f.offset_at(m.at + if m.wide { 16 } else { 8 }, m.wide)
+    if m.wide { return if which == 0xFFFF { .None } else { f.value_for(list + f.u32(list + 4 * which), g, 2) } }
+    let at = m.at + 2 * (which + g)
+    if at < list || at + 2 > until || f.u16(at) == 0 { .None } else { .Some(f.u16(at)) }
+}
+
+fn Apple.by_context(mut a: Apple, l: Shaping, f: FontFile, mut r: LetterRow, m: Machine, e: u64) {
+    let n = r.at.len()
+    if r.i == n && !a.marked || n == 0 { return }
+    if a.mark < n { if f.swap_for(m, f.u16(e + 4), r.at[a.mark].g, a.until) is .Some(g) { l.put(f, mut r.at[a.mark], g); a.note(g) } }
+    let k = std.num.min(r.i, n - 1)
+    if f.swap_for(m, f.u16(e + 6), r.at[k].g, a.until) is .Some(g) { l.put(f, mut r.at[k], g); a.note(g) }
+    if f.u16(e + 2) & 0x8000 != 0 { a.marked = true; a.mark = r.i }
+}
+
+fn Shaping.put_done(l: Shaping, f: FontFile, mut r: LetterRow, g: u64) {
+    if r.i >= r.at.len() { return }
+    if g == GONE { r.at[r.i].gone = true; r.at[r.i].kind = KIND_FORMAT; r.at[r.i].hidden = true }
+    l.put(f, mut r.at[r.i], g)
+    r.next()
+}
+
+fn Apple.join(mut a: Apple, l: Shaping, f: FontFile, mut r: LetterRow, m: Machine, e: u64) {
+    let flags = f.u16(e + 2)
+    if flags & 0x8000 != 0 {
+        if a.depth > 0 { if a.stack[(a.depth - 1) % 64] == r.out.len() { a.depth -= 1 } }
+        a.stack[a.depth % 64] = r.out.len()
+        a.depth += 1
+    }
+    if !f.acts(m, DOES_JOIN, e) || a.depth == 0 || r.i >= r.at.len() { return }
+    let end = r.out.len()
+    let w = if m.wide { 4u64 } else { 2 }
+    let (acts, parts, joined) = (m.at + f.offset_at(m.at + 4 * w, m.wide), m.at + f.offset_at(m.at + 5 * w, m.wide), m.at + f.offset_at(m.at + 6 * w, m.wide))
+    let act_at = if m.wide { acts + 4 * f.u16(e + 4) } else { m.at + (flags & 0x3FFF) }
+    if act_at < acts { act_at = a.until }
+    let (at, sum) = (a.depth, 0u64)
+    while true {
+        if at == 0 { a.depth = 0; break }
+        at -= 1
+        r.move_to(a.stack[at % 64])
+        if r.i >= r.at.len() || act_at + 4 > a.until { break }
+        let act = f.u32(act_at)
+        let by = (act & 0x3FFFFFFF).to_i64()
+        if by >= 0x20000000 { by -= 0x40000000 }
+        let part = (r.at[r.i].g.to_i64() + by) * 2 + (if m.wide { parts } else { m.at }).to_i64()
+        if part < parts.to_i64() || part.to_u64() + 2 > a.until { break }
+        sum += f.u16(part.to_u64())
+        if act & 0xC0000000 != 0 {
+            if !m.wide {
+                if m.at + sum < joined { break }
+                sum = (m.at + sum - joined) / 2
+            }
+            let g_at = joined + 2 * sum
+            if g_at + 2 > a.until { break }
+            let g = f.u16(g_at)
+            a.note(g)
+            l.put_done(f, mut r, g)
+            let stop = a.stack[(a.depth - 1) % 64] + 1
+            while a.depth - 1 > at {
+                a.depth -= 1
+                r.move_to(a.stack[a.depth % 64])
+                l.put_done(f, mut r, GONE)
+            }
+            r.move_to(stop)
+            r.merge_out(a.stack[at % 64], r.out.len())
+        }
+        act_at += 4
+        if act & 0x80000000 != 0 { break }
+    }
+    r.move_to(end)
+}
+
+/// Puts letters in beside the one in hand.
+fn Apple.add_here(mut a: Apple, l: Shaping, f: FontFile, mut r: LetterRow, list: u64, count: u64, before: bool) {
+    let here = r.i < r.at.len()
+    if here && !before { r.out.push(r.at[r.i].clone()) }
+    for k in 0..count {
+        let g = f.u16(list + 2 * k)
+        a.note(g)
+        if here {
+            if g == GONE { r.at[r.i].gone = true; r.at[r.i].kind = KIND_FORMAT; r.at[r.i].hidden = true } else if l.kinds != 0 { r.at[r.i].props = l.props_of(f, g) }
+        } else if r.out.is_empty() { return }
+        let s = if here { r.at[r.i].clone() } else { r.out[r.out.len() - 1].clone() }
+        s.g = g
+        r.out.push(move s)
+    }
+    if here && !before { r.i += 1 }
+}
+
+fn Apple.insert(mut a: Apple, l: Shaping, f: FontFile, mut r: LetterRow, m: Machine, e: u64) {
+    let (flags, spot) = (f.u16(e + 2), r.out.len())
+    let list = m.at + f.offset_at(m.at + if m.wide { 16 } else { 8 }, m.wide)
+    if f.u16(e + 6) != 0xFFFF {
+        let (count, from) = (flags & 31, list + 2 * f.u16(e + 6))
+        a.left -= count.to_i64()
+        if a.left <= 0 { return }
+        if from + 2 * count > a.until { count = 0 }
+        let end = r.out.len()
+        r.move_to(a.mark)
+        a.add_here(l, f, mut r, from, count, flags & 0x400 != 0)
+        r.move_to(end + count)
+    }
+    if flags & 0x8000 != 0 { a.mark = spot }
+    if f.u16(e + 4) != 0xFFFF {
+        let (count, from) = (flags >> 5 & 31, list + 2 * f.u16(e + 4))
+        a.left -= count.to_i64()
+        if a.left <= 0 { return }
+        if from + 2 * count > a.until { count = 0 }
+        let end = r.out.len()
+        a.add_here(l, f, mut r, from, count, flags & 0x800 != 0)
+        r.move_to(if flags & 0x4000 != 0 { end } else { end + count })
+    }
+}
+
+/// The table that changes letters, and whether it is the newer one; 0 for none that can be used.
+fn FontFile.apple_changes(f: FontFile) -> (u64, bool) {
+    for wide in [true, false] {
+        let (at, size) = f.table(if wide { "morx" } else { "mort" })
+        if at == 0 || f.u16(at) == 0 || size < 8 { continue }
+        if wide && size == 19892 && f.table("GSUB").1 == 2794 && f.table("GDEF").1 == 340 { continue }
+        let (p, end, sound) = (at + 8, at + size, true)
+        for _ in 0..f.u32(at + 4) {
+            let long = f.u32(p + 4)
+            if p + long > end || long < (if wide { 16 } else { 12 }) { sound = false; break }
+            let q = p + (if wide { 16 } else { 12 }) + 12 * f.offset_at(p + 8, wide)
+            for _ in 0..f.offset_at(p + if wide { 12 } else { 10 }, wide) {
+                let (own, head) = (f.offset_at(q, wide), if wide { 12u64 } else { 8 })
+                if q + own > end || own < head { sound = false; break }
+                let kind = f.offset_at(q + if wide { 4 } else { 2 }, wide) & 255
+                if (kind < 3 || kind == 5) && f.offset_at(q + head, wide) < 4 { sound = false; break }
+                q += own
+            }
+            if !sound { break }
+            p += long
+        }
+        if sound { return (at, wide) }
+    }
+    (0, false)
+}
+
+/// Whether the font says that it has a kind of feature.
+fn FontFile.offers(f: FontFile, kind: u64) -> bool {
+    let (at, _) = f.table("feat")
+    if at == 0 || f.u32(at) == 0 { return false }
+    for k in 0..f.u16(at + 4) { if f.u16(at + 12 + 12 * k) == kind { return f.u16(at + 14 + 12 * k) != 0 } }
+    false
+}
+
+/// The features that are asked for by Apple's numbers: the kind and the setting.
+fn FontFile.apple_set(f: FontFile, extra: str, apart: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if apart && f.offers(1) { out.push((1, 3)); out.push((1, 19)) }
+    let (kind, set): (u64, u64) = match extra {
+        "c2pc" => (38, 2), "c2sc" => (38, 1), "ordn" => (10, 3), "pcap" => (37, 2), "ruby" => (28, 2), "sinf" => (10, 4), "smcp" => (37, 1), "subs" => (10, 2), "sups" => (10, 1), "titl" => (19, 4), _ => return out,
+    }
+    if f.offers(kind) { out.push((kind, set)) }
+    if extra == "smcp" && f.offers(3) { out.push((3, 3)) }
+    out
+}
+
+/// Changes the letters of a line by morx or mort. `off` are the features that are turned off, by Apple's numbers.
+fn Shaping.change_apple(mut l: Shaping, f: FontFile, mut r: LetterRow, at: u64, wide: bool, set: [(u64, u64)]) {
+    let a = Apple { until: at + f.table(if wide { "morx" } else { "mort" }).1, leftward: r.leftward, left: std.num.max(65536u64, r.at.len() * 4096).to_i64() }
+    if wide { a.ready(r) }
+    let p = at + 8
+    for _ in 0..f.u32(at + 4) {
+        let (flags, start) = (f.u32(p), p + if wide { 16 } else { 12 })
+        let features = f.offset_at(p + 8, wide)
+        for k in 0..features {
+            let q = start + 12 * k
+            if set.any({ s => s.0 == f.u16(q) && s.1 == f.u16(q + 2) }) { flags = flags & f.u32(q + 8) | f.u32(q + 4) }
+        }
+        let q = start + 12 * features
+        for _ in 0..f.offset_at(p + if wide { 12 } else { 10 }, wide) {
+            let (own, how) = (f.offset_at(q, wide), f.offset_at(q + if wide { 4 } else { 2 }, wide))
+            let (bits, kind, body, only) = (if wide { how >> 24 } else { how >> 8 }, how & 255, q + if wide { 12 } else { 8 }, f.u32(q + if wide { 8 } else { 4 }))
+            q += own
+            if only & flags == 0 || bits & 0x20 == 0 && bits & 0x80 != 0 { continue }
+            let m = f.machine(body, wide, if kind == 1 || kind == 5 { 4 } else if kind == 2 && wide { 2 } else { 0 })
+            if kind == 4 {
+                let any = false
+                for k in 0..if a.keeps { a.seen.len() } else { r.at.len() } { if f.knows_letter(body, if a.keeps { a.seen[k] } else { r.at[k].g }) { any = true; break } }
+                if !any { continue }
+            } else if kind > 5 || kind == 3 || !a.may_start(f, r, m, kind) { continue }
+            let back = (bits & 0x40 != 0) != (bits & 0x10 == 0 && r.leftward)
+            if back != a.turned { r.turn(); a.turned = back }
+            if kind == 4 {
+                for i in 0..r.at.len() { if f.value_for(body, r.at[i].g, 2) is .Some(g) { l.put(f, mut r.at[i], g); a.note(g) } }
+            } else { a.drive(mut l, f, mut r, m, kind, 0) }
+        }
+        if a.turned { r.turn(); a.turned = false }
+        p += f.u32(p + 4)
+    }
+}
+
+/// How a table of kerning is marked: 0 for kern, 1 for Apple's kern, 2 for kerx.
+@derive(Copy)
+struct KernPart { form: u64, across: bool, back: bool, skip: bool, head: u64, size: u64, tuples: u64 }
+
+fn FontFile.kern_part(f: FontFile, p: u64, sort: u64) -> KernPart {
+    if sort == 0 { let b = f.u8(p + 5); return KernPart { form: f.u8(p + 4), across: b & 4 != 0, back: false, skip: b & 1 == 0, head: 6, size: f.u16(p + 2), tuples: 0 } }
+    if sort == 1 { let b = f.u8(p + 4); return KernPart { form: f.u8(p + 5), across: b & 0x40 != 0, back: false, skip: b & 0xA0 != 0, head: 8, size: f.u32(p), tuples: 0 } }
+    let b = f.u8(p + 4)
+    KernPart { form: f.u8(p + 7), across: b & 0x40 != 0, back: b & 0x10 != 0, skip: b & 0x80 != 0, head: 12, size: f.u32(p), tuples: f.u32(p + 8) }
+}
+
+/// The first part of a table of kerning and how many there are.
+fn FontFile.kern_parts(f: FontFile, at: u64, sort: u64) -> (u64, u64) { if sort == 0 { (at + 4, f.u16(at + 2)) } else { (at + 8, f.u32(at + 4)) } }
+
+/// Whether any part is made of states, and whether any moves letters up or down.
+fn FontFile.kern_ways(f: FontFile, at: u64, sort: u64) -> (bool, bool) {
+    let (p, n) = f.kern_parts(at, sort)
+    let (states, across) = (false, false)
+    for _ in 0..n {
+        if p >= f.d.len() { break }
+        let k = f.kern_part(p, sort)
+        if k.form == 1 { states = true }
+        if k.across { across = true }
+        if k.size == 0 { break }
+        p += k.size
+    }
+    (states, across)
+}
+
+/// Moves the letters of a line by kerx or kern.
+fn Shaping.kern(mut l: Shaping, f: FontFile, mut r: LetterRow, at: u64, sort: u64) fails { Unsupported } {
+    let a = Apple { until: at + f.table(if sort == 2 { "kerx" } else { "kern" }).1, leftward: r.leftward, left: std.num.max(65536u64, r.at.len() * 4096).to_i64() }
+    if sort == 2 { a.ready(r) }
+    let (p, n) = f.kern_parts(at, sort)
+    let crossed = false
+    l.flags = 8
+    l.mask = EVERYWHERE
+    l.zwj = true
+    l.zwnj = true
+    for _ in 0..n {
+        if p >= a.until { break }
+        let k = f.kern_part(p, sort)
+        let here = p
+        p += k.size
+        if k.size == 0 { break }
+        let wide = sort == 2
+        let states = k.form == 1 || k.form == 4 && wide
+        let m = f.machine(here + k.head, wide, if wide { 2 } else { 0 })
+        if k.skip || (if wide { k.form > 6 || k.form == 3 || k.form == 5 } else { k.form > 3 }) { continue }
+        if states { if m.classes < 4 || !a.may_start(f, r, m, if k.form == 1 { DOES_KERN } else { DOES_HANG }) { continue } } else {
+            let any = false
+            for s in r.at { if l.leads(f, here, k, wide, s.g) { any = true; break } }
+            if !any { continue }
+        }
+        if k.across && !crossed {
+            crossed = true
+            for i in 0..r.at.len() { r.at[i].hang = 2; r.at[i].chain = if r.leftward { 1 } else { -1 } }
+        }
+        let back = k.back != r.leftward
+        if back != a.turned { r.turn(); a.turned = back }
+        if k.form == 1 { a.ended = k.across; a.drive(mut l, f, mut r, m, DOES_KERN, k.tuples); continue }
+        if states {
+            if f.u32(m.at + 16) >> 30 == 0 { fail Unsupported { what: NO_FONT } }
+            a.drive(mut l, f, mut r, m, DOES_HANG, 0)
+            continue
+        }
+        if k.back { continue }
+        let i: u64 = 0
+        while i < r.at.len() {
+            let .Some(j) = l.ahead(f, r, i, false, 0, .None) else { i += 1; continue }
+            let v = l.kern_of(f, here, k, wide, r.at[i].g, r.at[j].g, a.until)
+            if v != 0 {
+                let by = em_scaled(v, l.scale, f.upem)
+                if k.across { r.at[j].up = by; l.hung = true } else {
+                    r.at[i].wide += by >> 1
+                    r.at[j].wide += by - (by >> 1)
+                    r.at[j].right += by - (by >> 1)
+                }
+            }
+            i = j
+        }
+    }
+    if a.turned { r.turn() }
+    for s in r.at { if s.hang == 1 { l.hung = true } }
+    if crossed { for s in r.at { if s.up != 0 { l.hung = true } } }
+}
+
+/// Whether a letter is the first of any pair of a part.
+fn Shaping.leads(l: Shaping, f: FontFile, p: u64, k: KernPart, wide: bool, g: u64) -> bool { l.in_pair(f, p, k, wide, g, true) }
+
+fn Shaping.in_pair(l: Shaping, f: FontFile, p: u64, k: KernPart, wide: bool, g: u64, first: bool) -> bool {
+    let q = p + k.head
+    if k.form == 0 {
+        if !first { return true }
+        let (lo, hi, list) = (0u64, f.offset_at(q, wide), q + if wide { 16 } else { 8 })
+        while lo < hi { let m = (lo + hi) / 2; if f.u16(list + 6 * m) < g { lo = m + 1 } else { hi = m } }
+        return lo < f.offset_at(q, wide) && f.u16(list + 6 * lo) == g
+    }
+    if k.form == 3 { return true }
+    if k.form == 2 {
+        let t = p + f.offset_at(q + (if first { 1 } else { 2 }) * (if wide { 4 } else { 2 }), wide)
+        if wide { return f.knows_letter(t, g) }
+        return g >= f.u16(t) && g < f.u16(t) + f.u16(t + 2)
+    }
+    f.knows_letter(p + f.u32(q + if first { 8 } else { 12 }), g)
+}
+
+fn Shaping.kern_of(l: Shaping, f: FontFile, p: u64, k: KernPart, wide: bool, a: u64, b: u64, until: u64) -> i64 {
+    let q = p + k.head
+    if k.form == 3 {
+        let (n, count, lefts, rights) = (f.u16(q), f.u8(q + 2), f.u8(q + 3), f.u8(q + 4))
+        let (values, one, two) = (q + 6, q + 6 + 2 * count, q + 6 + 2 * count + n)
+        let (i, j) = (if a < n { f.u8(one + a) } else { 0 }, if b < n { f.u8(two + b) } else { 0 })
+        if i >= lefts || j >= rights { return 0 }
+        let at = f.u8(two + n + i * rights + j)
+        return if at < count { f.i16(values + 2 * at) } else { 0 }
+    }
+    if !l.in_pair(f, p, k, wide, a, true) || !l.in_pair(f, p, k, wide, b, false) { return 0 }
+    let (v, base) = (0i64, p)
+    if k.form == 0 {
+        let (lo, hi, want, list) = (0u64, f.offset_at(q, wide), a * 65536 + b, q + if wide { 16 } else { 8 })
+        let found = false
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let at = list + 6 * m
+            if f.u32(at) == want { v = f.i16(at + 4); found = true; break }
+            if f.u32(at) < want { lo = m + 1 } else { hi = m }
+        }
+        if !found && k.tuples == 0 { return 0 }
+    } else if k.form == 2 {
+        let w = if wide { 4u64 } else { 2 }
+        let (one, two, array) = (p + f.offset_at(q + w, wide), p + f.offset_at(q + 2 * w, wide), p + f.offset_at(q + 3 * w, wide))
+        let sum = if wide { f.value_or_zero(one, a) + f.value_or_zero(two, b) } else { l.kern_class(f, one, a) + l.kern_class(f, two, b) }
+        let at = if wide { array + 2 * sum } else { p + sum }
+        if at < array || at + 2 > until { return 0 }
+        v = f.i16(at)
+    } else {
+        let long = f.u32(q) & 1 != 0
+        let size = if long { 4u64 } else { 2 }
+        let at = p + f.u32(q + 16) + size * (f.value_or_none(p + f.u32(q + 8), a, size) + f.value_or_none(p + f.u32(q + 12), b, size))
+        if at + size > until { return 0 }
+        v = if long { let x = f.u32(at).to_i64(); if x >= 0x80000000 { x - 0x100000000 } else { x } } else { f.i16(at) }
+        base = p + f.u32(q + 20)
+    }
+    if k.tuples == 0 { return v }
+    let at = base.to_i64() + v
+    if at < 0 || at.to_u64() + 2 * k.tuples > until { 0 } else { f.i16(at.to_u64()) }
+}
+
+fn FontFile.value_or_zero(f: FontFile, at: u64, g: u64) -> u64 { f.value_for(at, g, 2) ?? 0 }
+
+fn Shaping.kern_class(l: Shaping, f: FontFile, t: u64, g: u64) -> u64 { let first = f.u16(t); if g >= first && g < first + f.u16(t + 2) { f.u16(t + 4 + 2 * (g - first)) } else { 0 } }
+
+/// Kerns the letters that were put aside, the last first. `a.ended` tells whether it is up and down.
+fn Apple.kern_back(mut a: Apple, mut l: Shaping, f: FontFile, mut r: LetterRow, m: Machine, e: u64, tuples: u64) {
+    let flags = f.u16(e + 2)
+    if m.wide && flags & 0x2000 != 0 { a.stack = [] }
+    if flags & 0x8000 != 0 { if a.stack.len() < 8 { a.stack.push(r.i) } else { a.stack = [] } }
+    if !f.acts(m, DOES_KERN, e) || a.stack.is_empty() { return }
+    let step = std.num.max(tuples, 1u64)
+    let list = m.at + f.offset_at(m.at + if m.wide { 16 } else { 8 }, m.wide)
+    let at = if m.wide { list + f.u16(e + 4) / 2 * 2 } else { m.at + (flags & 0x3FFF) }
+    if at < list || at + 2 * step * a.stack.len() > a.until { a.stack = []; return }
+    let last = false
+    while !last && !a.stack.is_empty() {
+        let i = a.stack[a.stack.len() - 1]
+        a.stack.truncate(a.stack.len() - 1)
+        let v = f.i16(at)
+        at += 2 * step
+        if i >= r.at.len() { continue }
+        last = v & 1 != 0
+        v = v & ~1
+        if a.ended {
+            if v == -0x8000 { r.at[i].hang = 0; r.at[i].chain = 0; r.at[i].up = 0 } else if r.at[i].hang != 0 { r.at[i].up += em_scaled(v, l.scale, f.upem) }
+        } else {
+            let by = em_scaled(v, l.scale, f.upem)
+            r.at[i].wide += by
+            r.at[i].right += by
+        }
+    }
+}
+
+/// Hangs the letter in hand on the marked one.
+fn Apple.hang_on(mut a: Apple, mut l: Shaping, f: FontFile, mut r: LetterRow, m: Machine, e: u64) {
+    let act = f.u16(e + 4)
+    if a.marked && act != 0xFFFF && r.i < r.at.len() && a.mark < r.at.len() {
+        let how = f.u32(m.at + 16)
+        let list = m.at + (how & 0xFFFFFF)
+        let (ax, ay, bx, by) = (0i64, 0i64, 0i64, 0i64)
+        if how >> 30 == 1 {
+            let at = list + 4 * act
+            if at + 4 > a.until { return }
+            let (one, two) = (f.hook_of(r.at[a.mark].g, f.u16(at)), f.hook_of(r.at[r.i].g, f.u16(at + 2)))
+            ax = one.0; ay = one.1; bx = two.0; by = two.1
+        } else if how >> 30 == 2 {
+            let at = list + 8 * act
+            if at + 8 > a.until { return }
+            ax = f.i16(at); ay = f.i16(at + 2); bx = f.i16(at + 4); by = f.i16(at + 6)
+        }
+        if how >> 30 != 3 {
+            r.at[r.i].right = em_scaled(ax, l.scale, f.upem) - em_scaled(bx, l.scale, f.upem)
+            r.at[r.i].up = em_scaled(ay, l.scale, f.upem) - em_scaled(by, l.scale, f.upem)
+        }
+        let chain = a.mark.to_i64() - r.i.to_i64()
+        r.at[r.i].hang = 1
+        r.at[r.i].chain = if a.turned { -chain } else { chain }
+    }
+    if f.u16(e + 2) & 0x8000 != 0 { a.marked = true; a.mark = r.i }
+}
+
+/// A point of a letter that others hang on, from table ankr.
+fn FontFile.hook_of(f: FontFile, g: u64, i: u64) -> (i64, i64) {
+    let (at, _) = f.table("ankr")
+    if at == 0 || f.u16(at) != 0 { return (0, 0) }
+    let .Some(off) = f.value_for(at + f.u32(at + 4), g, 2) else { return (0, 0) }
+    let p = at + f.u32(at + 8) + off
+    if i < f.u32(p) { (f.i16(p + 4 + 4 * i), f.i16(p + 6 + 4 * i)) } else { (0, 0) }
+}
+
+/// The gap that table trak adds after each letter at 12 points.
+fn FontFile.tracking(f: FontFile, scale: i64) -> i64 {
+    let (at, _) = f.table("trak")
+    if at == 0 || f.u16(at) != 1 || f.table("STAT").0 == 0 || f.u16(at + 6) == 0 { return 0 }
+    let p = at + f.u16(at + 6)
+    let (count, sizes, size_at) = (f.u16(p), f.u16(p + 2), at + f.u32(p + 4))
+    if count == 0 { return 0 }
+    let (i, j) = (0u64, count - 1)
+    if count > 1 {
+        while i + 1 < count && f.fixed_at(p + 8 + 8 * (i + 1)) <= 0.0f32 { i += 1 }
+        while j > 0 && f.fixed_at(p + 8 + 8 * (j - 1)) >= 0.0f32 { j -= 1 }
+    } else { j = 0 }
+    let v = f.track_at(at, p + 8 + 8 * i, size_at, sizes)
+    if i != j {
+        let (one, two) = (f.fixed_at(p + 8 + 8 * i), f.fixed_at(p + 8 + 8 * j))
+        v = v + (0.0f32 - one) / (two - one) * (f.track_at(at, p + 8 + 8 * j, size_at, sizes) - v)
+    }
+    let far = scale.to_f32() * v / f.upem.to_f32()
+    std.f64.round(far.to_f64()).to_i64()
+}
+
+fn FontFile.fixed_at(f: FontFile, at: u64) -> f32 { let v = f.u32(at).to_i64(); (if v >= 0x80000000 { v - 0x100000000 } else { v }).to_f32() / 65536.0f32 }
+
+fn FontFile.track_at(f: FontFile, base: u64, entry: u64, size_at: u64, sizes: u64) -> f32 {
+    let values = base + f.u16(entry + 6)
+    if sizes == 0 { return 0.0f32 }
+    let i: u64 = 0
+    while i < sizes && f.fixed_at(size_at + 4 * i) < 12.0f32 { i += 1 }
+    if sizes == 1 || i == 0 { return f.i16(values).to_f32() }
+    if i == sizes { return f.i16(values + 2 * (sizes - 1)).to_f32() }
+    if f.fixed_at(size_at + 4 * i) == 12.0f32 { return f.i16(values + 2 * i).to_f32() }
+    let (a, b, one, two) = (f.fixed_at(size_at + 4 * (i - 1)), f.fixed_at(size_at + 4 * i), f.i16(values + 2 * (i - 1)).to_f32(), f.i16(values + 2 * i).to_f32())
+    one + (12.0f32 - a) / (b - a) * (two - one)
+}

@@ -29,6 +29,8 @@ struct Shaping {
     failed: bool = false
     random: bool = false
     dice: u64 = 1
+    /// Where the table ends.
+    until: u64 = 0
     /// Letters of rules that are made up, at places from OWN_LIST on.
     own: Vec<u64> = []
 }
@@ -85,7 +87,7 @@ fn Shaping.sees(l: Shaping, f: FontFile, s: Letter, flags: u64) -> bool {
 /// 0: passed over; 1: passed over unless it is the one that is looked for; 2: not passed over.
 fn Shaping.passes(l: Shaping, f: FontFile, s: Letter, flags: u64, context: bool) -> u64 {
     if !l.sees(f, s, flags) { return 0 }
-    if s.mute && (l.places || context && l.zwnj || s.c != 0x200C) && (context || l.zwj || s.c != 0x200D) && (l.places || !s.hidden) { 1 } else { 2 }
+    if s.is_mute() && (l.places || context && l.zwnj || s.c != 0x200C) && (context || l.zwj || s.c != 0x200D) && (l.places || !s.hidden) { 1 } else { 2 }
 }
 
 fn Shaping.fits(l: Shaping, f: FontFile, k: Kin, value: u64, g: u64) -> bool {
@@ -351,7 +353,7 @@ fn Shaping.change(mut l: Shaping, f: FontFile, mut r: LetterRow, kind: u64, at: 
         while l.mask >> shift & 1 == 0 && shift < 63 { shift += 1 }
         which = (r.at[r.i].mask & l.mask) >> shift
         if which == 255 && l.random {
-            l.dice = l.dice * 48271 % 2147483647
+            l.dice = (l.dice * 48271 & 0xFFFFFFFF) % 2147483647
             which = l.dice % n + 1
         }
         if which > n || which == 0 { return false }
@@ -363,6 +365,7 @@ fn Shaping.change(mut l: Shaping, f: FontFile, mut r: LetterRow, kind: u64, at: 
     for j in 0..n {
         let p = set + f.u16(set + 2 + 2 * j)
         let count = f.u16(p + 2)
+        if count == 0 || p + 2 + 2 * count > l.until { continue }
         if count == 1 { l.become(f, mut r, f.u16(p), 0, false, false); r.next(); return true }
         if l.match_input(f, r, count, p + 4, Kin { how: 0, at: 0 }) is .Some(m) {
             l.ligate(f, mut r, count, m.0, f.u16(p), m.1)
