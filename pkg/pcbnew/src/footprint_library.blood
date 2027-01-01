@@ -306,6 +306,11 @@ pub fn entry(source: str, version: i64, generator_version: str, name: str, files
             } else if kind == "property" && x.find("at").is_some() {
                 let which = x.arg(0)
                 let p = text(x, f)
+                if which == "Footprint" {
+                    let v = p.items()
+                    v[2] = kicad_sexpr.quoted("")
+                    p = .List(move v)
+                }
                 if which == "Reference" || which == "Value" {
                     if p.find("at") is .Some(at) {
                         p = p.with("at", .List([kicad_sexpr.atom("at"), dec(num(at, 0)), dec(num(at, 1)), dec(0)]))

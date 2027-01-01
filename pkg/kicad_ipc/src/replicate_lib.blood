@@ -51,75 +51,6 @@ priv fn fp_save_target(config: Option<eeschema.erc.LibraryHome>, dir: str, spec:
     .Err(refuse(BAD, "footprint library '$spec' not found in library tables (add it with AddLibraryTableEntry or pass a .pretty path)"))
 }
 
-priv fn is_board_instance_fp_field(h: str) -> bool {
-    h == "at" || h == "uuid" || h == "tstamp" || h == "path" ||
-    h == "sheetname" || h == "sheetfile" || h == "locked" || h == "placed" || h == "group"
-}
-
-priv fn is_board_instance_pad_field(h: str) -> bool {
-    h == "net" || h == "uuid" || h == "tstamp"
-}
-
-/// Strip board-instance state from a `(footprint ...)` S-expr to produce a standalone `.kicad_mod`.
-priv fn strip_footprint_to_mod(fp_sexpr: str, entry_name: str) -> Option<str> {
-    let nodes = kicad_sexpr.parse(fp_sexpr) catch { _ => return .None }
-    if nodes.is_empty() || !nodes[0].list || head(fp_sexpr, nodes, 0) != "footprint" { return .None }
-    let o = std.bytes.Bytes.with_capacity(fp_sexpr.len() + 64)
-    o.push_str("(footprint ")
-    o.push_str(quoted(entry_name))
-    o.push_str("\n\t(version 20261031)\n\t(generator \"kicad_blood\")\n")
-    // Skip head ("footprint") and FPID atom (node 2 if non-list)
-    let j: u64 = if 2 < nodes[0].after && !nodes[2].list { 3 } else { 2 }
-    while j < nodes[0].after {
-        if nodes[j].list {
-            let h = head(fp_sexpr, nodes, j)
-            if is_board_instance_fp_field(h) {
-                j = nodes[j].after
-                continue
-            }
-            let field = if h == "property" && j + 3 < nodes[j].after { atom(fp_sexpr, nodes, j + 2) } else { "" }
-            if field == "Reference" || field == "Value" || field == "Footprint" {
-                let value = if field == "Reference" { "REF**" } else if field == "Value" { entry_name.clone() } else { "" }
-                let val_node = nodes[j + 3]
-                o.push_str("\t")
-                o.push_str(fp_sexpr[nodes[j].start..val_node.start])
-                o.push_str(quoted(value))
-                o.push_str(fp_sexpr[val_node.end..nodes[j].end])
-                o.push_str("\n")
-                j = nodes[j].after
-                continue
-            }
-            if h == "pad" {
-                o.push_str("\t")
-                let cursor = nodes[j].start
-                let k = j + 2
-                while k < nodes[j].after {
-                    if nodes[k].list && is_board_instance_pad_field(head(fp_sexpr, nodes, k)) {
-                        // Trim preceding whitespace before stripped child
-                        let cut_start = nodes[k].start
-                        while cut_start > cursor && (fp_sexpr.byte(cut_start - 1) == ' ' || fp_sexpr.byte(cut_start - 1) == '\t' || fp_sexpr.byte(cut_start - 1) == '\n' || fp_sexpr.byte(cut_start - 1) == '\r') {
-                            cut_start -= 1
-                        }
-                        if cut_start > cursor { o.push_str(fp_sexpr[cursor..cut_start]) }
-                        cursor = nodes[k].end
-                    }
-                    k = nodes[k].after
-                }
-                if nodes[j].end > cursor { o.push_str(fp_sexpr[cursor..nodes[j].end]) }
-                o.push_str("\n")
-                j = nodes[j].after
-                continue
-            }
-            o.push_str("\t")
-            o.push_str(fp_sexpr[nodes[j].start..nodes[j].end])
-            o.push_str("\n")
-        }
-        j = nodes[j].after
-    }
-    o.push_str(")\n")
-    .Some(o.to_str() ?? "")
-}
-
 priv fn fp_default_name(fp_sexpr: str) -> str {
     let nodes = kicad_sexpr.parse(fp_sexpr) catch { _ => return "" }
     if nodes.is_empty() || !nodes[0].list { return "" }
@@ -191,8 +122,14 @@ pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8], config: Optio
     if lib_dir.contains(r#"${"#) || lib_dir.contains("$(") { return refuse(BAD, "unresolved footprint library path '$lib_dir'") }
     if lib_dir.lower().ends_with(".mod") { return refuse(BAD, "legacy footprint library '$lib_arg' is read-only") }
 
-    let .Some(mod_text) = strip_footprint_to_mod(fp_sexpr, entry_name) else {
-        return refuse(BAD, "item $fp_id is not a valid footprint")
+    // On a board it may be turned or on the back; a library has it upright on the front.
+    let files = board_files(d)
+    let store: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("embedded_files")]
+    for f in files { store.push(f.clone()) }
+    let mod_text = pcbnew.footprint_library.entry(fp_sexpr, d.version, "10.0", entry_name, if files.is_empty() { .None } else { .Some(.List(move store)) }) catch {
+        pcbnew.footprint_library.Refused.Unsupported { what } => return refuse(BAD, "footprint '$entry_name' has a $what on the back of the board, which this server cannot turn to the front yet; nothing was saved"),
+        pcbnew.footprint_library.Refused.Name { name } => return refuse(BAD, "invalid footprint name '$name'"),
+        _ => return refuse(BAD, "item $fp_id is not a valid footprint"),
     }
     let dir_exists = std.sys.Fs.exists(lib_dir) ?? false
     if !dir_exists {
