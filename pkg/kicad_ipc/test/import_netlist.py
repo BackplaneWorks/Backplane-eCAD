@@ -92,12 +92,20 @@ def run(server, board, existing_only=False):
                 assert applied.count(new) == oracle.count(new) == before.count(old) == 16
             if numbered:
                 for saved in (applied, one(ref.ask(C + "SaveDocumentToString", ref.doc)[3], 2)):
-                    # Ours keeps the numbers of an older format, with every number declared once; KiCad writes names only.
-                    used = set(re.findall(rb'\(net (\d+)[ )]', saved)); names = dict(re.findall(rb'\n\t\(net (\d+) "([^"]*)"\)', saved))
-                    assert used == set(names) if saved is applied else not used, (used ^ set(names))
+                    # Ours keeps the numbers and the format of an older board; KiCad writes names only.
+                    used = set(re.findall(rb'\(net (\d+)[ )]', saved)); said = re.findall(rb'\n\t\(net (\d+) "([^"]*)"\)', saved); names = dict(said)
+                    if saved is applied:
+                        assert said and len(said) == len(names) and used == set(names), (len(said), used ^ set(names))
+                        assert re.search(rb"\(version \d+", saved)[0] == re.search(rb"\(version \d+", original)[0]
+                    else:
+                        assert not used
                     for part, target in ((b"P5", b"unconnected-(P5-Pad1)" if existing_only else b"NEW_NET"), (b"P6", b"GND")):
                         fp, = [f for f in saved.split(b"(footprint ") if b'"Reference" "' + part + b'"' in f]
-                        assert re.search(rb'\(net (\d+ )?"' + re.escape(target) + rb'"\)', fp)
+                        if saved is applied:
+                            code, = set(re.findall(rb'\(net (\d+) "' + re.escape(target) + rb'"\)', fp))
+                            assert names[code] == target
+                        else:
+                            assert b'(net "' + target + b'")' in fp
                 assert local.ask(C + "SaveDocument", local.doc)[0] == "AS_OK"
                 assert Path(local.path).read_bytes() == applied
             if board.stem == "fm1_main":
