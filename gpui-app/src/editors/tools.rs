@@ -16,6 +16,7 @@ use crate::tracked::Tracked;
 use crate::editors::via_stacks::Stack;
 use crate::engine::via_stacks::Footing;
 use serde::{Deserialize, Serialize};
+use crate::id_hash::IdSet;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -1687,7 +1688,7 @@ impl Tools {
         if let Some((_, known)) = self.in_order.borrow().as_ref().filter(|k| k.0 == of) {
             return known.clone();
         }
-        let was: std::collections::HashSet<u64> = chosen_in.iter().copied().collect();
+        let was: IdSet = chosen_in.iter().copied().collect();
         let ids: Vec<u64> = chosen_in.iter().filter(|id| selection.contains(id)).chain(selection.iter().filter(|id| !was.contains(id))).copied().collect();
         let ids = Arc::new(ids);
         *self.in_order.borrow_mut() = Some((of, ids.clone()));
@@ -1713,7 +1714,7 @@ impl Tools {
     /// Selected in this order.
     pub fn choose(&mut self, ids: &[u64]) {
         self.selection = ids.iter().copied().collect();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = IdSet::default();
         self.chosen_in = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
     }
     /// Wires from these ends, whose other ends follow the cursor until a click.
@@ -3700,7 +3701,7 @@ impl Tools {
             _ => p,
         };
         let has_piece = self.selection.iter().any(|id| crate::engine::is_piece(*id));
-        let places: std::collections::HashSet<u32> = if has_piece {
+        let places: IdSet<u32> = if has_piece {
             scene.pieces.iter().filter(|p| self.selection.contains(&p.1)).map(|p| p.0).collect()
         } else {
             Default::default()
@@ -3860,7 +3861,7 @@ impl Tools {
                 let shade = |layer: &str| if lead.clear { color(layer) } else { 0xffe14dff };
                 let mut out: Vec<Item> = lead.runs.iter().flat_map(|(layer, width, points)| run(points, *width, shade(layer))).collect();
                 if let (Some(ids), Phase::Carry { from, .. }) = (block, &self.phase) {
-                    let (d, ids) = (sub(lead.to, *from), ids.iter().collect::<std::collections::HashSet<_>>());
+                    let (d, ids) = (sub(lead.to, *from), ids.iter().copied().collect::<IdSet>());
                     let tint = |c: u32| if lead.clear { (c & !0xff) | 0xb0 } else { 0xffe14db0 };
                     // Texts of other footprints that are selected too go along.
                     let along = chosen().into_iter().filter(|i| !ids.contains(&i.id));
@@ -3878,7 +3879,7 @@ impl Tools {
                     .flat_map(|p| p.wires(Swing { twist: self.twist, delta: d }))
                     .flat_map(|(bus, path)| run(&path, if bus { 0.3 } else { 0.1524 }, color(if bus { "Buses" } else { "Wires" })))
                     .collect();
-                let along: std::collections::HashSet<u64> = pulled.iter().flat_map(|p| &p.ids).copied().collect();
+                let along: IdSet = pulled.iter().flat_map(|p| &p.ids).copied().collect();
                 match self.pulled.as_ref().and_then(|p| p.pins.as_ref()) {
                     Some(pins) => {
                         for (pin, (at, side)) in pins.pins.iter().zip(pins.slid(d)) {

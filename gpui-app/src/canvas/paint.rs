@@ -1,4 +1,8 @@
-use super::{Rect, Scene, Viewport, XY};
+use super::{
+    Rect, Scene, Viewport, XY,
+    tiles::{self, Tiles},
+};
+use crate::id_hash::{IdMap, IdSet};
 use gpui::{Path, Pixels, Point, Window, point, px, rgba};
 
 // Transform each submitted path once. The mesh stays reusable across theme
@@ -126,26 +130,40 @@ pub(super) struct Batch {
     fill: bool,
     preserve_fill: bool,
     path: Option<Path<Pixels>>,
+    /// With these, what has one colour is kept apart by where it is: in `open`, and then with its cell in `cells`.
+    tiles: Option<Tiles>,
+    open: Vec<(u16, Path<Pixels>)>,
+    cells: Vec<u16>,
+}
+
+fn path_box(path: &Path<Pixels>) -> Rect {
+    let b = path.bounds();
+    [b.origin.x, b.origin.y, b.origin.x + b.size.width, b.origin.y + b.size.height].map(|v| f64::from(f32::from(v)))
 }
 
 /// Vertices from which on a path takes no more: 4 MB.
 const FULL: usize = 1 << 18;
 
 impl Batch {
+    fn tiled(tiles: Option<Tiles>) -> Self {
+        Self { tiles, ..Self::default() }
+    }
     fn clear_paths(&mut self) {
         self.paths.clear();
         self.fills.clear();
+        self.cells.clear();
     }
     fn flush(&mut self) {
-        if let Some(mut path) = self.path.take() {
+        for (cell, mut path) in self.open.drain(..).chain(self.path.take().map(|path| (tiles::WIDE, path))) {
             // The box must not cut the soft edge of the outermost shapes.
             path.outset(px(1.));
             self.paths.push((path, self.color));
             self.fills.push(self.fill);
+            self.cells.push(cell);
         }
     }
-    /// Adds triangles made elsewhere. Every path costs time in every frame, so those of one colour share theirs.
-    fn join(&mut self, path: Path<Pixels>, color: u32) {
+    /// Ends what was drawn so far unless something of this colour can go on with it.
+    fn go_on(&mut self, color: u32) {
         if color != self.color
             || self.preserve_fill != self.fill
             || self.path.as_ref().is_some_and(|path| path.vertex_count() >= FULL)
@@ -153,6 +171,25 @@ impl Batch {
             self.flush();
             self.color = color;
             self.fill = self.preserve_fill;
+        }
+    }
+    /// Where the next triangles in this box go. One colour over itself is the same in any order, so those of one cell
+    /// can share a path though others were drawn in between.
+    fn slot(&mut self, around: impl FnOnce() -> Rect, start: impl FnOnce() -> Path<Pixels>) -> &mut Path<Pixels> {
+        let Some(tiles) = &self.tiles else { return self.path.get_or_insert_with(start) };
+        let cell = tiles.cell(around());
+        let i = self.open.iter().rposition(|o| o.0 == cell).unwrap_or_else(|| {
+            self.open.push((cell, start()));
+            self.open.len() - 1
+        });
+        &mut self.open[i].1
+    }
+    /// Adds triangles made elsewhere. Every path costs time in every frame, so those of one colour share theirs.
+    fn join(&mut self, path: Path<Pixels>, color: u32) {
+        self.go_on(color);
+        if self.tiles.is_some() {
+            let start = Path::new(path.bounds().origin);
+            return self.slot(|| path_box(&path), || start).append(&path);
         }
         match &mut self.path {
             Some(last) => last.append(&path),
@@ -164,16 +201,10 @@ impl Batch {
             raster_polygon(surface, vertices, color);
             return;
         }
-        if color != self.color
-            || self.preserve_fill != self.fill
-            || self.path.as_ref().is_some_and(|path| path.vertex_count() >= FULL)
-        {
-            self.flush();
-            self.color = color;
-            self.fill = self.preserve_fill;
-        }
+        self.go_on(color);
         let a = screen(vertices[0]);
-        let path = self.path.get_or_insert_with(|| Path::new(a));
+        let around = || vertices.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+        let path = self.slot(around, || Path::new(a));
         let st = point(0., 1.);
         let mut b = screen(vertices[1]);
         for &p in &vertices[2..] {
@@ -256,10 +287,39 @@ struct Mesh {
     transform: Transform,
     size: XY,
     margin: f64,
+    /// How its shapes are kept apart by where they are, on a large board.
+    tiles: Option<Tiles>,
+    /// One for each run of the scene. They are kept so that an edit draws only what it changed.
     chunks: Vec<std::sync::Arc<Batch>>,
-    /// Coalesced cross-chunk display list merging consecutive same-`(color, is_fill)` paths
-    /// so large boards render in ~30–60 GPU draw calls instead of thousands.
-    display: Vec<(Path<Pixels>, u32, bool)>,
+    /// What is drawn: all of `chunks`, in order. After an edit those of it that hold the same are the same, and so are
+    /// their vertices on the GPU.
+    blocks: Vec<Block>,
+}
+
+/// Chunks that follow each other, with everything of one colour in them in few paths, each in one part of the board.
+#[derive(Clone, Debug)]
+struct Block {
+    chunks: std::ops::Range<usize>,
+    /// Empty until a worker has made it.
+    drawn: Arc<Batch>,
+}
+/// Chunks in a block: what an edit puts together again on the UI thread, a millisecond or two.
+const BLOCK: usize = 16;
+
+/// What is seen of a mesh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Seen {
+    paths: usize,
+    vertices: usize,
+}
+
+/// `frame` where a mesh has it that is drawn `zoom` times as large and moved by `delta`. A pixel more on each side.
+fn sight([x, y, w, h]: Rect, zoom: f64, delta: XY) -> Rect {
+    [(x - 1. - delta[0]) / zoom, (y - 1. - delta[1]) / zoom, (x + w + 1. - delta[0]) / zoom, (y + h + 1. - delta[1]) / zoom]
+}
+fn in_sight(path: &Path<Pixels>, sight: Rect) -> bool {
+    let b = path_box(path);
+    b[0] <= sight[2] && b[2] >= sight[0] && b[1] <= sight[3] && b[3] >= sight[1]
 }
 
 impl Mesh {
@@ -300,68 +360,136 @@ impl Mesh {
         let (z, _) = self.placement(t);
         (ZOOM_MIN..=ZOOM_MAX).contains(&z) && self.covers_area(t, frame, scene)
     }
-    /// Merge consecutive same-`(color, is_fill)` paths across chunk boundaries into a flat GPU display list.
-    fn coalesce(&mut self) {
-        let raw_paths: usize = self.chunks.iter().map(|c| c.paths.len()).sum();
-        if raw_paths <= 64 {
-            self.display.clear();
-            return;
+    /// Which chunks go in which block, given those that can be used again. A block that `was` there of the same chunks
+    /// stays as it is, the others are to be made.
+    fn plan(chunks: &[Option<Arc<Batch>>], was: Option<&Mesh>) -> Vec<(std::ops::Range<usize>, Option<Arc<Batch>>)> {
+        type Planned = Vec<(std::ops::Range<usize>, Option<Arc<Batch>>)>;
+        fn close(out: &mut Planned, mut open: std::ops::Range<usize>) {
+            if open.is_empty() {
+                return;
+            }
+            // Adding to a board again and again must not leave many small ones behind.
+            if let Some((before, _)) = out.last().filter(|(before, _)| before.len() < BLOCK / 2 && before.len() + open.len() <= BLOCK) {
+                open.start = before.start;
+                out.pop();
+            }
+            out.push((open, None));
         }
-        let mut merged = Batch::default();
-        for batch in &self.chunks {
-            for ((path, color), &is_fill) in batch.paths.iter().zip(batch.fills.iter()) {
-                merged.preserve_fill = is_fill;
-                merged.join(path.clone(), *color);
+        let known: IdMap<usize, &Block> = was.into_iter().flat_map(|m| m.blocks.iter().filter_map(|b| Some((Arc::as_ptr(m.chunks.get(b.chunks.start)?) as usize, b)))).collect();
+        let (mut out, mut start, mut i) = (vec![], 0, 0);
+        while i < chunks.len() {
+            let same = chunks[i].as_ref().and_then(|c| known.get(&(Arc::as_ptr(c) as usize))).filter(|b| {
+                was.and_then(|m| m.chunks.get(b.chunks.clone())).is_some_and(|old| {
+                    chunks.get(i..i + old.len()).is_some_and(|new| new.iter().zip(old).all(|(n, o)| n.as_ref().is_some_and(|n| Arc::ptr_eq(n, o))))
+                })
+            });
+            if let Some(block) = same {
+                close(&mut out, start..i);
+                i += block.chunks.len();
+                out.push((i - block.chunks.len()..i, Some(block.drawn.clone())));
+                start = i;
+                continue;
+            }
+            i += 1;
+            if i - start == BLOCK {
+                close(&mut out, start..i);
+                start = i;
             }
         }
-        merged.preserve_fill = false;
-        merged.flush();
-        self.display = merged
-            .paths
-            .into_iter()
-            .zip(merged.fills)
-            .map(|((p, c), f)| (p, c, f))
-            .collect();
+        close(&mut out, start..i);
+        out
     }
-    fn draw_path_count(&self) -> usize {
-        if !self.display.is_empty() {
-            self.display.len()
-        } else {
-            self.chunks.iter().map(|c| c.paths.len()).sum()
-        }
+    /// All there is of it, in sight or not.
+    fn whole(&self) -> Seen {
+        self.blocks.iter().fold(Seen::default(), |all, b| Seen { paths: all.paths + b.drawn.paths.len(), vertices: all.vertices + b.drawn.vertices() })
     }
     fn vertices(&self) -> usize {
-        if !self.display.is_empty() {
-            self.display.iter().map(|(p, _, _)| p.vertex_count()).sum()
-        } else {
-            self.chunks.iter().map(|c| c.vertices()).sum()
+        self.whole().vertices
+    }
+    /// The paths that reach into `frame`, from the bottom up, with their colours and whether these are of an area.
+    fn shown(&self, t: Transform, frame: Rect) -> impl Iterator<Item = (&Path<Pixels>, u32, bool)> {
+        let (zoom, delta) = self.placement(t);
+        let sight = sight(frame, zoom, delta);
+        self.blocks
+            .iter()
+            .flat_map(|b| b.drawn.paths.iter().zip(&b.drawn.fills))
+            .filter(move |((path, _), _)| in_sight(path, sight))
+            .map(|((path, color), fill)| (path, *color, *fill))
+    }
+    fn paint(&self, w: &mut Window, t: Transform, frame: Rect, background: u32, light: bool) -> Seen {
+        let (zoom, delta) = self.placement(t);
+        let (d, z) = (screen(delta), zoom as f32);
+        let mut seen = Seen::default();
+        for (path, color, fill) in self.shown(t, frame) {
+            seen = Seen { paths: seen.paths + 1, vertices: seen.vertices + path.vertex_count() };
+            w.paint_path_zoomed(path, d, z, rgba(canvas_paint_color(color, fill, background, light)));
+        }
+        seen
+    }
+}
+
+/// Everything in `parts`, in order, in as few paths as tell what is in sight from what is not. What has one colour and
+/// nothing of another in between is sorted by where it is. That leaves every pixel as it was.
+fn assemble<'a>(parts: impl IntoIterator<Item = &'a Batch>, workers: usize) -> Batch {
+    let parts: Vec<&Batch> = parts.into_iter().collect();
+    let tiles = parts.iter().find_map(|b| b.tiles);
+    let enough = tiles.map_or(FULL, |t| t.enough());
+    // One for each path that will be: its colour, whether it is of an area, its cell and what goes in it.
+    let mut out: Vec<(u32, bool, u16, Vec<&Path<Pixels>>)> = vec![];
+    let mut all = parts.iter().flat_map(|b| b.paths.iter().zip(&b.fills).zip(&b.cells)).map(|(((path, color), fill), cell)| (path, *color, *fill, *cell)).peekable();
+    let mut alike = vec![];
+    while let Some((path, color, fill, cell)) = all.next() {
+        alike.push((cell, path));
+        while let Some((path, _, _, cell)) = all.next_if(|n| (n.1, n.2) == (color, fill)) {
+            alike.push((cell, path));
+        }
+        // Without cells everything is in one.
+        alike.sort_by_key(|a| a.0);
+        let few = alike.iter().map(|a| a.1.vertex_count()).sum::<usize>() <= enough;
+        let (mut count, mut last) = (usize::MAX, tiles::WIDE);
+        for (cell, path) in alike.drain(..) {
+            let most = if few { FULL } else { enough };
+            if count >= most || !few && cell == tiles::WIDE && last != cell {
+                out.push((color, fill, cell, vec![]));
+                count = 0;
+            }
+            count += path.vertex_count();
+            last = cell;
+            out.last_mut().unwrap().3.push(path);
         }
     }
-    fn paint(&self, w: &mut Window, t: Transform, background: u32, light: bool) {
-        let (zoom, delta) = self.placement(t);
-        let d = screen(delta);
-        let z = zoom as f32;
-        if !self.display.is_empty() {
-            for (path, color, is_fill) in &self.display {
-                w.paint_path_zoomed(
-                    path,
-                    d,
-                    z,
-                    rgba(canvas_paint_color(*color, *is_fill, background, light)),
-                );
-            }
-            return;
+    let join = |of: &[&Path<Pixels>]| match of {
+        [one] => (*one).clone(),
+        _ => {
+            let mut path = Path::new(of[0].bounds().origin);
+            of.iter().for_each(|p| path.append(p));
+            path
         }
-        for batch in &self.chunks {
-            for ((path, color), &is_fill) in batch.paths.iter().zip(batch.fills.iter()) {
-                w.paint_path_zoomed(
-                    path,
-                    d,
-                    z,
-                    rgba(canvas_paint_color(*color, is_fill, background, light)),
-                );
+    };
+    let paths: Vec<Path<Pixels>> = if workers <= 1 || out.len() < 2 {
+        out.iter().map(|o| join(&o.3)).collect()
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let made: Vec<std::sync::OnceLock<Path<Pixels>>> = out.iter().map(|_| Default::default()).collect();
+        std::thread::scope(|scope| {
+            let work = || {
+                while let Some((slot, (.., of))) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|i| made.get(i).zip(out.get(i))) {
+                    _ = slot.set(join(of));
+                }
+            };
+            for _ in 1..workers.min(out.len()) {
+                scope.spawn(work);
             }
-        }
+            work();
+        });
+        made.into_iter().map(|p| p.into_inner().expect("every path is made")).collect()
+    };
+    Batch {
+        fills: out.iter().map(|o| o.1).collect(),
+        cells: out.iter().map(|o| o.2).collect(),
+        paths: paths.into_iter().zip(out.iter().map(|o| o.0)).collect(),
+        tiles,
+        ..Batch::default()
     }
 }
 
@@ -457,7 +585,7 @@ pub(super) struct SelectionCache {
     /// What is in these: the place of each shape among the items, and whether it is lit and whether it is chosen.
     entries: std::sync::Arc<Vec<(usize, bool, bool)>>,
 }
-type Ids = crate::tracked::Tracked<std::collections::HashSet<u64>>;
+type Ids = crate::tracked::Tracked<IdSet>;
 
 /// How shapes are drawn that are carried along with the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,25 +613,49 @@ fn is_pour(scene: &Scene, i: usize) -> bool {
 /// The shapes that stand out and are shown.
 fn standing(scene: &Scene) -> Vec<(usize, bool, bool)> {
     let (held, lit_held) = (scene.held(&scene.selected), scene.held(&scene.highlighted));
-    let mut out = vec![];
-    // The shapes of an item follow each other, and most are of none of these.
-    let mut last = (0, held.has_whole(0), lit_held.has_whole(0));
-    for (i, item) in scene.items.iter().enumerate() {
-        if last.0 != item.id {
-            last = (item.id, held.has_whole(item.id), lit_held.has_whole(item.id));
+    let among = |places: &mut dyn Iterator<Item = usize>| {
+        let mut out = vec![];
+        // The shapes of an item follow each other, and most are of none of these.
+        let mut last = (0, held.has_whole(0), lit_held.has_whole(0));
+        for i in places {
+            let id = scene.items[i].id;
+            if last.0 != id {
+                last = (id, held.has_whole(id), lit_held.has_whole(id));
+            }
+            let chosen = last.1 || held.has_place(i);
+            let lit = last.2 || lit_held.has_place(i) || scene.on_lit_net(i);
+            if chosen && !scene.veils_chosen(i) || lit && !scene.veils(i) {
+                out.push((i, lit, chosen));
+            }
         }
-        let chosen = last.1 || held.has_place(i);
-        let lit = last.2 || lit_held.has_place(i) || scene.on_lit_net(i);
-        if chosen && !scene.veils_chosen(i) || lit && !scene.veils(i) {
-            out.push((i, lit, chosen));
-        }
+        out
+    };
+    let count = scene.items.len();
+    if count < super::LARGE {
+        return among(&mut (0..count));
     }
-    out
+    // A few items are found by their number. Their shapes are in the order of the picture again once sorted.
+    if scene.lit_nets.is_empty() && scene.selected.len() + scene.highlighted.len() < super::LARGE / 10 {
+        let places = scene.places();
+        let mut all: Vec<usize> = scene.selected.iter().chain(scene.highlighted.iter()).flat_map(|id| places.of(*id)).collect();
+        all.extend(held.places.iter().chain(&lit_held.places).map(|i| *i as usize));
+        all.sort_unstable();
+        all.dedup();
+        return among(&mut all.into_iter());
+    }
+    let share = count.div_ceil(std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8));
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = (0..count).step_by(share).map(|at| {
+            let among = &among;
+            scope.spawn(move || among(&mut (at..(at + share).min(count))))
+        }).collect();
+        parts.into_iter().flat_map(|part| part.join().expect("looking at shapes does not fail")).collect()
+    })
 }
 /// What is carried, out of `standing`. In bulk without the copper of zones that have a line around them.
 fn carried(scene: &Scene, standing: &[(usize, bool, bool)], ghost: Ghost) -> Vec<(usize, bool, bool)> {
     let chosen = || standing.iter().filter(|e| e.2 && !scene.veils_chosen(e.0)).map(|e| e.0);
-    let outlined: std::collections::HashSet<u64> = if ghost == Ghost::Light {
+    let outlined: IdSet = if ghost == Ghost::Light {
         let zone = |i: &usize| scene.classes.get(*i).is_some_and(|c| c & super::class::ZONES != 0) && !is_pour(scene, *i);
         chosen().filter(zone).map(|i| scene.items[i].id).collect()
     } else {
@@ -570,8 +722,9 @@ fn build_parallel_overlay_batch(
     if entries.is_empty() {
         return Batch::default();
     }
+    let tiles = Tiles::over(scene, t, clip, entries.len());
     let build_slice = |slice: &[(usize, bool, bool)]| -> Batch {
-        let mut b = Batch::default();
+        let mut b = Batch::tiled(tiles);
         for &(i, lit, chosen) in slice {
             shapes_ex(
                 &mut b,
@@ -587,10 +740,11 @@ fn build_parallel_overlay_batch(
         b
     };
     let mut batch = if entries.len() <= CHUNK {
-        build_slice(entries)
+        assemble([&build_slice(entries)], 1)
     } else {
         // Split by polygon vertex budget / item count so large pours balance cleanly across cores.
         let mut chunks: Vec<&[(usize, bool, bool)]> = Vec::new();
+        let mut order: Vec<(usize, usize)> = Vec::new();
         let mut start = 0usize;
         let mut points = 0usize;
         for (idx, &(item_i, _, _)) in entries.iter().enumerate() {
@@ -600,44 +754,34 @@ fn build_parallel_overlay_batch(
                 points += 4;
             }
             if points >= 8192 || idx + 1 == entries.len() {
+                order.push((points, chunks.len()));
                 chunks.push(&entries[start..=idx]);
                 start = idx + 1;
                 points = 0;
             }
         }
+        // One large pour can take as long as all the rest, so those come first.
+        order.sort_unstable_by_key(|o| std::cmp::Reverse(o.0));
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .clamp(1, 8)
+            .clamp(1, 16)
             .min(chunks.len());
         if workers <= 1 {
-            build_slice(entries)
+            assemble([&build_slice(entries)], 1)
         } else {
             let next_job = std::sync::atomic::AtomicUsize::new(0);
             let out: Vec<Mutex<Option<Batch>>> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
             std::thread::scope(|scope| {
                 for _ in 0..workers {
                     scope.spawn(|| loop {
-                        let k = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if k >= chunks.len() {
-                            break;
-                        }
+                        let Some(&(_, k)) = order.get(next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
                         let b = build_slice(chunks[k]);
                         *out[k].lock().unwrap() = Some(b);
                     });
                 }
             });
-            let mut merged = Batch::default();
-            for slot in out {
-                if let Some(b) = slot.into_inner().unwrap() {
-                    for ((path, color), is_fill) in b.paths.into_iter().zip(b.fills) {
-                        merged.preserve_fill = is_fill;
-                        merged.join(path, color);
-                    }
-                }
-            }
-            merged.preserve_fill = false;
-            merged.flush();
-            merged
+            let made: Vec<Batch> = out.into_iter().filter_map(|slot| slot.into_inner().unwrap()).collect();
+            assemble(&made, workers)
         }
     };
     apply_light_overlay_colors(&mut batch, light);
@@ -746,19 +890,23 @@ fn paint_selection_and_carry(
     if !ensure_selection_cache(view, scene, t, frame, light, false) {
         return (0, 0);
     }
+    // What is out of sight is not worth a call.
+    let draw = |w: &mut Window, batch: &Batch, z: f64, delta: XY| {
+        let (sight, mut seen) = (sight(frame, z, delta), Seen::default());
+        for (path, color) in batch.paths.iter().filter(|p| in_sight(&p.0, sight)) {
+            seen = Seen { paths: seen.paths + 1, vertices: seen.vertices + path.vertex_count() };
+            w.paint_path_zoomed(path, screen(delta), z as f32, rgba(*color));
+        }
+        seen
+    };
     let slot = view.selection.borrow();
     let cache = slot.as_ref().unwrap();
     let mut span = crate::profiler::scope("paint", "sel_paint");
     let z = t.scale / cache.transform.scale;
     let delta = std::array::from_fn(|i| t.offset[i] - cache.transform.offset[i] * z);
-    let d = screen(delta);
-    let zf = z as f32;
     let (mut paths, mut verts) = (0, 0);
     if let Some(batch) = cache.sel_batch.as_ref().filter(|_| shows_standing(scene)) {
-        (paths, verts) = (batch.paths.len(), batch.vertices());
-        for (path, color) in &batch.paths {
-            w.paint_path_zoomed(path, d, zf, rgba(*color));
-        }
+        Seen { paths, vertices: verts } = draw(w, batch, z, delta);
     }
     span.arg("calls", paths);
     span.arg("verts", verts);
@@ -769,15 +917,12 @@ fn paint_selection_and_carry(
     }
     if let (Some(carry_mm), Some(carry_batch)) = (scene.carry_offset, cache.in_hand()) {
         let mut span = crate::profiler::scope("paint", "carry_paint");
-        span.arg("calls", carry_batch.paths.len());
         let sx = if t.flipped { -t.scale } else { t.scale };
         let carry_delta = [delta[0] + carry_mm[0] * sx, delta[1] + carry_mm[1] * t.scale];
-        let cd = screen(carry_delta);
-        paths += carry_batch.paths.len();
-        verts += carry_batch.vertices();
-        for (path, color) in &carry_batch.paths {
-            w.paint_path_zoomed(path, cd, zf, rgba(*color));
-        }
+        let seen = draw(w, carry_batch, z, carry_delta);
+        span.arg("calls", seen.paths);
+        paths += seen.paths;
+        verts += seen.vertices;
     }
     (paths, verts)
 }
@@ -788,7 +933,7 @@ pub(super) struct Cache {
     mesh: Mesh,
     previous: Option<Mesh>,
     stream: Option<Stream>,
-    /// Chunks that came from the stream and have not been sent to the GPU ahead of being shown.
+    /// Blocks that came from the stream and have not been sent to the GPU ahead of being shown.
     unsent: Vec<usize>,
     /// Frames still to be drawn before all of the mesh is on the GPU.
     settling: usize,
@@ -839,17 +984,17 @@ impl Cache {
     /// unchanged. The active cache retains its revision keys until lookup
     /// finishes, so raw pointer identity here never outlives the Arc.
     fn reuse(&self, scene: &Scene) -> Vec<Option<std::sync::Arc<Batch>>> {
-        let mut available: std::collections::HashMap<_, _> = self
+        let mut available: IdMap<usize, _> = self
             .scene
             .revisions
             .iter()
             .zip(&self.mesh.chunks)
-            .map(|(run, batch)| (std::sync::Arc::as_ptr(&run.key), batch))
+            .map(|(run, batch)| (std::sync::Arc::as_ptr(&run.key) as usize, batch))
             .collect();
         scene
             .revisions
             .iter()
-            .map(|run| available.remove(&std::sync::Arc::as_ptr(&run.key)).cloned())
+            .map(|run| available.remove(&(std::sync::Arc::as_ptr(&run.key) as usize)).cloned())
             .collect()
     }
 
@@ -870,7 +1015,7 @@ impl Cache {
         if let Some(stream) = &mut self.stream {
             loop {
                 use std::sync::mpsc::TryRecvError;
-                let (index, chunk) = match stream.rx.try_recv() {
+                let (index, block, chunks) = match stream.rx.try_recv() {
                     Ok(message) => message,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -880,14 +1025,14 @@ impl Cache {
                         break;
                     }
                 };
-                self.mesh.chunks[index] = chunk;
+                self.mesh.blocks[index].drawn = block;
+                chunks.into_iter().for_each(|(i, chunk)| self.mesh.chunks[i] = chunk);
                 if Window::KEPT_VERTICES > 0 {
                     self.unsent.push(index);
                 }
                 stream.remaining -= 1;
                 if stream.remaining == 0 {
                     self.stream = None;
-                    self.mesh.coalesce();
                     break;
                 }
             }
@@ -897,7 +1042,7 @@ impl Cache {
 
     /// Lets go of the last picture once this one is whole and on the GPU but for what goes with one frame.
     fn settle(&mut self) {
-        if self.stream.is_none() && !self.failed && self.unsent.iter().map(|&i| self.mesh.chunks[i].vertices()).sum::<usize>() <= AT_ONCE {
+        if self.stream.is_none() && !self.failed && self.unsent.iter().map(|&i| self.mesh.blocks[i].drawn.vertices()).sum::<usize>() <= AT_ONCE {
             self.unsent.clear();
             if let Some(last) = self.previous.take() {
                 // Both together may have been more than is kept: the rest follows with the frames that show it.
@@ -907,19 +1052,19 @@ impl Cache {
         }
     }
 
-    /// The chunks whose turn it is to be sent.
+    /// The blocks whose turn it is to be sent.
     fn next(&mut self) -> Vec<std::sync::Arc<Batch>> {
         let mut out = vec![];
         let mut room = AHEAD;
         while let Some(&i) = self.unsent.last() {
-            let count = self.mesh.chunks[i].vertices();
+            let count = self.mesh.blocks[i].drawn.vertices();
             if count > room && !out.is_empty() {
                 break;
             }
             self.unsent.pop();
             room = room.saturating_sub(count);
             if count > 0 {
-                out.push(self.mesh.chunks[i].clone());
+                out.push(self.mesh.blocks[i].drawn.clone());
             }
         }
         out
@@ -951,16 +1096,20 @@ impl Batch {
     }
 }
 
-fn chunk(scene: &Scene, t: Transform, size: XY, margin: f64, range: std::ops::Range<usize>) -> Batch {
-    let mut span = crate::profiler::scope("paint", "mesh_chunk");
-    span.arg("items", range.len());
-    let (start, end) = (range.start, range.end);
-    let mut paths = Batch::default();
-    let clip = if margin.is_infinite() {
+/// What a mesh is clipped to, where it is drawn itself.
+fn clip(size: XY, margin: f64) -> Rect {
+    if margin.is_infinite() {
         [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY]
     } else {
         [-margin, -margin, size[0] + margin, size[1] + margin]
-    };
+    }
+}
+
+fn chunk(scene: &Scene, t: Transform, clip: Rect, tiles: Option<Tiles>, range: std::ops::Range<usize>) -> Batch {
+    let mut span = crate::profiler::scope("paint", "mesh_chunk");
+    span.arg("items", range.len());
+    let (start, end) = (range.start, range.end);
+    let mut paths = Batch::tiled(tiles);
     geometry(
         &mut paths,
         scene,
@@ -980,8 +1129,17 @@ struct Stream {
     started: std::time::Instant,
     // Dropping this queue cancels pending work at the next job boundary.
     _jobs: Arc<Mutex<Vec<(usize, std::ops::Range<usize>)>>>,
-    rx: std::sync::mpsc::Receiver<(usize, Arc<Batch>)>,
+    rx: std::sync::mpsc::Receiver<Made>,
+    /// Blocks that are still to come.
     remaining: usize,
+}
+/// A block by its place, and the chunks in it that are new.
+type Made = (usize, Arc<Batch>, Vec<(usize, Arc<Batch>)>);
+/// What a worker has of a block: how many of its chunks are missing, and those that are there.
+#[derive(Default)]
+struct Gathered {
+    missing: usize,
+    chunks: Vec<(usize, Arc<Batch>)>,
 }
 
 /// A pour can have many more vertices than an entire run of tracks. Split
@@ -1003,15 +1161,14 @@ impl Parts {
             return None;
         }
         self.batches.sort_unstable_by_key(|p| p.0);
+        // Cells stay apart: the block they go in puts them together.
         let mut whole = Batch::default();
         for (_, b) in self.batches.drain(..) {
-            for ((path, color), is_fill) in b.paths.into_iter().zip(b.fills) {
-                whole.preserve_fill = is_fill;
-                whole.join(path, color);
-            }
+            whole.tiles = b.tiles;
+            whole.paths.extend(b.paths);
+            whole.fills.extend(b.fills);
+            whole.cells.extend(b.cells);
         }
-        whole.preserve_fill = false;
-        whole.flush();
         Some(whole)
     }
 }
@@ -1021,20 +1178,35 @@ fn stream_mesh(
     scene: Scene,
     mesh: &mut Mesh,
     mut reuse: Vec<Option<Arc<Batch>>>,
+    was: Option<&Mesh>,
 ) -> Stream {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut jobs = Vec::new();
-    let mut remaining = 0;
+    // Runs of shapes of a chunk. Without one a block is to be put together of chunks that are there.
+    let mut jobs: Vec<(usize, usize, std::ops::Range<usize>)> = Vec::new();
     let mut parts = Vec::new();
     let empty = Arc::new(Batch::default());
     reuse.resize(scene.revisions.len(), None);
+    let (mut gathered, mut block_of, mut remaining) = (vec![], vec![0; reuse.len()], 0);
+    for (b, (chunks, drawn)) in Mesh::plan(&reuse, was).into_iter().enumerate() {
+        block_of[chunks.clone()].fill(b);
+        let mut block = Gathered::default();
+        if drawn.is_none() {
+            remaining += 1;
+            block.chunks = chunks.clone().filter_map(|i| Some((i, reuse[i].clone()?))).collect();
+            block.missing = chunks.len() - block.chunks.len();
+            if block.missing == 0 {
+                jobs.push((0, chunks.start, 0..0));
+            }
+        }
+        gathered.push(Mutex::new(block));
+        mesh.blocks.push(Block { chunks, drawn: drawn.unwrap_or_else(|| empty.clone()) });
+    }
     for (i, (run, cached)) in scene.revisions.iter().zip(reuse).enumerate() {
         let mut part = Parts::default();
         if let Some(batch) = cached {
             mesh.chunks.push(batch);
         } else {
             mesh.chunks.push(empty.clone());
-            remaining += 1;
             let mut start = run.range.start;
             let mut points = 0;
             for j in run.range.clone() {
@@ -1068,19 +1240,33 @@ fn stream_mesh(
     ));
     let queue = Arc::downgrade(&pending);
     let parts = Arc::new(parts);
-    let scene = Arc::new(scene);
-    let (t, size, margin) = (mesh.transform, mesh.size, mesh.margin);
+    let (scene, gathered, block_of) = (Arc::new(scene), Arc::new(gathered), Arc::new(block_of));
+    let (t, tiles, clip) = (mesh.transform, mesh.tiles, clip(mesh.size, mesh.margin));
     let worker = move || {
         loop {
             let Some((i, range)) = queue.upgrade().and_then(|q| q.lock().unwrap().pop()) else {
                 break;
             };
-            let start = range.start;
-            let batch = chunk(&scene, t, size, margin, range);
-            if let Some(batch) = parts[i].lock().unwrap().finish(start, batch) {
-                if tx.send((i, Arc::new(batch))).is_err() {
-                    break;
+            let ready = if range.is_empty() {
+                std::mem::take(&mut *gathered[block_of[i]].lock().unwrap()).chunks
+            } else {
+                let start = range.start;
+                let batch = chunk(&scene, t, clip, tiles, range);
+                let Some(batch) = parts[i].lock().unwrap().finish(start, batch) else { continue };
+                let mut block = gathered[block_of[i]].lock().unwrap();
+                block.chunks.push((i, Arc::new(batch)));
+                block.missing -= 1;
+                if block.missing > 0 {
+                    continue;
                 }
+                std::mem::take(&mut block.chunks)
+            };
+            // Here and not by who draws it: the vertices go to the GPU as they are, and only once.
+            let mut ready = ready;
+            ready.sort_unstable_by_key(|c| c.0);
+            let block = Arc::new(assemble(ready.iter().map(|c| &*c.1), 1));
+            if tx.send((block_of[i], block, ready)).is_err() {
+                break;
             }
         }
     };
@@ -1115,8 +1301,8 @@ fn stream_mesh(
 fn tessellate(
     scene: &Scene,
     t: Transform,
-    size: XY,
-    margin: f64,
+    clip: Rect,
+    tiles: Option<Tiles>,
     reuse: Vec<Option<std::sync::Arc<Batch>>>,
     mut emit: impl FnMut(std::sync::Arc<Batch>, bool) -> bool,
 ) {
@@ -1125,7 +1311,7 @@ fn tessellate(
         let paths = reuse
             .next()
             .flatten()
-            .unwrap_or_else(|| std::sync::Arc::new(chunk(scene, t, size, margin, run.range.clone())));
+            .unwrap_or_else(|| std::sync::Arc::new(chunk(scene, t, clip, tiles, run.range.clone())));
         if !emit(paths, run.range.end == scene.items.len()) {
             break;
         }
@@ -1238,13 +1424,18 @@ fn ensure_mesh(
         let mut size = [width, height];
         let mut margin = choose_margin(scene, t, size);
         let mut reuse = Vec::new();
+        let mut tiles = None;
+        let mut was = None;
         // The last picture stays up while a layer or a class is being switched, too.
         let previous = slot.take().and_then(|c| {
             if c.same_source(scene) && !c.failed && c.stream.is_none() && c.mesh.covers(t, frame, scene) {
                 transform = c.mesh.transform;
                 size = c.mesh.size;
                 margin = c.mesh.margin;
+                tiles = c.mesh.tiles;
                 reuse = c.reuse(scene);
+                // The lists of it only: what it draws stays where it is.
+                was = Some(Mesh { chunks: c.mesh.chunks.clone(), blocks: c.mesh.blocks.clone(), ..c.mesh });
             }
             if c.mesh.transform.flipped == t.flipped {
                 c.retire(scene)
@@ -1267,8 +1458,9 @@ fn ensure_mesh(
             transform,
             size,
             margin,
+            tiles: tiles.or_else(|| Tiles::over(scene, transform, clip(size, margin), scene.items.len())),
             chunks: Vec::new(),
-            display: Vec::new(),
+            blocks: Vec::new(),
         };
         let base = Scene {
             document: scene.document.clone(),
@@ -1295,13 +1487,18 @@ fn ensure_mesh(
             ..Scene::default()
         };
         let stream = if dirty > CHUNK {
-            Some(stream_mesh(executor, base.clone(), &mut mesh, reuse))
+            Some(stream_mesh(executor, base.clone(), &mut mesh, reuse, was.as_ref()))
         } else {
-            tessellate(&base, transform, size, margin, reuse, |paths, _| {
+            reuse.resize(base.revisions.len(), None);
+            let plan = Mesh::plan(&reuse, was.as_ref());
+            tessellate(&base, transform, clip(size, margin), mesh.tiles, reuse, |paths, _| {
                 mesh.chunks.push(paths);
                 true
             });
-            mesh.coalesce();
+            mesh.blocks = plan.into_iter().map(|(chunks, drawn)| Block {
+                drawn: drawn.unwrap_or_else(|| Arc::new(assemble(mesh.chunks[chunks.clone()].iter().map(|c| &**c), 1))),
+                chunks,
+            }).collect();
             None
         };
         // Cache identity and colour state only. Retaining coordinates here
@@ -1420,25 +1617,21 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     // on slow opens after the typical board's first-frame budget.
     if let Some(previous) = &cache.previous {
         using_prev = true;
-        mesh_paths = previous.draw_path_count();
-        mesh_verts = previous.vertices();
         if prof {
             mesh_chunks = previous.chunks.len();
             mesh_zoom = previous.placement(t).0;
         }
-        previous.paint(w, t, background, light);
+        Seen { paths: mesh_paths, vertices: mesh_verts } = previous.paint(w, t, frame, background, light);
     } else if cache
         .stream
         .as_ref()
         .is_none_or(|s| s.started.elapsed().as_millis() >= 50)
     {
-        mesh_paths = cache.mesh.draw_path_count();
-        mesh_verts = cache.mesh.vertices();
         if prof {
             mesh_chunks = cache.mesh.chunks.len();
             mesh_zoom = cache.mesh.placement(t).0;
         }
-        cache.mesh.paint(w, t, background, light);
+        Seen { paths: mesh_paths, vertices: mesh_verts } = cache.mesh.paint(w, t, frame, background, light);
     }
     span.arg("calls", mesh_paths);
     span.arg("verts", mesh_verts);
@@ -1462,7 +1655,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             complete &= cache.stream.is_none() && cache.previous.is_none() && !cache.failed;
             // A schematic has thin strokes on bare paper. A board has
             // solid copper and dark pad labels that need bright fills.
-            cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t, background, light && scene.nets.is_empty());
+            cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t, frame, background, light && scene.nets.is_empty());
         }
     }
 
@@ -1921,6 +2114,21 @@ fn capsule(a: XY, b: XY, r: f64) -> Vec<XY> {
     };
     (0..=half).map(|i| corner(b, from, i)).chain((0..=half).map(|i| corner(a, from + PI, i))).collect()
 }
+/// The triangles that `gpui::PathBuilder::fill` makes of this contour, one by one. None where it fails.
+fn fill(pts: &[XY], mut each: impl FnMut([lyon::math::Point; 3])) {
+    use lyon::tessellation::{BuffersBuilder, FillOptions, FillTessellator, FillVertex, VertexBuffers};
+    let mut path = lyon::path::Path::builder().with_svg();
+    path.move_to(screen(pts[0]).into());
+    for &p in &pts[1..] {
+        path.line_to(screen(p).into());
+    }
+    path.close();
+    let mut all: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
+    if FillTessellator::new().tessellate_path(&path.build(), &FillOptions::default(), &mut BuffersBuilder::new(&mut all, |v: FillVertex| v.position())).is_ok() {
+        all.indices.chunks_exact(3).for_each(|t| each([t[0], t[1], t[2]].map(|i| all.vertices[i as usize])));
+    }
+}
+
 impl Batch {
     /// Fills any contour, even-odd.
     pub(super) fn area(&mut self, color: u32, pts: &[XY]) {
@@ -1929,6 +2137,21 @@ impl Batch {
         }
         if let Some(surface) = self.capture.as_mut() {
             return raster_polygon(surface, pts, color);
+        }
+        // Copper over the whole board is most of what there is to draw. Its triangles go where they are, and those that
+        // no view of this picture reaches go nowhere.
+        if let Some(tiles) = self.tiles.filter(|_| pts.len() > 16) {
+            self.go_on(color);
+            fill(pts, |corners| {
+                let [a, b, c] = corners.map(|p| [f64::from(p.x), f64::from(p.y)]);
+                let around = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1])];
+                if tiles.keeps(around) {
+                    let [a, b, c] = corners.map(Point::<Pixels>::from);
+                    let st = point(0., 1.);
+                    self.slot(|| around, || Path::new(a)).push_triangle((a, b, c), (st, st, st));
+                }
+            });
+            return;
         }
         let mut pb = gpui::PathBuilder::fill();
         pb.move_to(screen(pts[0]));
@@ -3298,13 +3521,13 @@ fn chunking_retains_order_and_observes_cancellation() {
         flipped: false,
     };
     let mut seen = Vec::new();
-    tessellate(&scene, t, [100.; 2], MARGIN, vec![], |batch, last| {
+    tessellate(&scene, t, clip([100.; 2], MARGIN), None, vec![], |batch, last| {
         seen.push((batch.paths[0].1, last));
         true
     });
     assert_eq!(seen, [(0, false), (1, false), (2, true)]);
     let mut n = 0;
-    tessellate(&scene, t, [100.; 2], MARGIN, vec![], |_, _| {
+    tessellate(&scene, t, clip([100.; 2], MARGIN), None, vec![], |_, _| {
         n += 1;
         false
     });
@@ -3391,7 +3614,7 @@ fn zoomed(scene: &Scene) -> (Arc<Batch>, Cache) {
     let frame = [44., 32., 1208., 894.];
     let mut view = Viewport::default();
     view.adopt(prepare(scene, frame));
-    let last = view.cache.borrow().as_ref().unwrap().mesh.chunks[0].clone();
+    let last = view.cache.borrow().as_ref().unwrap().mesh.blocks[0].drawn.clone();
     view.zoom(gpui::point(gpui::px(300.), gpui::px(300.)), 1.5);
     ensure_mesh(None, &view, &view.cache, scene, frame);
     let cache = view.cache.take().unwrap();
@@ -3402,14 +3625,14 @@ fn zoomed(scene: &Scene) -> (Arc<Batch>, Cache) {
 #[cfg(all(test, target_os = "linux"))]
 fn dots() -> Scene {
     let dot = |i: usize| super::Item { id: i as u64, layer: 1, color: 0xffffffff, shape: Shape::Line([0., 0.], [10., 5.], 0.01) };
-    Scene::new((0..CHUNK * 2 + 1).map(dot).collect())
+    Scene::new((0..CHUNK * BLOCK * 2 + 1).map(dot).collect())
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn the_last_picture_stays_until_the_next_is_on_the_gpu() {
     let (last, mut cache) = zoomed(&dots());
-    assert!(Arc::ptr_eq(&last, &cache.previous.as_ref().unwrap().chunks[0]));
+    assert!(Arc::ptr_eq(&last, &cache.previous.as_ref().unwrap().blocks[0].drawn));
     let mut sent = vec![];
     while cache.previous.is_some() {
         let turn = cache.next();
@@ -3418,7 +3641,7 @@ fn the_last_picture_stays_until_the_next_is_on_the_gpu() {
         cache.receive();
     }
     // What fits in one frame goes with the first that shows it.
-    let left = cache.mesh.chunks.iter().filter(|c| !sent.iter().any(|s| Arc::ptr_eq(s, c)));
+    let left = cache.mesh.blocks.iter().map(|b| &b.drawn).filter(|c| !sent.iter().any(|s| Arc::ptr_eq(s, c)));
     assert!(!sent.is_empty() && left.map(|c| c.vertices()).sum::<usize>() <= AT_ONCE);
     assert!(cache.unsent.is_empty() && cache.settling == 0);
     // One that was never finished does not take its place.
@@ -3440,7 +3663,7 @@ fn a_change_goes_on_from_the_last_picture_that_was_ready() {
             cache.unsent.clear();
         }
         let shown = cache.retire(&scene).unwrap();
-        assert_eq!(Arc::ptr_eq(&last, &shown.chunks[0]), stays, "sent {sent}, failed {failed}");
+        assert_eq!(Arc::ptr_eq(&last, &shown.blocks[0].drawn), stays, "sent {sent}, failed {failed}");
     }
     // The first picture has none before it.
     let cache = prepare(&scene, [44., 32., 1208., 894.]).cache;
@@ -3506,7 +3729,8 @@ fn cached_zoom_matches_new_projection() {
         size: [800., 600.],
         margin: MARGIN,
         chunks: Vec::new(),
-        display: Vec::new(),
+        blocks: Vec::new(),
+        tiles: None,
     };
     let t = Transform {
         scale: 12.,
@@ -3543,7 +3767,7 @@ fn inserted_and_removed_tracks_reuse_shifted_meshes() {
     };
     let size = [100., 100.];
     let mut chunks = Vec::new();
-    tessellate(&scene, transform, size, MARGIN, vec![], |batch, _| {
+    tessellate(&scene, transform, clip(size, MARGIN), None, vec![], |batch, _| {
         chunks.push(batch);
         true
     });
@@ -3554,7 +3778,8 @@ fn inserted_and_removed_tracks_reuse_shifted_meshes() {
             size,
             margin: MARGIN,
             chunks,
-            display: Vec::new(),
+            blocks: Vec::new(),
+        tiles: None,
         },
         previous: None,
         stream: None,
@@ -3580,7 +3805,7 @@ fn inserted_and_removed_tracks_reuse_shifted_meshes() {
         .sum();
     assert_eq!(reused_count, 3 * CHUNK);
     let mut new = Vec::new();
-    tessellate(&scene, transform, size, MARGIN, reused, |batch, _| {
+    tessellate(&scene, transform, clip(size, MARGIN), None, reused, |batch, _| {
         new.push(batch);
         true
     });
@@ -3622,7 +3847,7 @@ fn a_picture_with_the_whole_scene_serves_any_pan() {
     let line = |id, a, b| super::Item { id, layer: 1, color: 0xffffffff, shape: Shape::Line(a, b, 0.01) };
     let mut scene = Scene::new(vec![line(1, [0., 0.], [10., 5.])]);
     let frame = [44., 32., 800., 600.];
-    let mesh = Mesh { transform: Transform { scale: 20., offset: [10., 10.], flipped: false }, size: [800., 600.], margin: MARGIN, chunks: Vec::new(), display: Vec::new() };
+    let mesh = Mesh { transform: Transform { scale: 20., offset: [10., 10.], flipped: false }, size: [800., 600.], margin: MARGIN, tiles: None, chunks: Vec::new(), blocks: Vec::new() };
     let at = |scale, x| Transform { scale, offset: [x, 42.], flipped: false };
     assert!(mesh.covers(at(20., 54.), frame, &scene));
     assert!(mesh.covers(at(20., -5000.), frame, &scene), "nothing was left out that the pan could bring in");
@@ -3958,13 +4183,8 @@ fn profile_board_pipeline() {
     let t_prep = t3.elapsed();
     let chunks = prepared.cache.mesh.chunks.len();
     let raw_paths: usize = prepared.cache.mesh.chunks.iter().map(|c| c.paths.len()).sum();
-    let draw_paths = prepared.cache.mesh.draw_path_count();
-    let total_verts = prepared.cache.mesh.vertices();
-    let max_path_verts = if !prepared.cache.mesh.display.is_empty() {
-        prepared.cache.mesh.display.iter().map(|(p, _, _)| p.vertex_count()).max().unwrap_or(0)
-    } else {
-        prepared.cache.mesh.chunks.iter().flat_map(|c| c.paths.iter()).map(|(p, _)| p.vertex_count()).max().unwrap_or(0)
-    };
+    let Seen { paths: draw_paths, vertices: total_verts } = prepared.cache.mesh.whole();
+    let max_path_verts = prepared.cache.mesh.blocks.iter().flat_map(|b| &b.drawn.paths).map(|(p, _)| p.vertex_count()).max().unwrap_or(0);
     let non_empty_chunks = prepared.cache.mesh.chunks.iter().filter(|c| !c.paths.is_empty()).count();
     eprintln!(
         "LOAD: open={:.1}ms scene={:.1}ms unrouted={:.1}ms ({} airwires) prepare={:.1}ms",
@@ -4035,11 +4255,14 @@ fn profile_board_pipeline() {
         let tm = std::time::Instant::now();
         let p_zoom = Prepared::at(&scene, frame, Some(([cx, cy], scale)));
         let d_mesh = tm.elapsed();
-        let zp = p_zoom.cache.mesh.draw_path_count();
-        let zv = p_zoom.cache.mesh.vertices();
+        let Seen { paths: zp, vertices: zv } = p_zoom.cache.mesh.whole();
+        let (mut sp, mut sv) = (0, 0);
+        for (path, ..) in p_zoom.cache.mesh.shown(t, frame) {
+            (sp, sv) = (sp + 1, sv + path.vertex_count());
+        }
 
         eprintln!(
-            "ZOOM {zoom:>4.1}x (scale={scale:>6.2}px/mm): rebuild={:>6.1}ms ({zp:>5}p, {zv:>7}v) | grid={:>5.2}ms ({}v) | labels={:>5.2}ms ({}p, {}v) | over={:>5.2}ms ({}p, {}v)",
+            "ZOOM {zoom:>4.1}x (scale={scale:>6.2}px/mm): rebuild={:>6.1}ms ({zp:>5}p, {zv:>7}v, in sight {sp:>4}p, {sv:>7}v) | grid={:>5.2}ms ({}v) | labels={:>5.2}ms ({}p, {}v) | over={:>5.2}ms ({}p, {}v)",
             d_mesh.as_secs_f64() * 1000.0,
             d_grid.as_secs_f64() * 1000.0,
             gb.vertices(),
@@ -4241,36 +4464,27 @@ fn toggle_bounding_boxes_draws_visible_item_boxes_only() {
 }
 
 #[test]
-fn coalesced_mesh_and_zoom_octave_reduce_draw_calls() {
+fn assembled_mesh_and_zoom_octave_reduce_draw_calls() {
     use super::{Item, NetLabel, NetLabelKind};
-    let items: Vec<Item> = (0..CHUNK * 2 + 16)
-        .map(|i| Item {
-            id: i as u64 + 1,
-            layer: 0,
-            color: 0xc4302eff,
-            shape: Shape::Line([i as f64 * 0.2, 0.0], [i as f64 * 0.2 + 0.15, 0.5], 0.1),
+    let scene = Scene::new(vec![Item { id: 1, layer: 0, color: 0xc4302eff, shape: Shape::Line([0., 0.], [400., 0.5], 0.1) }]);
+    let chunks: Vec<Batch> = (0..70)
+        .map(|i| {
+            let mut b = Batch::default();
+            b.line(0xc4302eff, [f64::from(i) * 2.0, 0.0], [f64::from(i) * 2.0 + 1.0, 2.0], 1.0);
+            b.flush();
+            b
         })
         .collect();
-    let scene = Scene::new(items);
-    let t = Transform { scale: 10.0, offset: [0.0, 0.0], flipped: false };
-    let mut chunks = Vec::new();
-    for chunk_idx in 0..70 {
-        let mut b = Batch::default();
-        b.line(0xc4302eff, [chunk_idx as f64 * 2.0, 0.0], [chunk_idx as f64 * 2.0 + 1.0, 2.0], 1.0);
-        b.flush();
-        chunks.push(Arc::new(b));
-    }
-    let mut mesh = Mesh {
-        transform: t,
+    let drawn = assemble(&chunks, 1);
+    assert_eq!((drawn.paths.len(), drawn.vertices()), (1, 70 * 6), "70 consecutive same-color chunks must make 1 GPU draw call");
+    let mesh = Mesh {
+        transform: Transform { scale: 10.0, offset: [0.0, 0.0], flipped: false },
         size: [800.0, 600.0],
         margin: f64::INFINITY,
-        chunks,
-        display: Vec::new(),
+        tiles: None,
+        chunks: vec![],
+        blocks: vec![Block { chunks: 0..0, drawn: Arc::new(drawn) }],
     };
-    assert_eq!(mesh.draw_path_count(), 70);
-    mesh.coalesce();
-    assert_eq!(mesh.draw_path_count(), 1, "70 consecutive same-color chunks must coalesce to 1 GPU draw call");
-
     let frame = [0.0, 0.0, 800.0, 600.0];
     assert!(mesh.covers_zoomed(Transform { scale: 10.0 * 1.5, offset: [-5000.0, 3000.0], flipped: false }, frame, &scene));
     assert!(mesh.covers_zoomed(Transform { scale: 10.0 * 0.6, offset: [9000.0, -4000.0], flipped: false }, frame, &scene));
@@ -4399,4 +4613,185 @@ fn a_bulk_just_picked_up_is_shown_as_it_was_until_it_is_made() {
     scene.highlighted.insert(10);
     show(&scene, false);
     assert!(view.selection.borrow().as_ref().unwrap().making.is_none());
+}
+
+/// Layers over each other, each all over the board: one of one colour, one where two take turns, and a few long tracks.
+#[cfg(test)]
+fn wide_board(times: u64) -> Scene {
+    use super::Item;
+    let at = |i: u64| [(i * 7919 % 2000) as f64 * 0.1, (i * 104_729 % 1500) as f64 * 0.1];
+    let mut items = vec![];
+    for (layer, count, colors) in [(0, 20_000, [0xc83434ff, 0xc83434ff]), (2, 9000, [0x4d7fc4a0, 0x4d7fc4a0]), (31, 1000, [0xc2c200ff, 0x1a1a1aff])] {
+        for i in 0..count * times {
+            let [x, y] = at(i + layer as u64);
+            items.push(Item { id: items.len() as u64 + 1, layer, color: colors[(i / 500 % 2) as usize], shape: Shape::Line([x, y], [x + 0.6, y + 0.3], 0.02) });
+        }
+        items.push(Item { id: items.len() as u64 + 1, layer, color: colors[0], shape: Shape::Line([0., 20. + f64::from(layer)], [200., 90.], 0.2) });
+    }
+    Scene::new(items)
+}
+/// What is drawn on top of what: each colour with how much of it there is, as long as nothing of another comes between.
+#[cfg(test)]
+fn steps<'a>(all: impl Iterator<Item = (&'a Path<Pixels>, u32)>) -> Vec<(u32, usize)> {
+    let mut out: Vec<(u32, usize)> = vec![];
+    for (path, color) in all {
+        match out.last_mut() {
+            Some(last) if last.0 == color => last.1 += path.vertex_count(),
+            _ => out.push((color, path.vertex_count())),
+        }
+    }
+    out
+}
+
+#[test]
+fn cells_hold_every_shape_and_leave_the_order_of_colours() {
+    let scene = wide_board(1);
+    let frame = [0., 0., 1000., 750.];
+    let mesh = prepare(&scene, frame).cache.mesh;
+    assert!(mesh.tiles.is_some() && mesh.chunks.len() > BLOCK && mesh.blocks.len() == mesh.chunks.len().div_ceil(BLOCK));
+    // The same one shape after the other.
+    let mut plain = Batch::default();
+    geometry(&mut plain, &scene, mesh.transform, [-1e9, -1e9, 1e9, 1e9], false, scene.items.iter().zip(scene.boxes.iter().copied()));
+    plain.flush();
+    let want = steps(plain.paths.iter().map(|p| (&p.0, p.1)));
+    let drawn = || mesh.blocks.iter().flat_map(|b| &b.drawn.paths);
+    assert_eq!(want.len(), 2 + 2 + 1);
+    assert_eq!(steps(drawn().map(|p| (&p.0, p.1))), want);
+    // Every shape is inside what one of the paths of its colour says it takes up, or it could be left out in sight.
+    for (i, item) in scene.items.iter().enumerate() {
+        let [l, u, r, d] = scene.boxes[i];
+        let ([l, u], [r, d]) = (mesh.transform.project([l, u]), mesh.transform.project([r, d]));
+        assert!(drawn().any(|(path, color)| {
+            let b = path_box(path);
+            *color == item.color && b[0] <= l && b[1] <= u && b[2] >= r && b[3] >= d
+        }), "{item:?}");
+    }
+    // A small picture is drawn as it is.
+    assert!(prepare(&dots_of(100), frame).cache.mesh.tiles.is_none());
+}
+#[cfg(test)]
+fn dots_of(count: u64) -> Scene {
+    Scene::new((0..count).map(|i| super::Item { id: i + 1, layer: 0, color: 0xffffffff, shape: Shape::Line([i as f64, 0.], [i as f64 + 1., 5.], 0.1) }).collect())
+}
+
+#[test]
+fn only_what_is_in_sight_is_drawn() {
+    let scene = wide_board(5);
+    let frame = [40., 30., 1000., 750.];
+    for flipped in [false, true] {
+        let mut view = Viewport::default();
+        view.flipped = flipped;
+        view.measure(frame);
+        view.fit(scene.bounds());
+        let seen = |mesh: &Mesh, t: Transform| mesh.shown(t, frame).fold(Seen::default(), |s, p| Seen { paths: s.paths + 1, vertices: s.vertices + p.0.vertex_count() });
+        ensure_mesh(None, &view, &view.cache, &scene, frame);
+        let board = view.cache.borrow().as_ref().unwrap().mesh.whole();
+        // All of the board is.
+        assert_eq!(seen(&view.cache.borrow().as_ref().unwrap().mesh, view.transform()), board);
+        // Ten times as near: a hundredth of it, and the cells around that.
+        let scale = view.transform().scale * 10.;
+        for at in [[20., 15.], [100., 75.], [180., 45.]] {
+            view.set_camera(at, scale);
+            ensure_mesh(None, &view, &view.cache, &scene, frame);
+            let slot = view.cache.borrow();
+            let (mesh, t) = (&slot.as_ref().unwrap().mesh, view.transform());
+            let close = seen(mesh, t);
+            assert!(close.vertices > 0 && close.vertices * 6 < board.vertices, "{close:?} of {board:?}");
+            // That is not only since less was made: there is more around the frame, for the next pan.
+            assert!(close.vertices * 3 < mesh.vertices() * 2, "{close:?} of {:?}", mesh.whole());
+            // Nothing that reaches into the frame is missing, where the picture was made and at some way from there.
+            for t in [t, Transform { scale: t.scale * 1.5, ..t }, Transform { offset: [t.offset[0] + 300., t.offset[1] - 200.], ..t }] {
+                let (zoom, delta) = mesh.placement(t);
+                let shown: Vec<*const Path<Pixels>> = mesh.shown(t, frame).map(|p| p.0 as *const _).collect();
+                for (path, _) in mesh.blocks.iter().flat_map(|b| &b.drawn.paths).filter(|p| !shown.contains(&(&p.0 as *const _))) {
+                    let b = path_box(path);
+                    let [l, u, r, d] = [b[0] * zoom + delta[0], b[1] * zoom + delta[1], b[2] * zoom + delta[0], b[3] * zoom + delta[1]];
+                    assert!(l > frame[0] + frame[2] || r < frame[0] || u > frame[1] + frame[3] || d < frame[1]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edit_leaves_the_vertices_of_other_blocks_where_they_are() {
+    let frame = [0., 0., 1000., 750.];
+    let mut scene = wide_board(1);
+    let mut view = Viewport::default();
+    view.adopt(prepare(&scene, frame));
+    let drawn = |view: &Viewport| view.cache.borrow().as_ref().unwrap().mesh.blocks.iter().map(|b| b.drawn.clone()).collect::<Vec<_>>();
+    let was = drawn(&view);
+    assert!(was.len() == 2);
+    // One that is moved, in the first block.
+    let mut items = scene.items().to_vec();
+    items[5].shape = Shape::Line([50., 50.], [51., 51.], 0.2);
+    scene.refresh_from(Scene::new(items.clone()));
+    ensure_mesh(None, &view, &view.cache, &scene, frame);
+    let now = drawn(&view);
+    assert!(now.len() == 2 && !Arc::ptr_eq(&was[0], &now[0]) && Arc::ptr_eq(&was[1], &now[1]));
+    // More of them at the end, time and again.
+    for i in 0..3 * CHUNK as u64 {
+        if i % 300 == 0 {
+            scene.refresh_from(Scene::new(items.clone()));
+            ensure_mesh(None, &view, &view.cache, &scene, frame);
+            let cache = view.cache.borrow();
+            let mesh = &cache.as_ref().unwrap().mesh;
+            // All of the chunks are in one block each, and in order.
+            assert!(mesh.blocks.iter().flat_map(|b| b.chunks.clone()).eq(0..mesh.chunks.len()) && mesh.blocks.len() <= 4);
+            assert!(Arc::ptr_eq(&now[0], &mesh.blocks[0].drawn));
+            let fresh = prepare(&scene, frame).cache.mesh;
+            assert_eq!(mesh.vertices(), fresh.vertices());
+        }
+        items.push(super::Item { id: 100_000 + i, ..items[i as usize].clone() });
+    }
+}
+
+#[test]
+fn a_few_chosen_shapes_are_found_as_a_look_at_all_finds_them() {
+    let mut scene = wide_board(1);
+    let count = scene.items.len();
+    assert!(count > super::LARGE);
+    scene.classes = (0..count).map(|i| if i % 3 == 0 { super::class::TRACKS } else { super::class::VIAS }).collect();
+    scene.nets = (0..count).map(|i| i as u64 % 7).collect();
+    // Two of them are pieces of an item that is not chosen.
+    scene.pieces = [(11, 1 << 51 | 5), (20_000, 1 << 51 | 6)].into();
+    let all = |scene: &Scene| -> Vec<(usize, bool, bool)> {
+        let (held, lit) = (scene.held(&scene.selected), scene.held(&scene.highlighted));
+        scene.items.iter().enumerate().filter_map(|(i, item)| {
+            let (chosen, lit) = (held.has(i, item), scene.stands_out_held(i, item, &lit));
+            (chosen && !scene.veils_chosen(i) || lit && !scene.veils(i)).then_some((i, lit, chosen))
+        }).collect()
+    };
+    for (chosen, lit, nets, veiled) in [(30, 0, 0, 0), (30, 40, 0, 0), (30, 40, 1, 0), (25_000, 40, 0, 0), (900, 900, 0, super::class::TRACKS), (25_000, 9, 1, super::class::VIAS)] {
+        scene.selected = (0..chosen).map(|i| i * 13 % count as u64 + 1).chain([1 << 51 | 5]).collect();
+        scene.highlighted = (0..lit).map(|i| i * 17 % count as u64 + 1).chain((lit > 0).then_some(1 << 51 | 6)).collect();
+        scene.lit_nets = (0..nets).map(|i| i + 3).collect();
+        scene.veiled = veiled;
+        let found = standing(&scene);
+        assert!(!found.is_empty());
+        assert_eq!(found, all(&scene));
+    }
+}
+
+#[test]
+fn a_pour_goes_in_cells_triangle_by_triangle() {
+    let scene = wide_board(1);
+    let t = Transform { scale: 10., offset: [0.; 2], flipped: false };
+    // A comb with many teeth, over the whole board.
+    let pts: Vec<XY> = (0..400).map(|i| [f64::from(i) * 5., if i % 2 == 0 { 100. } else { 1400. }]).chain([[2000., 40.], [0., 40.]]).collect();
+    let made = |tiles| {
+        let mut b = Batch::tiled(tiles);
+        b.area(0xc8343452, &pts);
+        b.flush();
+        b
+    };
+    let (whole, far) = (made(None), [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY]);
+    let cells = made(Tiles::over(&scene, t, far, usize::MAX));
+    assert!(whole.paths.len() == 1 && cells.paths.len() > 4, "{}", cells.paths.len());
+    assert_eq!(cells.vertices(), whole.vertices());
+    let around = cells.paths.iter().map(|p| path_box(&p.0)).reduce(super::union).unwrap();
+    assert_eq!(around, path_box(&whole.paths[0].0));
+    // Near by, what no view of it reaches is left out.
+    let near = made(Tiles::over(&scene, t, [0., 0., 500., 1500.], usize::MAX));
+    assert!(near.vertices() > 0 && near.vertices() * 3 < whole.vertices(), "{} of {}", near.vertices(), whole.vertices());
 }

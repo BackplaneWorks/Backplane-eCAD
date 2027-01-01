@@ -98,7 +98,7 @@ impl Doc {
 
     /// The names of all nets, and for each item which of them it has, or `KB_NONE`.
     fn numbered_nets(&self) -> R<(Vec<&str>, Vec<u32>)> {
-        let (mut names, mut by_name, mut by_place) = (vec![], HashMap::new(), HashMap::new());
+        let (mut names, mut by_name, mut by_place) = (vec![], HashMap::new(), crate::id_hash::IdMap::default());
         let mut of = Vec::with_capacity(self.items.len());
         for t in &self.items {
             if t.net_len == 0 {
@@ -127,62 +127,90 @@ impl Doc {
         let scene = self.scene.as_ref().filter(|scene| self.kind == KB_DOC_BOARD && self.owners.len() == scene.items().len());
         let (names, net_of) = if scene.is_some() { self.numbered_nets()? } else { Default::default() };
         let copper_layers: HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
-        // Every copper shape that has a net, with the numbers of its net and its pad.
-        let each = |f: &mut dyn FnMut(&Item, u32, Raw, usize, u64)| {
-            let Some(scene) = scene else { return };
-            let mut pads = scene.pieces.iter().filter(|p| super::is_pad(p.1)).peekable();
-            let mut last = (i32::MIN, false);
-            for (i, (item, &owner)) in scene.items().iter().zip(&self.owners).enumerate() {
-                let mut pad = 0;
-                while let Some(p) = pads.next_if(|p| p.0 as usize <= i) {
-                    if p.0 as usize == i {
-                        pad = p.1;
+        // By net, the places of its copper shapes, each with the number of its pad.
+        let mut work: Vec<(usize, Vec<(u32, u64)>)> = (0..names.len()).map(|net| (net, vec![])).collect();
+        if let Some(scene) = scene {
+            let (pieces, owners) = (&scene.pieces, &self.owners);
+            let found = |range: std::ops::Range<usize>, put: &mut dyn FnMut(u32, u32, u64)| {
+                let mut pads = pieces[pieces.partition_point(|p| (p.0 as usize) < range.start)..].iter().filter(|p| super::is_pad(p.1)).peekable();
+                let mut last = (i32::MIN, false);
+                for i in range {
+                    let (item, owner) = (&scene.items()[i], owners[i]);
+                    if last.0 != item.layer {
+                        last = (item.layer, copper_layers.contains(&item.layer));
                     }
+                    let net = net_of[owner as usize];
+                    if net == KB_NONE || !last.1 || item.shape.is_text() {
+                        continue;
+                    }
+                    let mut pad = 0;
+                    while let Some(p) = pads.next_if(|p| p.0 as usize <= i) {
+                        if p.0 as usize == i {
+                            pad = p.1;
+                        }
+                    }
+                    put(net, i as u32, pad);
                 }
-                if last.0 != item.layer {
-                    last = (item.layer, copper_layers.contains(&item.layer));
+            };
+            let count = scene.items().len();
+            if count < crate::canvas::LARGE {
+                found(0..count, &mut |net, i, pad| work[net as usize].1.push((i, pad)));
+            } else {
+                let share = count.div_ceil(std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8));
+                let parts: Vec<Vec<(u32, u32, u64)>> = std::thread::scope(|s| {
+                    let parts: Vec<_> = (0..count).step_by(share).map(|at| {
+                        let found = &found;
+                        s.spawn(move || {
+                            let mut out = vec![];
+                            found(at..(at + share).min(count), &mut |net, i, pad| out.push((net, i, pad)));
+                            out
+                        })
+                    }).collect();
+                    parts.into_iter().map(|part| part.join().expect("looking at shapes does not fail")).collect()
+                });
+                // In the order of the scene.
+                for (net, i, pad) in parts.into_iter().flatten() {
+                    work[net as usize].1.push((i, pad));
                 }
-                let net = net_of[owner as usize];
-                if net != KB_NONE && last.1 && !item.shape.is_text() {
-                    f(item, owner, self.items[owner as usize], net as usize, pad);
-                }
-            }
-        };
-        let mut digests: Vec<Option<Digest>> = names.iter().map(|_| None).collect();
-        each(&mut |item, owner, t, net, pad| {
-            let d = digests[net].get_or_insert(Digest(0));
-            d.add((item.layer as u32 as u64) << 32 | t.kind as u64);
-            d.add(item.id);
-            d.add(pad);
-            d.add(jumpers.get(&owner).map_or(0, |n| u64::from(*n) + 1));
-            d.shape(&item.shape);
-        });
-        let digests: Vec<Option<u64>> = digests.into_iter().map(|d| d.map(|d| d.0)).collect();
-        let mut known: Known = HashMap::with_capacity(digests.len());
-        let mut changed: Vec<Option<Vec<(Copper, u64, u64, i32)>>> = digests.iter().map(|_| None).collect();
-        for (i, digest) in digests.iter().enumerate() {
-            let Some(digest) = digest else { continue };
-            match self.airwires.get(names[i]) {
-                Some(old) if old.0 == *digest => drop(known.insert(names[i].into(), old.clone())),
-                _ => changed[i] = Some(vec![]),
             }
         }
-        if changed.iter().any(Option::is_some) {
-            each(&mut |item, owner, t, net, pad| {
-                if let Some(copper) = &mut changed[net] {
-                    copper.push((Copper::new(item, owner, t.kind).joined(&jumpers), item.id, pad, item.layer));
-                }
-            });
+        work.retain(|w| !w.1.is_empty());
+        let mut known: Known = HashMap::with_capacity(work.len());
+        if let Some(scene) = scene.filter(|_| !work.is_empty()) {
             // The largest first, so that no thread is left alone with it.
-            let mut work: Vec<(usize, Vec<(Copper, u64, u64, i32)>)> = changed.into_iter().enumerate().filter_map(|(net, copper)| Some((net, copper?))).collect();
             work.sort_by_key(|w| w.1.len());
-            let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8).min(work.len().div_ceil(16));
+            let count: usize = work.iter().map(|w| w.1.len()).sum();
+            let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8).min(work.len().div_ceil(16)).min(count.div_ceil(2048));
             let work = std::sync::Mutex::new(work);
             let found = std::sync::Mutex::new(vec![]);
+            let (items, owners, airwires, jumpers, names) = (&self.items, &self.owners, &self.airwires, &jumpers, &names);
             let run = || loop {
-                let Some((net, entries)) = work.lock().unwrap().pop() else { break };
-                let copper: Vec<Copper> = entries.iter().map(|(c, _, _, _)| c.clone()).collect();
+                let Some((net, places)) = work.lock().unwrap().pop() else { break };
+                let shapes = || places.iter().map(|&(i, pad)| {
+                    let owner = owners[i as usize];
+                    (&scene.items()[i as usize], scene.boxes()[i as usize], owner, items[owner as usize].kind, pad)
+                });
+                let mut digest = Digest(0);
+                for (item, _, owner, kind, pad) in shapes() {
+                    digest.add((item.layer as u32 as u64) << 32 | kind as u64);
+                    digest.add(item.id);
+                    digest.add(pad);
+                    digest.add(jumpers.get(&owner).map_or(0, |n| u64::from(*n) + 1));
+                    digest.shape(&item.shape);
+                }
+                let digest = digest.0;
+                if let Some(old) = airwires.get(names[net]).filter(|old| old.0 == digest) {
+                    found.lock().unwrap().push((net, old.clone()));
+                    continue;
+                }
+                let (copper, entries): (Vec<Copper>, Vec<(u64, u64, i32)>) =
+                    shapes().map(|(item, area, owner, kind, pad)| (Copper::boxed(item, area, owner, kind).joined(jumpers), (item.id, pad, item.layer))).unzip();
                 let raw_pieces = pieces(&copper);
+                // Most nets are in one piece, with nothing to join.
+                if raw_pieces.len() < 2 {
+                    found.lock().unwrap().push((net, (digest, vec![], vec![])));
+                    continue;
+                }
                 // Keep per-island endpoint metadata separate so two disconnected islands at
                 // identical XY (e.g. F.Cu and B.Cu SMD pads without a via) never merge layers.
                 let mut island_maps: Vec<HashMap<[u64; 2], (u64, u64, u64)>> = Vec::with_capacity(raw_pieces.len());
@@ -190,7 +218,7 @@ impl Doc {
                 for (members, ends) in raw_pieces {
                     let mut map: HashMap<[u64; 2], (u64, u64, u64)> = HashMap::new();
                     for idx in members {
-                        let (c, item_id, pad_id, layer) = &entries[idx];
+                        let (c, (item_id, pad_id, layer)) = (&copper[idx], &entries[idx]);
                         let bit = if (0..64).contains(layer) { 1u64 << *layer } else { 0 };
                         for pt in c.ends() {
                             let e = map.entry(pt.map(f64::to_bits)).or_insert((0, *item_id, *pad_id));
@@ -214,15 +242,13 @@ impl Doc {
                     let (lb, ob, pb) = island_maps[ib].get(&b.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0, 0));
                     meta.push(crate::canvas::AirwireMeta { layers: [la, lb], owners: [oa, ob], pads: [pa, pb], net: net_hash });
                 }
-                found.lock().unwrap().push((net, lines, meta));
+                found.lock().unwrap().push((net, (digest, lines, meta)));
             };
             std::thread::scope(|s| {
                 (1..threads).for_each(|_| drop(s.spawn(run)));
                 run();
             });
-            for (net, lines, meta) in found.into_inner().unwrap() {
-                known.insert(names[net].into(), (digests[net].unwrap_or_default(), lines, meta));
-            }
+            known.extend(found.into_inner().unwrap().into_iter().map(|(net, of)| (names[net].to_owned(), of)));
         }
         let mut out: Vec<Unrouted> = known
             .iter()

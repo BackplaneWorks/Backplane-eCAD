@@ -4,6 +4,7 @@ mod anchors;
 mod paint;
 pub(crate) mod pictures;
 mod places;
+mod tiles;
 pub(crate) mod worksheet;
 mod presence;
 pub(crate) mod plan;
@@ -164,7 +165,7 @@ fn surface(view: &Viewport, scene: &Scene, background: u32, light: bool) -> impl
     .size_full()
 }
 
-use crate::tracked::Tracked;
+use crate::{id_hash::{IdMap, IdSet}, tracked::Tracked};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -388,8 +389,8 @@ fn runs(start: usize, end: usize) -> impl Iterator<Item = Run> {
 /// See `Scene::held`.
 #[derive(Clone, Debug, Default)]
 pub struct Held {
-    whole: HashSet<u64>,
-    places: HashSet<u32>,
+    whole: IdSet,
+    places: IdSet<u32>,
 }
 impl Held {
     pub fn has(&self, i: usize, item: &Item) -> bool {
@@ -446,10 +447,10 @@ pub struct Scene {
     pub(crate) cell_boxes: Arc<[(u64, [[f64; 2]; 4])]>,
     /// The texts of footprints on a board that are drawn.
     pub(crate) tethers: Arc<[Tether]>,
-    pub selected: Tracked<HashSet<u64>>,
-    pub highlighted: Tracked<HashSet<u64>>,
+    pub selected: Tracked<IdSet>,
+    pub highlighted: Tracked<IdSet>,
     /// Nets that stand out, by `net_key`: a pad does without the rest of its footprint.
-    pub lit_nets: Tracked<HashSet<u64>>,
+    pub lit_nets: Tracked<IdSet>,
     // A probe comes from another view. It never changes the local selection or routing highlight.
     probe: Option<Arc<Probe>>,
     pub markers: Vec<Marker>,
@@ -488,13 +489,13 @@ pub struct Scene {
     /// Ratsnest layer filter (`All` or `Visible`); global on/off is `class::RATSNEST` veil.
     pub ratsnest_mode: RatsnestMode,
     /// Item IDs whose ratsnest visibility is inverted from global (`pcbnew.Control.localRatsnestTool`).
-    pub local_ratsnest_ids: HashSet<u64>,
+    pub local_ratsnest_ids: IdSet,
     /// Net color override mode (`pcbnew.Control.netColorMode`).
     pub net_color_mode: NetColorMode,
     /// Per-net override colors keyed by `net_key(net_name)` (RRGGBBAA).
-    pub net_colors: HashMap<u64, u32>,
+    pub net_colors: IdMap<u64, u32>,
     /// Layer IDs that are copper (`LayerInfo::copper`), used to scope `NetColorMode::All`.
-    pub copper_layers: HashSet<i32>,
+    pub copper_layers: IdSet<i32>,
     /// Zone fill display mode (`pcbnew.Control.zoneDisplay*`).
     pub zone_display: ZoneDisplayMode,
     /// Preserve user-chosen fill colours (rather than darkening via `paper_ink`) on Light canvas
@@ -515,8 +516,8 @@ pub(crate) struct Tether {
 }
 #[derive(Clone, Debug, Default)]
 struct Probe {
-    ids: HashSet<u64>,
-    nets: HashSet<u64>,
+    ids: IdSet,
+    nets: IdSet,
     // In painter order. Resolve piece IDs once per change, never on every pan frame.
     indices: Vec<usize>,
 }
@@ -635,9 +636,9 @@ impl Scene {
         self.places.get_or_init(|| places::Places::new(&self.items, &self.boxes))
     }
     /// What can be picked by itself, as long as one of `ids` is no whole item: with many parts these are many.
-    pub(crate) fn pieces_if(&self, mut ids: impl Iterator<Item = u64>) -> HashSet<u64> {
+    pub(crate) fn pieces_if(&self, mut ids: impl Iterator<Item = u64>) -> IdSet {
         let any = ids.any(|id| self.places().around(id).is_none());
-        if any { self.pieces.iter().map(|p| p.1).collect() } else { HashSet::new() }
+        if any { self.pieces.iter().map(|p| p.1).collect() } else { IdSet::default() }
     }
     /// What can be picked by itself at this place.
     pub(crate) fn piece_at(&self, i: usize) -> Option<u64> {
@@ -736,7 +737,7 @@ impl Scene {
         let mut shift = 0isize;
         // Anchor old runs by parent id. A parent can have several primitives,
         // so check the predicted index first, then its first occurrence.
-        let mut anchors = HashMap::new();
+        let mut anchors = IdMap::default();
         if self.items.len() != next.items.len()
             || self
                 .revisions
@@ -803,14 +804,14 @@ impl Scene {
         }
         self.state = 0;
         self.places = Default::default();
-        let mut edits: HashMap<u64, VecDeque<usize>> = removed_ids
+        let mut edits: IdMap<u64, VecDeque<usize>> = removed_ids
             .iter()
             .map(|id| (*id, VecDeque::new()))
             .collect();
         for (i, item) in replacements.iter().enumerate() {
             edits.entry(item.id).or_default().push_back(i);
         }
-        let mut deleted_ids: HashSet<_> = removed_ids.iter().copied().collect();
+        let mut deleted_ids: IdSet = removed_ids.iter().copied().collect();
         for item in &replacements {
             deleted_ids.remove(&item.id);
         }
@@ -899,8 +900,8 @@ impl Scene {
     /// Highlight a probe from a sibling view. Two empty slices clear it.
     /// Returns whether the targets changed, so repeated pointer events need no repaint.
     pub fn set_probe(&mut self, ids: &[u64], nets: &[String]) -> bool {
-        let ids: HashSet<_> = ids.iter().copied().collect();
-        let nets: HashSet<_> = nets.iter().filter(|n| !n.is_empty()).map(|n| net_key(n)).collect();
+        let ids: IdSet = ids.iter().copied().collect();
+        let nets: IdSet = nets.iter().filter(|n| !n.is_empty()).map(|n| net_key(n)).collect();
         if ids.is_empty() && nets.is_empty() {
             return self.probe.take().is_some();
         }
@@ -928,18 +929,18 @@ impl Scene {
             .reduce(union)
     }
     /// Which shapes belong to these: all of an item, or only what is drawn of a piece.
-    pub fn held(&self, ids: &HashSet<u64>) -> Held {
-        let whole: HashSet<u64> = ids.iter().copied().filter(|id| !crate::engine::is_piece(*id)).collect();
-        let places = if whole.len() == ids.len() { HashSet::new() } else { self.pieces.iter().filter(|p| ids.contains(&p.1)).map(|p| p.0).collect() };
+    pub fn held(&self, ids: &IdSet) -> Held {
+        let whole: IdSet = ids.iter().copied().filter(|id| !crate::engine::is_piece(*id)).collect();
+        let places = if whole.len() == ids.len() { IdSet::default() } else { self.pieces.iter().filter(|p| ids.contains(&p.1)).map(|p| p.0).collect() };
         Held { whole, places }
     }
     /// The shapes of these, each with its place.
-    pub fn among(&self, ids: &HashSet<u64>) -> impl Iterator<Item = (usize, &Item)> {
+    pub fn among(&self, ids: &IdSet) -> impl Iterator<Item = (usize, &Item)> {
         let held = self.held(ids);
         self.items.iter().enumerate().filter(move |(i, item)| held.has(*i, item))
     }
     pub fn bounds_of(&self, ids: &[u64]) -> Option<Rect> {
-        let set: HashSet<u64> = ids.iter().copied().collect();
+        let set: IdSet = ids.iter().copied().collect();
         let whole = set.iter().filter_map(|&id| self.places().around(id));
         let apart = if set.iter().any(|id| crate::engine::is_piece(*id)) { &self.pieces[..] } else { &[] };
         let pieces = apart.iter().filter(|p| set.contains(&p.1)).filter_map(|p| self.boxes.get(p.0 as usize).copied());
@@ -1364,7 +1365,7 @@ impl PcbNetColorRules {
     }
 
     /// Resolve only nets not yet present in `resolved`, inserting any resolved color into `out`.
-    pub fn resolve_missing(&self, names: &[String], resolved: &mut HashSet<u64>, out: &mut HashMap<u64, u32>) {
+    pub fn resolve_missing(&self, names: &[String], resolved: &mut IdSet, out: &mut IdMap<u64, u32>) {
         for name in names {
             if name.is_empty() {
                 continue;
@@ -1384,10 +1385,10 @@ impl PcbNetColorRules {
 /// 1. Explicit net override in `net_settings.net_colors[net]`,
 /// 2. Effective netclass `pcb_color` (by `netclass_assignments`, `netclass_patterns`, then `Default`),
 /// 3. Absent if uncolored (so copper keeps its layer color and ratsnest keeps its default color).
-pub fn pcb_net_colors(project_json: &str, net_names: &[String]) -> HashMap<u64, u32> {
+pub fn pcb_net_colors(project_json: &str, net_names: &[String]) -> IdMap<u64, u32> {
     let rules = PcbNetColorRules::parse(project_json);
-    let mut resolved = HashSet::new();
-    let mut out = HashMap::new();
+    let mut resolved = IdSet::default();
+    let mut out = IdMap::default();
     rules.resolve_missing(net_names, &mut resolved, &mut out);
     out
 }

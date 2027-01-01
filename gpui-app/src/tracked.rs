@@ -56,8 +56,8 @@ impl From<BTreeSet<u64>> for Tracked<BTreeSet<u64>> {
         Self::new(held)
     }
 }
-impl From<HashSet<u64>> for Tracked<HashSet<u64>> {
-    fn from(held: HashSet<u64>) -> Self {
+impl<H> From<HashSet<u64, H>> for Tracked<HashSet<u64, H>> {
+    fn from(held: HashSet<u64, H>) -> Self {
         Self::new(held)
     }
 }

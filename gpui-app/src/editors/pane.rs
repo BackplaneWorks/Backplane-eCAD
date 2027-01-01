@@ -2,6 +2,7 @@
 //! in Backplane. Keys, menus and IPC requests all end in the same methods here.
 use super::align::{self, AlignOp};
 use super::board_setup::{self, BoardSetup};
+use crate::id_hash::IdSet;
 use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
 use super::import_project::{self, ImportProject};
@@ -95,6 +96,9 @@ mod board_setup_window_tests;
 #[cfg(test)]
 #[path = "pane/rule_matches_window_tests.rs"]
 mod rule_matches_window_tests;
+#[cfg(test)]
+#[path = "pane/carry_window_tests.rs"]
+mod carry_window_tests;
 #[path = "pane/bulk.rs"]
 mod bulk;
 #[path = "pane/schematic_setup.rs"]
@@ -426,10 +430,22 @@ impl Bars {
 }
 
 /// What stands out: items by id, and nets by `canvas::net_key`.
-type Lit = (Tracked<HashSet<u64>>, Tracked<HashSet<u64>>);
+type Lit = (Tracked<IdSet>, Tracked<IdSet>);
 /// What was asked to stand out: nets by name, or items. It is the same before and after the names on a sheet are known.
 type LitFor = (std::collections::BTreeSet<String>, std::collections::BTreeSet<u64>);
 
+/// What a drag of many items shows of where the pointer is. With a grid a fast mouse tells of several moves that come to
+/// the same, and none of them but the first needs another picture.
+#[derive(Clone, Debug, PartialEq)]
+struct CarryLook {
+    offset: Option<XY>,
+    cursor: Option<XY>,
+    camera: (XY, f64),
+    snaps: Vec<snap_resolver::SnapGuide>,
+    lines: Vec<smart_guides::GuideLine>,
+    marks: Vec<XY>,
+    said: Option<String>,
+}
 /// A drag of many items on a board, as far as the panels depend on it.
 #[derive(Clone, Debug, PartialEq)]
 struct Carrying {
@@ -545,7 +561,7 @@ struct Sheet {
     /// Per-tool grid overrides (`common.Control.editGrids`).
     grid_overrides: bulk::GridOverrides,
     /// Cached `.kicad_pro` PCB net-color rules keyed by `(len, mtime)` and already-resolved net keys.
-    net_color_cache: Option<((u64, Option<std::time::SystemTime>), canvas::PcbNetColorRules, HashSet<u64>)>,
+    net_color_cache: Option<((u64, Option<std::time::SystemTime>), canvas::PcbNetColorRules, IdSet)>,
     /// True when `MarkersSet` installed custom canvas markers that ERC visibility toggles must not overwrite.
     custom_markers: bool,
     /// Last `(markers_gen, doc_handle, root_path, active_kicad, root_uuid, vis)` reflected in `scene.markers`.
@@ -1063,7 +1079,7 @@ fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, allowed: &mut d
     let [x, y, r, b] = area;
     let holds = |i: Option<Rect>| i.is_some_and(|i| if touching { i[0] <= r && i[2] >= x && i[1] <= b && i[3] >= y } else { i[0] >= x && i[1] >= y && i[2] <= r && i[3] <= b });
     let mut ids: Vec<u64> = boxes.into_iter().filter(|(id, [own, all])| holds(own.or(*all)) && allowed(*id)).map(|(id, _)| id).collect();
-    let id_set: HashSet<u64> = ids.iter().copied().collect();
+    let id_set: IdSet = ids.iter().copied().collect();
     let (pads, parts): (Vec<_>, Vec<_>) = parts.into_iter().partition(|p| is_pad(p.0));
     let texts: Vec<u64> = parts.into_iter().filter(|(id, (owner, [own, all]))| holds(own.or(*all)) && !id_set.contains(owner) && allowed(*id)).map(|(id, _)| id).collect();
     let (fields, texts): (Vec<u64>, Vec<u64>) = texts.into_iter().partition(|id| is_sheet_field(*id));
@@ -1181,7 +1197,7 @@ impl Sheet {
                 .map(|text| canvas::PcbNetColorRules::parse(&text))
                 .unwrap_or_default();
             self.scene.net_colors.clear();
-            self.net_color_cache = Some((stamp, rules, HashSet::new()));
+            self.net_color_cache = Some((stamp, rules, IdSet::default()));
         }
         if let Some((_, rules, resolved)) = self.net_color_cache.as_mut() {
             if rules.is_empty() {
@@ -1439,7 +1455,7 @@ impl Sheet {
         if ids.len() > 512 {
             return self.scene.bounds_of(ids);
         }
-        let ids: std::collections::HashSet<u64> = ids.iter().copied().filter(|&id| !self.zone(id)).collect();
+        let ids: IdSet = ids.iter().copied().filter(|&id| !self.zone(id)).collect();
         if ids.is_empty() {
             return None;
         }
@@ -1612,7 +1628,7 @@ impl Sheet {
     /// What stands out for `nets`. On a board a pad does so alone, not with its whole footprint.
     fn lit_by(&mut self, nets: &[String]) -> Result<Lit, String> {
         if self.scene.nets.is_empty() {
-            let mut ids = HashSet::new();
+            let mut ids = IdSet::default();
             for net in nets {
                 ids.extend(self.doc.net_items(net)?);
             }
@@ -2889,6 +2905,8 @@ pub struct KicadBloodPane {
     chosen: HashMap<EditorMode, (String, Arc<Vec<u64>>)>,
     /// A drag of many items as `sync` last left it, and when.
     carried_on: Option<(Carrying, Instant)>,
+    /// What it showed then, or at the last move since.
+    carried_look: Option<CarryLook>,
     /// The open files that someone else has changed.
     outside: HashMap<PathBuf, watch::Outside>,
     transactions: HashMap<u64, Transaction>,
@@ -3333,6 +3351,7 @@ impl KicadBloodPane {
             chosen: HashMap::new(),
             outside: HashMap::new(),
             carried_on: None,
+            carried_look: None,
             reworked: None,
             ipc,
             transactions: HashMap::new(),
@@ -5605,10 +5624,10 @@ impl KicadBloodPane {
     /// The same as `sync` while many items follow the pointer and nothing else is new: where they are, and what the
     /// pointer and agents have to know of it. False when there is more to do.
     fn sync_carry(&mut self) -> bool {
-        let Some(now) = self.carrying() else { return false };
-        if !self.carried_on.as_ref().is_some_and(|(was, at)| was.goes_on(&now, at.elapsed())) {
+        if !self.carries_on() {
             return false;
         }
+        self.carried_look = None;
         let _span = crate::profiler::scope("edit", "sync_carry");
         let mode = EditorMode::Pcb;
         let Some(sheet) = self.sheets.get_mut(&mode) else { return false };
@@ -5623,17 +5642,39 @@ impl KicadBloodPane {
         }
         let status = &mut self.ui.status_bar;
         status.cursor_mm = sheet.view.display_cursor().unwrap_or(status.cursor_mm);
+        self.carried_look = self.carry_look();
         true
+    }
+    /// Whether what was last shown for the drag holds but for where the items are.
+    fn carries_on(&self) -> bool {
+        self.carried_on.as_ref().is_some_and(|(was, at)| self.carrying().is_some_and(|now| was.goes_on(&now, at.elapsed())))
+    }
+    /// Whether that is on the canvas already, and where the items are too.
+    fn carry_stands(&self) -> bool {
+        self.carried_look.is_some() && self.carry_look() == self.carried_look && self.carries_on()
+    }
+    fn carry_look(&self) -> Option<CarryLook> {
+        let sheet = self.sheets.get(&EditorMode::Pcb)?;
+        Some(CarryLook {
+            offset: sheet.tools.gpu_carry_offset(),
+            cursor: sheet.view.display_cursor(),
+            camera: sheet.view.camera(),
+            snaps: self.active_snap_guides.clone(),
+            lines: self.active_smart_guides.clone(),
+            marks: self.active_smart_guide_refs.clone(),
+            said: self.message.clone(),
+        })
     }
 
     /// Bring the panels and the canvas in line with the document and the tools.
     fn sync(&mut self) {
         let _span = crate::profiler::scope("edit", "sync");
-        self.carried_on = None;
+        (self.carried_on, self.carried_look) = (None, None);
         self.sync_all();
         // Without the engine's turn not all of it was done.
         if !self.behind {
             self.carried_on = self.carrying().map(|c| (c, Instant::now()));
+            self.carried_look = self.carried_on.as_ref().and_then(|_| self.carry_look());
         }
     }
     fn sync_all(&mut self) {
@@ -11860,6 +11901,9 @@ impl KicadBloodPane {
             }
         }
         self.see_hover(raw, e.pressed_button.is_none());
+        if self.carry_stands() {
+            return;
+        }
         if !self.sync_carry() {
             self.sync();
         }
@@ -12581,7 +12625,7 @@ impl KicadBloodPane {
             }
             HighlightSet { ids, net: None } => {
                 let sheet = sheet!();
-                let ids: HashSet<u64> = sheet.resolve(ids)?.into_iter().collect();
+                let ids: IdSet = sheet.resolve(ids)?.into_iter().collect();
                 sheet.lit_later = None;
                 sheet.lit_for = (Default::default(), ids.iter().copied().collect());
                 sheet.light((ids.into(), Default::default()));

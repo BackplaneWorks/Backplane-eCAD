@@ -154,7 +154,7 @@ impl Doc {
     fn solid_pad(&self, i: usize, layer: &str) -> R<Vec<P>> {
         let scene = self.scene.as_ref().ok_or("No Blood scene available")?;
         let on = self.layers.iter().find(|l| l.name == layer).map(|l| l.id);
-        let pad = [self.pieces.of.get(i).copied().unwrap_or_default()].into();
+        let pad = [self.pieces.of.get(i).copied().unwrap_or_default()].into_iter().collect();
         let areas = covered_by(scene.among(&pad).filter(|(_, s)| Some(s.layer) == on).map(|(_, s)| (&s.shape, false)));
         Ok(match &areas[..] {
             [area] => area.first().map(|c| c.iter().map(|p| [p.x.into(), p.y.into()]).collect()).unwrap_or_default(),

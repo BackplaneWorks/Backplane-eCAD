@@ -4,6 +4,7 @@ use super::*;
 use super::cleanup::{Solid, meet};
 use crate::canvas::{REVIEW_LAYER, Rect, Review, ReviewCallout, ReviewNet};
 use crate::editors::schematic_review::SheetConnectivity;
+use crate::id_hash::IdMap;
 use crate::review_focus::{ReviewFocus, glob};
 use std::collections::HashSet;
 
@@ -445,7 +446,11 @@ fn arc_ends(center: XY, radius: f64, start: f64, sweep: f64) -> [XY; 2] {
 
 impl Copper {
     pub(super) fn new(item: &Item, owner: u32, kind: u32) -> Self {
-        Self { owner, node: owner, layer: item.layer, kind, shape: item.shape.clone(), area: item.bounds() }
+        Self::boxed(item, item.bounds(), owner, kind)
+    }
+    /// With `area` around it.
+    pub(super) fn boxed(item: &Item, area: Rect, owner: u32, kind: u32) -> Self {
+        Self { owner, node: owner, layer: item.layer, kind, shape: item.shape.clone(), area }
     }
     /// The same with what its footprint joins it to.
     pub(super) fn joined(mut self, jumpers: &Jumpers) -> Self {
@@ -546,32 +551,52 @@ fn crossings(v: &[XY], edges: impl Iterator<Item = usize>, [x, y]: XY) -> bool {
 pub(super) struct Rows {
     top: f64,
     step: f64,
-    edges: Vec<Vec<u32>>,
+    /// Where the edges of each row start in `edges`, and where those of the last one end.
+    starts: Vec<u32>,
+    edges: Vec<u32>,
 }
 impl Rows {
     fn new(v: &[XY], area: Rect) -> Self {
         let n = (v.len() / 8).clamp(1, 4096);
         let step = ((area[3] - area[1]) / n as f64).max(1e-6);
-        let mut edges = vec![vec![]; n];
         let row = |y: f64| (((y - area[1]) / step) as usize).min(n - 1);
+        let rows: Vec<u32> = v.iter().map(|p| row(p[1]) as u32).collect();
+        let reach = |i: usize| {
+            let (a, b) = (rows[i] as usize, rows[if i + 1 == rows.len() { 0 } else { i + 1 }] as usize);
+            a.min(b)..a.max(b) + 1
+        };
+        // How many each row has, then where each ends, and filled from there back to where it starts.
+        let mut starts = vec![0; n + 1];
         for i in 0..v.len() {
-            let (a, b) = (v[i][1], v[(i + 1) % v.len()][1]);
-            for r in &mut edges[row(a.min(b))..=row(a.max(b))] {
-                r.push(i as u32);
+            starts[reach(i)].iter_mut().for_each(|s| *s += 1);
+        }
+        let mut count = 0;
+        for s in &mut starts {
+            count += *s;
+            *s = count;
+        }
+        let mut edges = vec![0; count as usize];
+        for i in (0..v.len()).rev() {
+            for s in &mut starts[reach(i)] {
+                *s -= 1;
+                edges[*s as usize] = i as u32;
             }
         }
-        Self { top: area[1], step, edges }
+        Self { top: area[1], step, starts, edges }
     }
     fn row(&self, y: f64) -> usize {
-        (((y - self.top) / self.step).max(0.) as usize).min(self.edges.len() - 1)
+        (((y - self.top) / self.step).max(0.) as usize).min(self.starts.len() - 2)
+    }
+    fn rows(&self, first: usize, last: usize) -> impl Iterator<Item = usize> + '_ {
+        self.edges[self.starts[first] as usize..self.starts[last + 1] as usize].iter().map(|&i| i as usize)
     }
     /// The edges that may be between two heights.
     fn across(&self, top: f64, bottom: f64) -> impl Iterator<Item = usize> + '_ {
-        self.edges[self.row(top)..=self.row(bottom)].iter().flatten().map(|&i| i as usize)
+        self.rows(self.row(top), self.row(bottom))
     }
     fn inside(&self, v: &[XY], p: XY) -> bool {
         let row = self.row(p[1]);
-        crossings(v, self.edges[row].iter().map(|&i| i as usize), p)
+        crossings(v, self.rows(row, row), p)
     }
 }
 
@@ -598,7 +623,7 @@ fn unrouted(copper: &[Copper]) -> Vec<[XY; 2]> {
 pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
     // A pad or via is one conductor on all of its layers. Each contour of a pour is its own.
     let mut nodes: Vec<usize> = Vec::with_capacity(copper.len());
-    let mut first: HashMap<u32, usize> = HashMap::new();
+    let mut first: IdMap<u32, usize> = IdMap::default();
     for (i, c) in copper.iter().enumerate() {
         nodes.push(if c.kind == KB_ITEM_ZONE { i } else { *first.entry(c.node).or_insert(i) });
     }
@@ -617,7 +642,7 @@ pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
     // Small copper by place, so that only near things are compared.
     const CELL: f64 = 2.;
     let cell = |p: XY| [(p[0] / CELL).floor() as i64, (p[1] / CELL).floor() as i64];
-    let mut grid: HashMap<(i32, [i64; 2]), Vec<usize>> = HashMap::new();
+    let mut grid: IdMap<(i32, i64, i64), Vec<usize>> = IdMap::default();
     let mut pours: HashMap<i32, Vec<usize>> = HashMap::new();
     for (i, c) in copper.iter().enumerate() {
         if c.kind == KB_ITEM_ZONE {
@@ -627,10 +652,11 @@ pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
         let ([a, b], [r, d]) = (cell([c.area[0], c.area[1]]), cell([c.area[2], c.area[3]]));
         for x in a..=r {
             for y in b..=d {
-                grid.entry((c.layer, [x, y])).or_default().push(i);
+                grid.entry((c.layer, x, y)).or_default().push(i);
             }
         }
     }
+    let mut near: Vec<usize> = vec![];
     for (i, c) in copper.iter().enumerate().filter(|(_, c)| c.kind != KB_ITEM_ZONE) {
         let slack = match c.shape {
             Shape::Line(.., w) | Shape::Arc(.., w) => w * 0.5,
@@ -639,11 +665,11 @@ pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
             _ => 0.,
         };
         for p in c.ends() {
-            let mut near: Vec<usize> = vec![];
+            near.clear();
             let ([a, b], [r, d]) = (cell([p[0] - slack, p[1] - slack]), cell([p[0] + slack, p[1] + slack]));
             for x in a..=r {
                 for y in b..=d {
-                    near.extend(grid.get(&(c.layer, [x, y])).into_iter().flatten());
+                    near.extend(grid.get(&(c.layer, x, y)).into_iter().flatten());
                 }
             }
             for &j in near.iter().chain(pours.get(&c.layer).into_iter().flatten()) {
@@ -686,7 +712,7 @@ pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
         }
     }
     join_by_shape(copper, &nodes, &grid, &pours, &rows, &mut up, root);
-    let mut groups: HashMap<usize, (Vec<usize>, Vec<XY>)> = HashMap::new();
+    let mut groups: IdMap<usize, (Vec<usize>, Vec<XY>)> = IdMap::default();
     for (i, c) in copper.iter().enumerate().filter(|(_, c)| c.kind != KB_ITEM_ZONE) {
         let group = groups.entry(root(&mut up, nodes[i])).or_default();
         group.0.push(i);
@@ -698,7 +724,7 @@ pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
 /// `ItemsTouchOnLayer`: what is still apart may also touch elsewhere than at an end, as a track that
 /// crosses a corner of a pad, two pads that overlap, or two pours.
 fn join_by_shape(
-    copper: &[Copper], nodes: &[usize], grid: &HashMap<(i32, [i64; 2]), Vec<usize>>, pours: &HashMap<i32, Vec<usize>>,
+    copper: &[Copper], nodes: &[usize], grid: &IdMap<(i32, i64, i64), Vec<usize>>, pours: &HashMap<i32, Vec<usize>>,
     rows: &[Option<Rows>], up: &mut [usize], root: fn(&mut [usize], usize) -> usize,
 ) {
     let mut last = None;
