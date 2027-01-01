@@ -240,3 +240,181 @@ test "a symbol that KiCad writes and cannot read is refused in every format" {
         assert import_items(r).items[0].status == "LIS_SAVED"
     }
 }
+
+fn plain_symbols(names: [str], version: i64) -> str {
+    let out = "(kicad_symbol_lib (version $version) (generator \"x\")"
+    for n in names { out.push("\n\t(symbol \"$n\" (in_bom yes))") }
+    "$out\n)\n"
+}
+
+test "names that are one file on some systems are refused everywhere" {
+    // In the folder: R.kicad_sym with R and Beside, \u{c4}.kicad_sym.
+    let cases = [
+        // What is asked for, and what becomes of each.
+        ("r", "-"), ("R2", "+"), ("v|V", "--"), ("V|v", "--"), ("v|W", "++"), ("\u{c5}|\u{e5}", "--"), ("Caf\u{e9}|Cafe\u{301}", "--"), ("Cafe\u{301}|CAF\u{c9}", "--"),
+        ("A\u{308}", "-"), ("\u{e4}", "-"), ("\u{d6}|\u{f6}x", "++"), ("\u{dc}|\u{d6}", "++"), ("\u{b5}1|\u{3bc}1", "--"), ("a/b|a_b", "--"),
+        ("\u{e9}a\u{308}|e\u{301}\u{e4}", "--"), ("\u{ac01}|\u{1100}\u{1161}\u{11a8}", "--"), ("\u{304c}|\u{304b}\u{3099}", "--"), ("\u{1ec7}|\u{ea}\u{323}", "--"), ("\u{ac01}|\u{ac02}", "++"), ("r|V|v|New", "---+"), ("Beside", "="), ("R|r", "=-"),
+    ]
+    for folder in [true, false] {
+        for c in cases {
+            provide { std.sys.MemFs } {
+                let base = if folder { "/p/D.kicad_symdir" } else { "/p" }
+                std.sys.Fs.make_dir_all(base)?
+                let was = plain_symbols(["R", "Beside"], 20241209)
+                let file = if folder { "$base/R.kicad_sym" } else { "/p/D.kicad_sym" }
+                std.sys.write_text(file, if folder { was.clone() } else { plain_symbols(["R", "Beside", "\u{c4}"], 20241209) })?
+                if folder { std.sys.write_text("$base/\u{c4}.kicad_sym", plain_symbols(["\u{c4}"], 20241209))? }
+                assert add("symbol", "D", if folder { "D.kicad_symdir" } else { "D.kicad_sym" }).code == "LCS_OK"
+                let r = ask("symbol", "D")
+                for n in c.0.split("|") { r.names.push(n.clone()) }
+                r.source_text = plain_symbols(r.names, 20241209)
+                r.dry_run = true
+                let dry = import_items(r)
+                r.dry_run = false
+                let real = import_items(r)
+                assert real.error == "" && dry.items.len() == real.items.len() && real.items.len() == r.names.len()
+                let saved: Vec<str> = []
+                for i in 0..r.names.len() {
+                    let sign = c.1[i..i + 1]
+                    let want = if sign == "=" { "LIS_EXISTS" } else if sign == "-" && folder { "LIS_FAILED" } else { "LIS_SAVED" }
+                    if real.items[i].status != want { assert "$folder ${c.0}: $want" == "${real.items[i].status} ${real.items[i].message}" }
+                    assert dry.items[i].status == (if want == "LIS_SAVED" { "LIS_WOULD_SAVE" } else { want })
+                    if want == "LIS_SAVED" { saved.push(r.names[i].clone()) } else { assert !real.items[i].message.is_empty() && dry.items[i].message == real.items[i].message }
+                }
+                let all = load_symbols(if folder { base } else { file })?
+                assert all.len() == 3 + saved.len()
+                for n in saved { assert eeschema.symbol_format.find(all, n).is_some() }
+                if folder {
+                    assert std.sys.Fs.read_text(file)? == was
+                    assert files_in(base, "")?.len() == 2 + saved.len()
+                }
+            }
+        }
+    }
+}
+
+test "footprints that are one file on some systems are refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/v.pretty")?
+        std.sys.Fs.make_dir_all("/p/fd.pretty")?
+        for n in ["r", "S", "s", "T"] { std.sys.write_text("/p/v.pretty/$n.kicad_mod", "(footprint \"$n\" (version 20241229) (layer \"F.Cu\"))")? }
+        std.sys.write_text("/p/fd.pretty/R.kicad_mod", "(footprint \"R\" (version 20241229) (layer \"F.Cu\"))")?
+        assert add("footprint", "FD", "fd.pretty").code == "LCS_OK"
+        let r = ask("footprint", "FD")
+        r.source_path = "v.pretty"
+        r.overwrite = true
+        r.dry_run = true
+        assert states(import_items(r)) == "S:LIS_FAILED T:LIS_WOULD_SAVE r:LIS_FAILED s:LIS_FAILED "
+        r.dry_run = false
+        assert states(import_items(r)) == "S:LIS_FAILED T:LIS_SAVED r:LIS_FAILED s:LIS_FAILED "
+        assert files_in("/p/fd.pretty", "")? == ["R.kicad_mod", "T.kicad_mod"]
+        // Two names with one file that is there already.
+        let was = std.sys.Fs.read_text("/p/fd.pretty/T.kicad_mod")?
+        std.sys.Fs.rename("/p/fd.pretty/T.kicad_mod", "/p/fd.pretty/x_y.kicad_mod")?
+        r.names = ["S", "r"]
+        r.rename.insert("S", "x/y")
+        r.rename.insert("r", "x_y")
+        assert states(import_items(r)) == "x/y:LIS_FAILED x_y:LIS_FAILED " && std.sys.Fs.read_text("/p/fd.pretty/x_y.kicad_mod")? == was
+    }
+}
+
+test "two symbols that would get one name are both refused" {
+    for folder in [false, true] {
+        for overwrite in [false, true] {
+            for there in [false, true] {
+                for turned in [false, true] {
+                    provide { std.sys.MemFs } {
+                        let base = if folder { "/p/D.kicad_symdir" } else { "/p" }
+                        std.sys.Fs.make_dir_all(base)?
+                        let file = if folder { "$base/X:1.kicad_sym".replace(":", "{colon}") } else { "/p/D.kicad_sym" }
+                        let was = plain_symbols([if there { "X{colon}1" } else { "Y" }], 20241209)
+                        std.sys.write_text(file, was)?
+                        assert add("symbol", "D", if folder { "D.kicad_symdir" } else { "D.kicad_sym" }).code == "LCS_OK"
+                        let r = ask("symbol", "D")
+                        r.source_text = plain_symbols(["A", "B", "C"], 20241209)
+                        r.names = if turned { ["B", "A"] } else { ["A", "B"] }
+                        // The same only once they are made storable.
+                        r.rename.insert("A", "X:1")
+                        r.rename.insert("B", "X{colon}1")
+                        r.overwrite = overwrite
+                        for dry in [true, false] {
+                            r.dry_run = dry
+                            let out = import_items(r)
+                            assert states(out) == "X{colon}1:LIS_FAILED X{colon}1:LIS_FAILED " && out.items[0].message.contains("same request")
+                            assert std.sys.Fs.read_text(file)? == was
+                        }
+                        // One symbol asked for twice is no clash, and a dry run says so too.
+                        r.names = ["C", "C"]
+                        r.dry_run = true
+                        let first = import_items(r)
+                        r.dry_run = false
+                        let second = import_items(r)
+                        assert states(first).replace("WOULD_SAVE", "SAVED") == states(second) && second.items[0].status == "LIS_SAVED"
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a library folder is not made for nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/sym-lib-table", "(sym_lib_table\n\t(version 7)\n\t(lib (name \"D\") (type \"KiCad\") (uri \"/p/D.kicad_symdir\") (options \"\") (descr \"\"))\n)\n")?
+        let r = ask("symbol", "D")
+        r.source_text = "(kicad_symbol_lib (version 20261130) (generator \"x\") (symbol \"A\" (in_bom yes)) (symbol \"Bad\" (some_day yes)))"
+        r.dry_run = true
+        assert states(import_items(r)) == "A:LIS_WOULD_SAVE Bad:LIS_FAILED " && !std.sys.Fs.exists("/p/D.kicad_symdir")?
+        r.dry_run = false
+        r.names = ["Bad", "None"]
+        assert states(import_items(r)) == "Bad:LIS_FAILED None:LIS_NOT_FOUND " && !std.sys.Fs.exists("/p/D.kicad_symdir")?
+        r.names = ["A"]
+        assert states(import_items(r)) == "A:LIS_SAVED " && std.sys.Fs.exists("/p/D.kicad_symdir/A.kicad_sym")?
+    }
+}
+
+test "a symbol with words its own library's format lacks is not copied on as it is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert add("symbol", "D", "D.kicad_sym").code == "LCS_OK"
+        let was = plain_symbols(["A"], 20251024)
+        std.sys.write_text("/p/D.kicad_sym", was)?
+        let r = ask("symbol", "D")
+        r.source_text = "(kicad_symbol_lib (version 20251024) (generator \"x\") (symbol \"Round\" (symbol \"Round_0_1\" (ellipse (center 0 0) (major_radius 2) (minor_radius 1) (rotation_angle 0) (stroke (width 0) (type default)) (fill (type none))))))"
+        let out = import_items(r)
+        assert out.items[0].status == "LIS_FAILED" && out.items[0].message.contains("(ellipse)") && std.sys.Fs.read_text("/p/D.kicad_sym")? == was
+        // A newer spelling of what the format has becomes its own.
+        std.sys.write_text("/p/D.kicad_sym", plain_symbols(["A"], 20231120))?
+        r.source_text = "(kicad_symbol_lib (version 20231120) (generator \"x\") (symbol \"Hid\" (pin_names (hide yes))))"
+        assert states(import_items(r)) == "Hid:LIS_SAVED " && std.sys.Fs.read_text("/p/D.kicad_sym")?.contains("(pin_names hide)")
+    }
+}
+
+test "a derived symbol's pin maps come into a current library and not into an older one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert add("symbol", "D", "D.kicad_sym").code == "LCS_OK"
+        let maps = "(associated_footprints (footprint \"L:F\" (map \"m\"))) (pin_maps (pin_map \"m\" (entry \"1\" \"2\")))"
+        let r = ask("symbol", "D")
+        r.names = ["Kid"]
+        // No unit and no embedded_fonts in the parent; then empty lists in the child.
+        for two in [("", maps.clone()), (maps.clone(), "(associated_footprints) (pin_maps)")] {
+            r.source_text = "(kicad_symbol_lib (version 20261130) (generator \"x\") (symbol \"A\" (in_bom yes) ${two.0}) (symbol \"Kid\" (extends \"A\") ${two.1}))"
+            let old = plain_symbols(["Z"], 20251024)
+            std.sys.write_text("/p/D.kicad_sym", old)?
+            let no = import_items(r)
+            assert no.items[0].status == "LIS_FAILED" && no.items[0].message.contains("needs format 20260629") && std.sys.Fs.read_text("/p/D.kicad_sym")? == old
+            std.sys.write_text("/p/D.kicad_sym", plain_symbols(["Z"], 20261130))?
+            assert states(import_items(r)) == "Kid:LIS_SAVED "
+            let kid = load_symbols("/p/D.kicad_sym")?[1].body.clone()
+            assert kid.find("pin_maps").get()?.value("pin_map", 0) == "m" && kid.find("associated_footprints").get()?.value("footprint", 0) == "L:F"
+        }
+        // In a circle, or with a drawing of its own.
+        let was = std.sys.Fs.read_text("/p/D.kicad_sym")?
+        r.source_text = "(kicad_symbol_lib (version 20261130) (generator \"x\") (symbol \"A\" (extends \"B\")) (symbol \"B\" (extends \"A\")) (symbol \"R\") (symbol \"Kid\" (extends \"R\") (symbol \"Kid_1_1\")))"
+        r.names = ["A", "B", "Kid"]
+        r.overwrite = true
+        let out = import_items(r)
+        assert states(out) == "A:LIS_FAILED B:LIS_FAILED Kid:LIS_FAILED " && out.items[0].message.contains("derives from itself") && std.sys.Fs.read_text("/p/D.kicad_sym")? == was
+    }
+}
