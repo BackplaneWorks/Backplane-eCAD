@@ -28,7 +28,7 @@ struct EpcTerminal { mapped: bool = false, unwired: bool = false, number: str = 
 struct EpcPin { unit: u64, x: i64, y: i64, turn: i64, name: str, number: str, kind: str }
 
 /// A symbol as the library has it.
-struct EpcPart { fields: Vec<EpcField> = [], drawn: Vec<(u64, str)> = [], pins: Vec<EpcPin> = [], filters: Vec<str> = [] }
+struct EpcPart { fields: Vec<EpcField> = [], drawn: Vec<(u64, str)> = [], pins: Vec<EpcPin> = [] }
 
 /// All sheets at once: names of nets and the numbers of power symbols go through a project.
 struct EpcJob {
@@ -635,11 +635,6 @@ fn EpcPart.join_common(mut l: EpcPart) {
 fn EpcPart.text(l: EpcPart, name: str, power: bool, units: u64) -> str {
     let out = "(symbol ${quoted(name)}${if power { " (power global)" } else { "" }} (pin_numbers (hide yes)) (pin_names (hide yes))"
     for f in l.fields { out.push(" (property ${quoted(f.name)} ${quoted(f.text)} ${epc_at(f.look, true)}${if f.shown { "" } else { " (hide yes)" }} ${epc_effects(f.look)})") }
-    if !l.filters.is_empty() {
-        let all = ""
-        for f in l.filters { if !all.is_empty() { all.push(" ") }; all.push(f.replace(" ", "{space}")) }
-        out.push(" (property \"ki_fp_filters\" ${quoted(all)} (at 0 0 0) (hide yes) (effects (font (size 1.27 1.27))))")
-    }
     for unit in 0..units + 1 {
         let body = ""
         for (u, d) in l.drawn { if u == unit { body.push(" $d") } }

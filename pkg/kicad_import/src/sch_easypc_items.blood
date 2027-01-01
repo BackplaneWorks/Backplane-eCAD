@@ -155,8 +155,6 @@ struct Epc {
     within: Vec<(str, u64)> = []
     /// A board, with what only boards have.
     pcb: bool = false
-    /// An item of a library. There what has no owner goes by the version read last.
-    lone: bool = false
     top: EpcTop = EpcTop {}
 }
 
@@ -395,8 +393,6 @@ fn Epc.run(mut e: Epc) -> Vec<u64> fails { Broken } {
 
 // ---- versions
 
-fn Epc.ownerless(e: Epc) -> i64 { if e.lone { e.reading } else { e.version } }
-
 /// The version that says which fields object `k` has.
 fn Epc.format(e: Epc, k: u64) -> i64 fails { Broken } {
     let at = k
@@ -408,13 +404,13 @@ fn Epc.format(e: Epc, k: u64) -> i64 fails { Broken } {
         let above = if up == 0 { 0 } else { e.all[up].kin }
         match e.all[at].kin {
             EPC_ITEM => {
-                if up == 0 { return e.ownerless() }
+                if up == 0 { return e.version }
                 if above != EPC_ITEM && above != EPC_OWNED_POINT && above != EPC_OWNED_SHAPE { return e.reading }
                 if items > 1024 { fail e.wrong("Easy-PC ${e.all[at].class} at offset ${e.all[at].from} has a cyclic parent chain.") }
                 items += 1
             },
             EPC_LIST => {
-                if up == 0 { return e.ownerless() }
+                if up == 0 { return e.version }
                 if above != EPC_ITEM { return e.reading }
             },
             EPC_OWNED_SHAPE => { if above != EPC_ITEM { return 0 } },
@@ -424,7 +420,7 @@ fn Epc.format(e: Epc, k: u64) -> i64 fails { Broken } {
                 up = e.all[shape].parent
                 if up == 0 || e.all[up].kin != EPC_ITEM { return 0 }
             },
-            EPC_MEMBER => return if up == 0 { e.ownerless() } else { e.reading },
+            EPC_MEMBER => return if up == 0 { e.version } else { e.reading },
             _ => return e.reading,
         }
         at = up
@@ -1170,7 +1166,7 @@ fn Epc.other(mut e: Epc, k: u64) fails { Broken } {
             e.all[k].name = name
             let n = e.long()
             while n > 0 { let w = e.word()?; e.all[k].words.push(w); n -= 1 }
-            if e.format(k)? > 2003 { let library = e.word()?; e.all[k].more = library }
+            if e.format(k)? > 2003 { let _ = e.word()? }
         },
         "CGateMap" => {
             if v > 8999 { let pins = e.object()?; e.all[k].pads = pins; return }
@@ -1247,9 +1243,7 @@ fn Epc.scm_part(mut e: Epc, k: u64) fails { Broken } {
     let a = e.word()?
     let b = e.word()?
     // DesignSpark has the package first.
-    let turned = e.product == 0x943e3 || e.product == 0xcf153 || e.product == 0xe002e
-    e.all[k].words = [if turned { a.clone() } else { b.clone() }]
-    e.all[k].name = if turned { b } else { a }
+    e.all[k].name = if e.product == 0x943e3 || e.product == 0xcf153 || e.product == 0xe002e { b } else { a }
     let gates = e.object()?
     let start = e.word()?
     let about = e.word()?
@@ -1272,7 +1266,7 @@ fn Epc.pcb_part(mut e: Epc, k: u64) fails { Broken } {
     e.all[k].pads = maps
     let _ = e.word()?
     e.r.skip(4)
-    if e.all[k].format > 2003 { let library = e.word()?; e.all[k].more = library }
+    if e.all[k].format > 2003 { let _ = e.word()? }
     if e.all[k].format > 21999 { e.skip("o")? }
     e.all[k].format = EPC_NEWEST
 }
@@ -1358,16 +1352,6 @@ fn read_epc(move data: Vec<u8>, pcb: bool = false) -> Epc fails { Broken } {
     e.product = e.top.product
     if e.r.left() != 0 { fail broken("Easy-PC design ends at offset ${e.r.pos} of ${e.r.d.len()}.") }
     e
-}
-
-/// One item of a library, its first object, 0 when it has none. Nothing tells how much of the stream it should take.
-fn read_epc_item(move data: Vec<u8>, product: i64) -> (Epc, u64) fails { Broken } {
-    let e = Epc { r: EpcBytes { d: data }, pcb: true, lone: true, product }
-    e.all.push(EpcItem { class: "" })
-    e.load.push(("", 0, 0))
-    let first = e.object()?
-    e.ok()?
-    (e, first)
 }
 
 fn Epc.project_item(mut e: Epc, k: u64) fails { Broken } {

@@ -5,8 +5,8 @@ namespace kicad_import
 const EPC_FILE_KINDS: [str; 5] = ["PCB Design", "Schematic Design", "PCB Symbol Library", "Schematic Symbol Library", "Component Library"]
 const EPC_NO_FILE: str = "Not an Easy-PC / DesignSpark file: no compound file signature."
 
-/// The file, with the number, kind and name of what stands in its root, and in each folder by the folder's number.
-struct EpcBox { c: Compound, top: Vec<(u64, u64, Vec<u8>)> = [], inner: Map<u64, Vec<(u64, u64, Vec<u8>)>> }
+/// The file, with the number, kind and name of what stands in its root.
+struct EpcBox { c: Compound, top: Vec<(u64, u64, Vec<u8>)> = [] }
 
 fn epc_torn(what: str) -> Broken { broken("Easy-PC compound file is malformed: $what.") }
 
@@ -14,7 +14,7 @@ fn epc_open(move data: Vec<u8>) -> EpcBox fails { Broken } {
     if !is_compound(data) { fail broken(EPC_NO_FILE) }
     let sector: u64 = if little(data, 26, 2) == 3 { 512 } else { 4096 }
     if data.len() < sector * 3 { fail epc_torn("File corrupted") }
-    let box = EpcBox { c: Compound { data, fat: [], small_fat: [], small: [], sector, small_sector: 64, mini_start: NO_ENTRY, limit: 0, places: Map.new() }, inner: Map.new() }
+    let box = EpcBox { c: Compound { data, fat: [], small_fat: [], small: [], sector, small_sector: 64, mini_start: NO_ENTRY, limit: 0, places: Map.new() } }
     box.c.limit = little(box.c.data, 56, 4)
     let root = box.entry(0)?
     box.c.mini_start = little(box.c.data, root + 116, 4)
@@ -27,7 +27,6 @@ fn epc_open(move data: Vec<u8>) -> EpcBox fails { Broken } {
         let _ = (try folders.pop()).ok()
         // The names of a folder are a tree, gone through from left to right.
         let above: Vec<u64> = []
-        let here: Vec<(u64, u64, Vec<u8>)> = []
         let at = little(box.c.data, box.named(folder)? + 76, 4)
         while at != NO_ENTRY || !above.is_empty() {
             while at != NO_ENTRY {
@@ -40,11 +39,10 @@ fn epc_open(move data: Vec<u8>) -> EpcBox fails { Broken } {
             let _ = (try above.pop()).ok()
             let place = box.named(id)?
             let kind = little(box.c.data, place + 66, 1)
-            here.push((id, kind, box.c.data[place..place + little(box.c.data, place + 64, 2) - 2].to_vec()))
+            if folder == 0 { box.top.push((id, kind, box.c.data[place..place + little(box.c.data, place + 64, 2) - 2].to_vec())) }
             if kind == 1 || kind == 5 { folders.push(id) }
             at = little(box.c.data, place + 72, 4)
         }
-        if folder == 0 { box.top = here } else { box.inner.insert(folder, here) }
     }
     box
 }
@@ -74,11 +72,9 @@ fn EpcBox.find(b: EpcBox, name: str) -> Option<u64> {
     .None
 }
 
-fn EpcBox.read(b: EpcBox, k: u64) -> Vec<u8> fails { Broken } { b.stream(b.top[k].0, b.top[k].1)? }
-
-/// The bytes of entry `id`, which is of that kind.
-fn EpcBox.stream(b: EpcBox, id: u64, kind: u64) -> Vec<u8> fails { Broken } {
-    if kind != 2 { fail epc_torn("directory entry $id is not a stream") }
+fn EpcBox.read(b: EpcBox, k: u64) -> Vec<u8> fails { Broken } {
+    let id = b.top[k].0
+    if b.top[k].1 != 2 { fail epc_torn("directory entry $id is not a stream") }
     let at = b.entry(id)?
     let size = little(b.c.data, at + 120, if little(b.c.data, 26, 2) == 3 { 4 } else { 8 })
     if size > b.c.data.len() { fail epc_torn("stream $id is larger than the file") }

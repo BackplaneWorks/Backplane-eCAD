@@ -174,7 +174,7 @@ pub fn run_symbols(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, s
     if input.lower().ends_with(".lib") { return run_legacy(input, output)? }
     if altium_library(input, [".schlib", ".intlib"]) { return run_foreign_symbols(input, output)? }
     if eagle_library(input) { return run_foreign_symbols(input, output)? }
-    if pcad_library(input) || easypc_library(input, [".ssl", ".cml"]) { return run_foreign_symbols(input, output)? }
+    if pcad_library(input) { return run_foreign_symbols(input, output)? }
     if easyeda_symbols(input) || easyeda_archive(input, "SYMBOL") || easyeda_capitals(input) { return run_foreign_symbols(input, output)? }
     if !input.ends_with(".kicad_sym") {
         if !out_is_dir && no_symbols_in(input) { return 2 }
@@ -314,12 +314,6 @@ priv fn eagle_library(path: str) -> bool needs { std.sys.Fs } {
 
 /// Whether `path` is a text of P-CAD with no board in it, by whatever name.
 priv fn pcad_library(path: str) -> bool needs { std.sys.Fs } { !is_folder(path) && kicad_import.is_pcad_library(std.sys.Fs.read(path) catch { _ => return false }) }
-
-/// Whether `path` is a library of Easy-PC or DesignSpark by its ending, one of `ends`, and by what it says it is.
-priv fn easypc_library(path: str, ends: [str]) -> bool needs { std.sys.Fs } {
-    if !ends.any({ e => path.lower().ends_with(e) }) || is_folder(path) { return false }
-    kicad_import.is_easypc_library(std.sys.Fs.read(path) catch { _ => return false }, ends[0] == ".psl")
-}
 
 /// Whether `path` is a library of footprints from before KiCad 4, for which its ending is enough.
 priv fn legacy_footprints(path: str) -> bool needs { std.sys.Fs } {
@@ -474,7 +468,6 @@ priv fn foreign_symbols(move data: Vec<u8>, path: str, mut talk: kicad_import.Li
         return one_library(kicad_import.read_cadstar_parts(data, archive, beside, mut talk)?)
     }
     if kicad_import.is_pcad_library(data) { return one_library(kicad_import.read_pcad_symbols(path, data)?) }
-    if path.lower().ends_with(".ssl") || path.lower().ends_with(".cml") { return one_library(kicad_import.read_easypc_symbols(move data, path, mut talk)?) }
     if !altium_ending(path) {
         if easyeda_capitals(path) { return one_library([]) }
         let heard = kicad_import.EsHeard { zip: kicad_import.Zip.new(as_shown(path)) }
@@ -618,7 +611,6 @@ priv fn foreign_items(move data: Vec<u8>, path: str, mut pens: kicad_import.Pens
         kicad_import.read_easyeda_pro_footprints(path, move data, mut items, mut zip)?; return
     }
     if path.ends_with(".cpa") { for x in kicad_import.read_cadstar_footprints(data, path, pens.places)? { items.push(x.clone()) }; return }
-    if path.ends_with(".psl") { kicad_import.read_easypc_footprints(move data, path, mut items, pens)?; return }
     if path.ends_with(".mod") || path.ends_with(".emp") { for x in kicad_import.read_legacy_library(move data, path)? { items.push(x.clone()) }; return }
     let file = kicad_import.open_compound(move data)?
     if !path.ends_with(".intlib") { for x in kicad_import.read_altium_footprints(file, mut pens)? { items.push(x.clone()) }; return }
@@ -633,7 +625,7 @@ pub fn run_footprints(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs
     if !ours { say_looking(input, false) }
     if output.is_empty() && !ours { return needs_output() }
     if !ours && !(std.sys.Fs.exists(output) ?? false) && table_file(input) { no_library(); return 2 }
-    if altium_library(input, [".pcblib", ".intlib"]) || eagle_library(input) || easyeda_footprints(input) || easyeda_archive(input, "FOOTPRINT") || easyeda_capitals(input) || cadstar_library(input) || easypc_library(input, [".psl"]) || legacy_footprints(input) || !foreign_folder(input).is_empty() { return run_foreign_footprints(input, output)? }
+    if altium_library(input, [".pcblib", ".intlib"]) || eagle_library(input) || easyeda_footprints(input) || easyeda_archive(input, "FOOTPRINT") || easyeda_capitals(input) || cadstar_library(input) || legacy_footprints(input) || !foreign_folder(input).is_empty() { return run_foreign_footprints(input, output)? }
     let names: Vec<str> = []
     let drawing = input.lower().ends_with(".dra") && (std.sys.Fs.exists(input) ?? false)
     if !ours && !drawing && !(std.sys.Fs.exists(output) ?? false) && no_footprints_in(input, output) { return 2 }

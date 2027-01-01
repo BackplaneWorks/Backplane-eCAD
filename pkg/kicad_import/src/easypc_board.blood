@@ -477,8 +477,7 @@ fn Epc.pad_number(e: Epc, part: u64, number: i64) -> str {
 
 /// How far a text of KiCad's font reaches, along the middles of its strokes: left, right and bottom.
 fn EpcBoard.ink(mut o: EpcBoard, text: str, w: Words) -> (i64, i64, i64) {
-    // KiCad draws what stands for a letter, as {colon}, as that letter.
-    let l = kicad_plot.Label { text: eeschema.erc.unescape(epc_said(text)), at: pt(0, 0), w: w.wide, h: w.high, hjust: w.across, vjust: -1 }
+    let l = kicad_plot.Label { text: epc_said(text), at: pt(0, 0), w: w.wide, h: w.high, hjust: w.across, vjust: -1 }
     let (left, right, low, any): (i64, i64, i64, bool) = (0, 0, 0, false)
     for s in o.font.strokes(l, w.pen) { for p in [s.a, s.b] {
         if !any { left = p.x; right = p.x; low = p.y; any = true }

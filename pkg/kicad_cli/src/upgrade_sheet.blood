@@ -795,8 +795,7 @@ priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool, 
         }
         if fresh && fixed.is_empty() { out.push(x.clone()); continue }
         let name = x.arg(at)
-        // A filter without a word is still one.
-        if part && fresh && (name == "ki_keywords" && x.arg(at + 1).trim().is_empty() || name == "ki_fp_filters" && !x.arg(at + 1).is_empty() && x.arg(at + 1).trim().is_empty()) { continue }
+        if part && fresh && (name == "ki_keywords" || name == "ki_fp_filters") && x.arg(at + 1).trim().is_empty() { continue }
         let n: u64 = 0
         while !fresh && (seen.contains(name) || (!own.is_empty() && n == 0)) { n += 1; name = "${x.arg(at)}_$n" }
         if part && n > 9 { continue }

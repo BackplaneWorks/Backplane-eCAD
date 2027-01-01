@@ -421,7 +421,7 @@ class Archive:
     def w_CPcbComponent(self, o):
         self.versioned(o, o.version)
         self.text(o.package); self.text(o.footprint); self.obj(o.maps); self.text("pack"); self.junk(4)
-        if o.format > 2003: self.text("lib" if o.library is None else o.library)
+        if o.format > 2003: self.text("lib")
         if o.format > 21999: self.obj(None)
         o.format = 30001
 
@@ -430,7 +430,7 @@ class Archive:
     def w_CGate(self, o):
         self.itm(o); self.text(o.name); self.i32(len(o.pins))
         for p in o.pins: self.text(p)
-        if self.fmt(o) > 2003: self.text("lib" if o.library is None else o.library)
+        if self.fmt(o) > 2003: self.text("lib")
 
     def w_CGateMap(self, o):
         v = self.itm(o)
@@ -721,7 +721,7 @@ class Draw:
 # ---- the compound file
 
 def compound(streams):
-    """A compound file with the streams of `streams` in its root, by name or as pairs; a stream that is itself such a list is a folder."""
+    """A compound file with the streams of `streams` in its root."""
     def pad(b, n): return b + bytes(-len(b) % n)
     fat, sectors, small, mini = [], [], bytearray(), []
 
@@ -735,27 +735,14 @@ def compound(streams):
         return first if n else 0xFFFFFFFE
 
     rows = []
-
-    def put(inside):
-        """Gives every stream its place, and its row the next one beside it and the first one in it."""
-        beside = None
-        for name, data in sorted(inside.items() if isinstance(inside, dict) else inside, key=lambda x: (len(x[0]), x[0].upper())):
-            row = [name, 0xFFFFFFFE, 0, None, None, 2]
-            rows.append(row)
-            if beside: beside[3] = len(rows)
-            beside = row
-            if not isinstance(data, (bytes, bytearray)):
-                row[1:3], row[5] = [0, 0], 1
-                if data: row[4] = len(rows) + 1
-                put(data)
-            elif len(data) >= 4096: row[1:3] = chain(data), len(data)
-            else:
-                first = len(mini)
-                n = -(-len(data) // 64)
-                mini.extend([first + i + 1 for i in range(n - 1)] + ([0xFFFFFFFE] if n else []))
-                small.extend(pad(data, 64))
-                row[1:3] = first if n else 0xFFFFFFFE, len(data)
-    put(streams)
+    for name, data in sorted(streams.items(), key=lambda x: (len(x[0]), x[0].upper())):
+        if len(data) >= 4096: rows.append((name, chain(data), len(data)))
+        else:
+            first = len(mini)
+            n = -(-len(data) // 64)
+            mini.extend([first + i + 1 for i in range(n - 1)] + ([0xFFFFFFFE] if n else []))
+            small.extend(pad(data, 64))
+            rows.append((name, first if n else 0xFFFFFFFE, len(data)))
 
     def entry(name, kind, left, right, child, first, size):
         w = (name + "\0").encode("utf-16le")
@@ -764,8 +751,8 @@ def compound(streams):
     none = 0xFFFFFFFF
     root_first = chain(bytes(small))
     folder = entry("Root Entry", 5, none, none, 1 if rows else none, root_first, len(small))
-    for name, first, size, beside, within, kind in rows:
-        folder += entry(name, kind, none, beside or none, within or none, first, size)
+    for i, (name, first, size) in enumerate(rows):
+        folder += entry(name, 2, none, i + 2 if i + 1 < len(rows) else none, none, first, size)
     folder_first = chain(folder)
     mini_first = chain(b"".join(struct.pack("<I", x) for x in mini)) if mini else 0xFFFFFFFE
     mini_count = -(-len(mini) // 128)
