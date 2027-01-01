@@ -408,8 +408,9 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], i
         s.put(")")
     }
     if !z.rule {
-        if z.as_drawn && !z.rings.is_empty() { for k in list { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(z.rings[0], .None); s.put(")") } }
-        for k in layers.list() {
+        // Its fills are told for each layer it names, also one the board does not have.
+        if z.as_drawn && !z.rings.is_empty() { for k in z.layers.list() { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(z.rings[0], .None); s.put(")") } }
+        for k in z.layers.list() {
             if z.fill_at(k) is .Some(n) {
                 for r in z.inked { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(r, .None); s.put(")") }
                 if !z.inked.is_empty() { continue }
@@ -692,7 +693,7 @@ pub fn Board.text(b: Board, plot: str, kept: [Kept]) -> str {
     s.page(b)
     s.layers(b)
     s.put("(setup")
-    if !b.plies.is_empty() { s.plies(b) } else if !b.stack.is_empty() { s.stack(b) }
+    if !b.plies.is_empty() { s.plies(b) } else if b.stacked || !b.stack.is_empty() { s.stack(b) }
     s.put("(pad_to_mask_clearance ${mm(b.mask)})")
     if b.mask_least != 0 { s.put("(solder_mask_min_width ${mm(b.mask_least)})") }
     if b.paste != 0 { s.put("(pad_to_paste_clearance ${mm(b.paste)})") }

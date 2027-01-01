@@ -529,6 +529,8 @@ pub struct Board {
     pub file: str = ""
     /// Texts only know their own footprint, as in a library.
     pub boardless: bool = false
+    /// The name of the layer of the text that is asked for, when that layer lies past In30.
+    pub deep_layer: str = ""
     /// The name of its project, when its file does not say it.
     pub project_name: str = ""
     /// Read without a project, so its title block stands for what it says and no more.
@@ -659,6 +661,24 @@ priv fn past_30(src: str, nodes: [kicad_sexpr.Node]) -> str {
     ""
 }
 
+/// The name the list `node` of a board file gives its layer when that lies past In30, or "".
+pub fn deep_layer_of(src: str, nodes: [kicad_sexpr.Node], node: u64) -> str {
+    let at = kicad_sexpr.child(src, nodes, node, "layer") ?? return ""
+    if at + 2 >= nodes[at].after { return "" }
+    let name = kicad_sexpr.unquote(src[nodes[at + 2].start..nodes[at + 2].end].clone())
+    if !name.starts_with("In") || !name.ends_with(".Cu") || (std.num.parse_u64(name[2..name.len() - 3]) ?? 0) <= 30 { return "" }
+    // The board may call it something else.
+    let list = kicad_sexpr.child(src, nodes, 0, "layers") ?? return name
+    let j = list + 2
+    while j < nodes[list].after {
+        if nodes[j].list && j + 4 < nodes[j].after && kicad_sexpr.unquote(src[nodes[j + 2].start..nodes[j + 2].end].clone()) == name {
+            return kicad_sexpr.unquote(src[nodes[j + 4].start..nodes[j + 4].end].clone())
+        }
+        j = nodes[j].after
+    }
+    name
+}
+
 /// What is said of a board whose layer `name` lies past In30.
 pub fn too_many_layers(name: str) -> str { "board with the copper layer $name (KiCad boards have at most 32 copper layers)" }
 
@@ -671,6 +691,14 @@ test "a board with more than 32 copper layers is refused and not read without th
         let why = ""
         let _ = parse(text) catch { Bad { why: said } => { why = said; parse(plain)? } }
         assert why == too_many_layers("In31.Cu")
+    }
+    // A text there knows its layer by the board's name for it.
+    for (given, name) in [("", "In31.Cu"), (" \"Mine\"", "Mine")] {
+        let text = "(kicad_pcb (layers (0 \"F.Cu\" signal) (64 \"In31.Cu\" signal$given) (2 \"B.Cu\" signal)) (gr_text \"a\" (at 0 0) (layer \"In31.Cu\")) (gr_text \"b\" (at 0 0) (layer \"In30.Cu\")))"
+        let nodes = kicad_sexpr.parse(text) catch { _ => { assert false; return } }
+        let at = kicad_sexpr.child(text, nodes, 0, "gr_text") ?? 0
+        assert at > 0 && deep_layer_of(text, nodes, at) == name
+        assert deep_layer_of(text.replace("\"a\" (at 0 0) (layer \"In31.Cu\")", "\"a\" (at 0 0) (layer \"In30.Cu\")"), nodes, at).is_empty()
     }
     // Letters are drawn for such a board all the same: they don't depend on its layers.
     assert parse_variant(deep, "", true)?.copper == 3

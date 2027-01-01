@@ -88,6 +88,16 @@ def stacked(stream, chain):
     return struct.pack("<I", len(b)) + b + stream[4 + n:]
 
 
+def shortened(stream, layers, newer):
+    """Board6 whose list of layers ends after the first `layers`, with or without the ones of newer versions."""
+    n = struct.unpack_from("<I", stream)[0]
+    s = stream[4:4 + n].decode("latin1").rstrip("\0").replace(f"|LAYER{layers + 1}NAME=", f"|WAS{layers + 1}NAME=")
+    if not newer:
+        s = s.replace("|LAYERV7_0NAME=", "|WASV7_0NAME=")
+    b = s.encode("latin1") + b"\0"
+    return struct.pack("<I", len(b)) + b + stream[4 + n:]
+
+
 def placed(stream, part, back, turn):
     """Components6 with one part on a side and at an angle."""
     out, at, i = b"", 0, 0
@@ -103,8 +113,10 @@ def placed(stream, part, back, turn):
     return out
 
 
-def board(outline=None, cutouts=(), texts=(), part=None, chain=()):
+def board(outline=None, cutouts=(), texts=(), part=None, chain=(), cut=None):
     s = dict(BASE)
+    if cut:
+        s["Board6", "Data"] = shortened(s["Board6", "Data"], *cut)
     if chain:
         s["Board6", "Data"] = stacked(s["Board6", "Data"], chain)
     if outline:
@@ -155,11 +167,18 @@ def drawn():
     for face in FACES:
         yield f"font {face[:12]}", board(texts=[text(33, 3300, 3200, "Abc", kind=1, just=5, face=face)])
     yield "time", board(texts=[text(33, 3300, 3200, ".Print_Time", kind=0, just=5)])
-    for n in (2, 3, 4, 31, 32, 33, 34, 35, 40, 48):
+    for n in (2, 3, 4, 31, 32, 33, 34, 35, 40, 48, 49, 59, 60, 61, 62, 63, 64):
         yield f"{n} layers", board(chain=in_line(n), texts=[text(74, 3300, 3200, "T", kind=0)])
     for name, chain in {"top alone": [(1, 0)], "back inside": [(1, 32), (32, 2), (2, 0)], "out of 1": [(1, 200)], "out of 2": [(1, 2), (2, 200)],
                         "out of 3": [(1, 2), (2, 3), (3, 500)]}.items():
         yield name, board(chain=chain)
+    for n in (32, 34, 40, 48):
+        for layer in (2, 15, 31, 39):
+            for back in (False, True):
+                for part in (0xFFFF, 2):
+                    if n > 32 or layer < 39: yield f"{n} layers, text on {layer} {back} {part == 2}", board(chain=in_line(n), texts=[text(layer, 3300, 3200, ".Layer_Name", kind=1, just=5, part=part)], part=(2, back, 0.0))
+    for name, (layers, newer) in {"no layers": (0, False), "one layer": (1, False), "two layers": (2, False), "newer layers alone": (0, True)}.items():
+        yield name, board(texts=[text(33, 3300, 3200, "T", kind=0)], cut=(layers, newer))
 
 
 WORDS = [".Foo", "a .Foo_Bar b", ".Revision", ".Title", ".Comment3", ".Comment", ".Variant", ".KiCad_Version", ".Print_Date", ".Layer_Name", ".Designator",
@@ -170,8 +189,8 @@ FACES = ["No Such Font", "Noto Color Emoji", "Courier New", "Wingdings", "Times 
 
 
 def in_line(n):
-    """A stack of `n` layers: the top, layers between, planes when those run out, the bottom."""
-    way = [1, *[*range(2, 32), *range(39, 55)][:n - 2], 32]
+    """A stack of `n` layers: the top, layers between, planes when those run out, then any other, the bottom."""
+    way = [1, *[*range(2, 32), *range(39, 55), *range(33, 39), *range(55, 83)][:n - 2], 32]
     return list(zip(way, way[1:] + [0]))
 
 

@@ -74,6 +74,7 @@ const TOO_MANY_LAYERS: str = "The board has more than 64 copper layers, which Ki
 const DEEPEST: i64 = 62
 
 fn copper_of(n: i64) -> Vec<i64> {
+    if n < 1 { return [] }
     let out: Vec<i64> = [F_CU]
     for i in 1..n - 1 { out.push(2 * i + 2) }
     if n > 1 { out.push(B_CU) }

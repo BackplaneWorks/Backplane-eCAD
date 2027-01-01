@@ -421,9 +421,19 @@ fn same_settings(a: Pad, b: Pad, copper: i64) -> bool {
     true
 }
 
-fn same_zone(a: Zone, b: Zone) -> bool {
+/// Whether a zone of a part lies on the layers of the one in the library, of which only those count that the board has.
+/// Layers between are free to be more when the library's has the first of them.
+fn same_zone_layers(library: Layers, placed: Layers, copper: i64) -> bool {
+    let on = library.on(copper)
+    if !library.has(IN1_CU) { return on.same(placed) }
+    if !on.less(ANY_COPPER).same(placed.less(ANY_COPPER)) || on.has(F_CU) != placed.has(F_CU) || on.has(B_CU) != placed.has(B_CU) { return false }
+    !on.less(placed).list().any({ k => is_inner(k) })
+}
+
+/// `a` is the library's, `b` that of a part on a board with so much copper.
+fn same_zone(a: Zone, b: Zone, copper: i64) -> bool {
     if a.priority != b.priority || a.rule != b.rule || a.no_vias != b.no_vias || a.no_tracks != b.no_tracks || a.no_pour != b.no_pour || a.no_pads != b.no_pads || a.no_parts != b.no_parts { return false }
-    if !a.layers.same(b.layers) || a.join != b.join || a.clear != b.clear || a.gap != b.gap || a.spoke != b.spoke || a.thin != b.thin { return false }
+    if !same_zone_layers(a.layers, b.layers, copper) || a.join != b.join || a.clear != b.clear || a.gap != b.gap || a.spoke != b.spoke || a.thin != b.thin { return false }
     if a.name != b.name || a.islands != b.islands || a.least != b.least || a.hatch_least != b.hatch_least || a.ease != b.ease || a.ease_by != b.ease_by { return false }
     if a.hatched != b.hatched || a.hatch != b.hatch || a.hatch_gap != b.hatch_gap || a.hatch_turn != b.hatch_turn || a.rings.len() != b.rings.len() { return false }
     for i in 0..a.rings.len() { if a.rings[i].marked().len() != b.rings[i].marked().len() || !same_ring(a.rings[i], b.rings[i]) { return false } }
@@ -494,17 +504,17 @@ fn Flat.same(a: Flat, b: Flat, copper: i64) -> bool {
     // The settings a library replaces are compared with the library's footprint as it was turned before.
     let was = a.pads_in_turn(b.back, a.at, if a.back != b.back { -a.angle } else { a.angle })
     for i in 0..f.pads.len() { if was[i] != x[i] && !same_settings(f.pads[was[i]], g.pads[y[i]], copper) { return false } }
-    same_zones(f.zones, g.zones)
+    same_zones(f.zones, g.zones, copper)
 }
 
 /// Coincident keepouts can have different restrictions and arrive in any order.
 /// Find a one-to-one match. Rounding tolerance can give a zone several candidates,
 /// so a previously paired zone may need to move to another compatible slot.
-fn same_zones(left: [Zone], right: [Zone]) -> bool {
+fn same_zones(left: [Zone], right: [Zone], copper: i64) -> bool {
     let n = left.len()
     if n != right.len() { return false }
     let ordered = true
-    for i in 0..n { if !same_zone(left[i], right[i]) { ordered = false; break } }
+    for i in 0..n { if !same_zone(left[i], right[i], copper) { ordered = false; break } }
     if ordered { return true }
     let owner: Vec<u64> = []
     let slot: Vec<u64> = []
@@ -519,7 +529,7 @@ fn same_zones(left: [Zone], right: [Zone]) -> bool {
             let i = queue[next]
             next += 1
             for j in 0..n {
-                if parent[j] != n || !same_zone(left[i], right[j]) { continue }
+                if parent[j] != n || !same_zone(left[i], right[j], copper) { continue }
                 parent[j] = i
                 if owner[j] == n { free = j; break }
                 queue.push(owner[j])
@@ -542,13 +552,15 @@ test "Imported zones pair once each despite order and overlapping tolerances" {
     let b = a.clone()
     b.no_tracks = false
     b.no_vias = true
-    assert same_zones([a.clone(), b.clone()], [b.clone(), a.clone()])
-    assert !same_zones([a.clone(), a.clone()], [a.clone(), b.clone()])
+    assert same_zones([a.clone(), b.clone()], [b.clone(), a.clone()], 2)
+    assert !same_zones([a.clone(), a.clone()], [a.clone(), b.clone()], 2)
+    // On a board without copper none is the same, not even as itself.
+    assert !same_zones([a.clone()], [a.clone()], 0)
     let c = a.clone()
     c.rings[0].shift(pt(10, 0))
     let d = a.clone()
     d.rings[0].shift(pt(-10, 0))
-    assert same_zones([a.clone(), c.clone()], [a.clone(), d.clone()])
+    assert same_zones([a.clone(), c.clone()], [a.clone(), d.clone()], 2)
 }
 
 /// A name a file can have, and that no other has, however the letters are cased.

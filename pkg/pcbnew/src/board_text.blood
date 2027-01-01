@@ -180,7 +180,7 @@ priv fn title_field(key: str) -> bool {
 
 priv fn layer_text(b: Board, layers: u64) -> str {
     for l in 0..64 { if has(layers, l) { return if b.names[l].is_empty() { layer_name(l) } else { b.names[l].clone() } } }
-    ""
+    b.deep_layer.clone()
 }
 
 /// What a name stands for in a text of the board or of footprint `fp`. A value may hold names itself.

@@ -413,11 +413,6 @@ fn Words.box_turned(mut w: Words, from: f64) {
     w.at = plus(w.at, pt(nearest(gone.x - mid.x), nearest(gone.y - mid.y)))
 }
 
-/// Whether outline letters name a layer deeper than In30, whose name the board that draws them does not know. The library's copy of a part may be turned over.
-fn Board.too_deep(b: Board, w: Words, k: i64, in_part: bool) -> bool {
-    !w.face.is_empty() && w.face != "KiCad Font" && is_inner(k) && (k > DEEPEST || (in_part && b.copper > 32)) && w.text.contains("$${LAYER}")
-}
-
 fn Board.add_text(mut b: Board, mut f: Pens, t: TextRecord) needs { std.sys.Fs } fails { Broken } {
     let foot: Option<u64> = if t.component == NO_COMPONENT { .None } else { .Some(b.foot(t.component)?) }
     let layers = b.each_layer(t.layer)
@@ -444,7 +439,6 @@ fn Board.add_text(mut b: Board, mut f: Pens, t: TextRecord) needs { std.sys.Fs }
     for k in layers {
         let .Some(i) = foot else {
             let w = f.words(t, k, BOARD_WORDS, b.answers(special(t.text, BOARD_WORDS), .None, k), t.frame && !t.inverted, mut b.pro.text_variables)?
-            if b.too_deep(w, k, false) { fail broken("") }
             if w.boxed { w.box_turned(0.0) }
             b.words.push(w)
             continue
@@ -452,7 +446,6 @@ fn Board.add_text(mut b: Board, mut f: Pens, t: TextRecord) needs { std.sys.Fs }
         let field = t.designator || t.comment
         let known = b.answers(special(t.text, FOOT_WORDS), .Some(i), k)
         let w = f.words(t, k, FOOT_WORDS, known, t.frame && !t.inverted && !field, mut b.pro.text_variables)?
-        if b.too_deep(w, k, true) { fail broken("") }
         if w.boxed { w.box_turned(b.foots[i].angle) }
         w.free = true
         if t.designator { w.hidden = b.foots[i].reference.hidden; b.foots[i].reference = w }

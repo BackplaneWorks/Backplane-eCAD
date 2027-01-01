@@ -40,6 +40,8 @@ pub struct ProSettings {
 pub struct Board {
     layers: Map<u64, i64>, given: Map<str, str>, chosen: Set<str>, late: Vec<str>, known: Vec<Foot>, dru: str = "", tiers: Vec<Tier>, stack: Vec<u64>, copper: i64 = 2, enabled: Layers, names: Map<i64, str>, kinds: Map<i64, str>
     layer_names: Vec<(str, i64)>, spots: Map<i64, u64>
+    /// Whether the file tells of a stack, even one without copper.
+    stacked: bool = false
     origin: kicad_plot.P, thick: i64 = 0, outline: Ring, cutouts: Vec<Ring>, jogs: u64 = 0, jog_most: f64 = 0.0
     nets: Vec<str>, net_of: Vec<u64>, rules: Vec<Rule>, openings: Map<u64, Vec<Opening>>, models: Vec<Model>
     foots: Vec<Foot>, parts: u64 = 0, drawn: Vec<Drawn>, words: Vec<Words>, images: Vec<RefImage> = [], dimensions: Vec<Dimension>, vias: Vec<Via>, tracks: Vec<Track>, zones: Vec<Zone>
@@ -153,17 +155,23 @@ fn of_top(name: str) -> bool {
 fn Board.set_layers(mut b: Board, r: BoardRecord) fails { Broken } {
     b.origin = r.origin
     let id = A_TOP
-    while id != 0 && id < r.tiers.len() && b.stack.len() < 64 {
+    let met: Set<u64> = Set.new()
+    while id != 0 && id < r.tiers.len() {
+        // KiCad follows such a list for ever.
+        if !met.insert(id) { fail broken("The layers of this board's stack lead back to each other, so they have no end.") }
         b.stack.push(id)
         id = std.num.max(r.tiers[id - 1].next, 0).to_u64()
     }
     // KiCad adds an unused copper layer (and locked 0-thickness dielectric) before B.Cu when the count is odd.
-    if b.stack.is_empty() || b.stack.len() > 60 { fail broken("") }
-    let last = r.tiers[b.stack[b.stack.len() - 1] - 1].next
+    // KiCad has room for 64 copper layers and runs out of memory when there are more.
+    if b.stack.len() > 64 { fail broken("This board has ${b.stack.len()} copper layers. Only boards with up to 64 can be imported.") }
+    let last = if b.stack.is_empty() { 0i64 } else { r.tiers[b.stack[b.stack.len() - 1] - 1].next }
     let odd = b.stack.len() % 2 != 0
     if last != 0 && !odd { fail broken("Board6 stream, unexpected id while parsing last stackup layer") }
     b.copper = if odd { b.stack.len().to_i64() + 1 } else { b.stack.len().to_i64() }
     let kicad = copper_of(b.copper)
+    b.stacked = true
+    if b.copper == 0 { b.enabled = b.enabled.less(ANY_COPPER) }
     for k in kicad { b.enabled.put(k) }
     b.tiers = r.tiers.clone()
     if last != 0 {
@@ -517,4 +525,27 @@ test "Altium odd copper layer stacks add an unused copper layer and locked diele
     b3.set_layers(BoardRecord { origin: pt(0, 0), layers: 3, tiers: [t1b, t2, t3, t4], corners: [], lost: 0 })?
     assert b3.copper == 4 && b3.layer(1) == F_CU && b3.layer(2) == 4 && b3.layer(3) == B_CU
     assert b3.names.lookup(6) == .Some("[unused]") && b3.names.lookup(B_CU) == .Some("L3")
+}
+
+test "Altium stacks without an end or with too many copper layers are refused in words, empty ones have no copper" {
+    let plain = Tier { id: 1, name: "L", next: 0, prev: 0, copper: 18000, constant: 4.0, thick: 1000, material: "FR4", tangent: 0.02, used: true, kind: 0 }
+    let chain: Vec<Tier> = []
+    for i in 0..70u64 { let t = plain.clone(); t.id = i + 1; t.next = if i < 64 { i.to_i64() + 2 } else { 0 }; chain.push(t) }
+    let why = stack_refusal(chain)
+    assert why.contains("65 copper layers")
+    chain[63].next = 0
+    assert stack_refusal(chain).is_empty()
+    chain[1].next = 1
+    assert stack_refusal(chain).contains("no end")
+    let b = Board.new()
+    b.set_layers(BoardRecord { origin: pt(0, 0), layers: 0, tiers: [], corners: [], lost: 0 })?
+    let out = b.text("", [])
+    assert b.copper == 0 && !out.contains(".Cu\"") && out.contains("(stackup")
+}
+
+// What is said of a stack that is refused.
+priv fn stack_refusal(tiers: Vec<Tier>) -> str {
+    let b = Board.new()
+    b.set_layers(BoardRecord { origin: pt(0, 0), layers: 0, tiers: tiers.clone(), corners: [], lost: 0 }) catch { e => return e.what.clone() }
+    ""
 }

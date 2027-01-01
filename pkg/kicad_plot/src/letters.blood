@@ -79,6 +79,7 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
     if world is .Some(w) { tell_board(mut b, if asks.is_empty() { path } else { asks }, w) }
     let nodes = kicad_sexpr.parse(text) catch { _ => return .None }
     if hidden { for i in 0..b.items.len() { if b.items[i].kind is .Text | .Field { let sub = b.items[i].sub; b.texts[sub].visible = true } } }
+    let deep = text.contains("(layer \"In") || text.contains("(layer In")
     let ready = false
     let added: Vec<(u64, str, u64)> = []
     for i in 0..b.items.len() {
@@ -86,6 +87,7 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
         if node >= nodes.len() || !nodes[node].list { continue }
         // The words of a dimension stand in a text of its own.
         if b.items[i].kind == .Dimension { node = kicad_sexpr.child(text, nodes, node, "gr_text") ?? continue }
+        if deep { b.deep_layer = pcbnew.board.deep_layer_of(text, nodes, node) }
         // A text box breaks its lines with the currently resolved font. KiCad
         // invalidates saved polygons when those breaks change (GetRenderCache).
         let start = nodes[node].end - 1
