@@ -489,3 +489,86 @@ test "a derived symbol's pin maps come into a current library and not into an ol
         assert states(out) == "A:LIS_FAILED B:LIS_FAILED Kid:LIS_FAILED " && out.items[0].message.contains("derives from itself") && std.sys.Fs.read_text("/p/D.kicad_sym")? == was
     }
 }
+
+/// The path as a system has it that takes "r" for "R": that of a file there already, or its own.
+fn like_it(path: str) -> str needs { std.sys.Fs } {
+    let folder = std.path.parent(path) ?? "/"
+    let leaf = (std.path.file_name(path) ?? "").lower()
+    for e in std.sys.Fs.list(folder) catch { _ => [] } { if e.name.lower() == leaf { return "$folder/${e.name}" } }
+    path.clone()
+}
+
+/// Files whose names are found in upper and lower case alike, as on Windows and the Mac.
+layer AnyCase: std.sys.Fs needs { std.sys.Fs } {
+    fn exists(p: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(like_it(p))? }
+    fn read_text(p: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(like_it(p))? }
+    fn open(p: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(like_it(p), how)? }
+    fn remove(p: str) fails { std.sys.IoError } { std.sys.Fs.remove(like_it(p))? }
+    fn rename(a: str, b: str) fails { std.sys.IoError } { std.sys.Fs.rename(like_it(a), like_it(b))? }
+    ..
+}
+
+/// A disk on which closing fails once the file `at` is made and has nothing in it.
+layer BadClose(move at: str): std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        if (std.sys.Fs.read_text(at) catch { _ => "-" }).is_empty() { fail std.sys.io_of(5, at) }
+    }
+    ..
+}
+
+fn footprint_text(n: str) -> str { "(footprint \"$n\" (version 20241229) (layer \"F.Cu\"))" }
+
+test "a footprint is deleted under its own name only" {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p/fd.pretty")?
+        for n in ["R", "K"] { std.sys.write_text("/p/fd.pretty/$n.kicad_mod", footprint_text(n))? }
+        assert add("footprint", "FD", "fd.pretty").code == "LCS_OK"
+        provide { AnyCase() } {
+            assert std.sys.Fs.exists("/p/fd.pretty/r.kicad_mod")?
+            let r = ask("footprint", "FD")
+            r.names = ["r", "K", "K"]
+            assert states(delete_items(r)) == "r:LIS_NOT_FOUND K:LIS_DELETED K:LIS_NOT_FOUND "
+            assert files_in("/p/fd.pretty", "")? == ["R.kicad_mod"]
+            r.names = ["R"]
+            assert states(delete_items(r)) == "R:LIS_DELETED " && files_in("/p/fd.pretty", "")?.is_empty()
+        }
+    }
+}
+
+test "footprints are deleted all or none, and a link is not followed" {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p/fd.pretty")?
+        std.sys.write_text("/p/shared.kicad_mod", footprint_text("A"))?
+        std.sys.Fs.symlink("/p/shared.kicad_mod", "/p/fd.pretty/A.kicad_mod")?
+        for n in ["B", "C"] { std.sys.write_text("/p/fd.pretty/$n.kicad_mod", footprint_text(n))? }
+        assert add("footprint", "FD", "fd.pretty").code == "LCS_OK"
+        let r = ask("footprint", "FD")
+        r.names = ["A", "B"]
+        // In the way of the spare of B, after A went.
+        std.sys.Fs.make_dir_all("/p/fd.pretty/B.kicad_mod.0-0.old/x")?
+        let out = delete_items(r)
+        assert out.items.is_empty() && out.error.contains("the library is as it was")
+        assert std.sys.Fs.read_link("/p/fd.pretty/A.kicad_mod")? == "/p/shared.kicad_mod" && std.sys.Fs.read_text("/p/fd.pretty/B.kicad_mod")? == footprint_text("B")
+        std.sys.Fs.remove_tree("/p/fd.pretty/B.kicad_mod.0-0.old")?
+        assert states(delete_items(r)) == "A:LIS_DELETED B:LIS_DELETED "
+        assert files_in("/p/fd.pretty", "")? == ["C.kicad_mod"] && std.sys.Fs.read_text("/p/shared.kicad_mod")? == footprint_text("A")
+    }
+}
+
+test "what stood in the place of a new file comes back with a failure, and a file made halfway goes" {
+    for c in [("", false), (" \n", false), ("-", true)] {
+        provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+            std.sys.Fs.make_dir_all("/p/L")?
+            if c.0 != "-" { std.sys.write_text("/p/L/A", c.0)? }
+            // The second cannot be put in place.
+            std.sys.write_text("/p/L/B", "other")?
+            let was = held_in("/p/L")?
+            let all = [Change { file: "/p/L/A", text: "new", fresh: true }, Change { file: "/p/L/B", text: "new", fresh: true }]
+            let why = if c.1 {
+                provide { BadClose("/p/L/A") } { try { change_all([Change { file: "/p/L/A", text: "new", fresh: true }])?; "" } catch { Trouble.Because { why } => why.clone() } }
+            } else { try { change_all(all)?; "" } catch { Trouble.Because { why } => why.clone() } }
+            assert why.contains("the library is as it was") && held_in("/p/L")? == was
+        }
+    }
+}

@@ -198,6 +198,10 @@ pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8], config: Optio
 
     let file_path = "$lib_dir/$entry_name.kicad_mod"
     let exists = std.sys.Fs.exists(file_path) ?? false
+    // Some systems open "R" when asked for "r", too. What is there under its own name only is not the one to replace.
+    if exists && !(std.sys.Fs.list(lib_dir) catch { _ => [] }).any({ f => f.name == "$entry_name.kicad_mod" }) {
+        return refuse(BAD, "'$entry_name.kicad_mod' is another file's name on this system; nothing was saved")
+    }
     if exists && !overwrite {
         let o = std.bytes.Bytes.new()
         put_bool(mut o, 1, false)

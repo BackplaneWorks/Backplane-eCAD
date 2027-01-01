@@ -92,7 +92,8 @@ fn change_all(all: [Change]) needs { std.sys.Fs, std.tasks.Tasks } fails { Troub
     let tag = "$pid-$nonce"
     let moves: Vec<Move> = []
     for c in all {
-        let to = std.sys.Fs.resolve(c.file) catch { std.sys.IoError { .. } => c.file.clone() }
+        // A link keeps its place when its file changes. To delete one is not to delete that file.
+        let to = if c.text.is_empty() { c.file.clone() } else { std.sys.Fs.resolve(c.file) catch { std.sys.IoError { .. } => c.file.clone() } }
         moves.push(Move { part: "$to.$tag.part", spare: "$to.$tag.old", to })
     }
     let made: u64 = 0
@@ -152,21 +153,32 @@ fn put_in_place(c: Change, mut m: Move) needs { std.sys.Fs } fails { Trouble } {
     }
     if c.fresh {
         // Takes the name, if nobody else has it by now. An empty file counts as none.
-        let taken = try { write_new(m.to, "")?; false } catch { std.sys.IoError { kind, .. } => {
-            if kind != std.sys.IoKind.Exists { fail because("cannot write '${c.file}'") }
+        let taken = try {
+            let f = std.sys.Fs.open(m.to, std.sys.OpenHow.CreateNew)?
+            // From here on it is there because of this change.
+            m.done = true
+            std.sys.Fs.close(move f)?
+            false
+        } catch { std.sys.IoError { kind, .. } => {
+            if m.done || kind != std.sys.IoKind.Exists { fail because("cannot write '${c.file}'") }
             true
         } }
-        if taken && !blank(m.to)? { fail because("'${c.file}' is another file's name on this system") }
-        m.done = !taken
-        if taken { write_new(m.spare, "") catch { std.sys.IoError { .. } => { fail because("cannot write '${c.file}'") } }; m.kept = true }
+        if taken {
+            let old = read_file(m.to)?
+            if !old.trim().is_empty() { fail because("'${c.file}' is another file's name on this system") }
+            keep_spare(c, old, mut m)?
+        }
     } else if exists(m.to) {
         // The old file is there under its name until the new one is.
-        let old = read_file(m.to)?
-        write_new(m.spare, old) catch { std.sys.IoError { kind, .. } => { if kind != std.sys.IoKind.Exists { forget(m.spare) }; fail because("cannot write '${c.file}'") } }
-        m.kept = true
+        keep_spare(c, read_file(m.to)?, mut m)?
     }
     std.sys.Fs.rename(m.part, m.to) catch { std.sys.IoError { .. } => { fail because("cannot write '${c.file}'") } }
     m.done = true
+}
+
+fn keep_spare(c: Change, old: str, mut m: Move) needs { std.sys.Fs } fails { Trouble } {
+    write_new(m.spare, old) catch { std.sys.IoError { kind, .. } => { if kind != std.sys.IoKind.Exists { forget(m.spare) }; fail because("cannot write '${c.file}'") } }
+    m.kept = true
 }
 
 /// Undoes what there is of a change. False when the file cannot be had back.
@@ -379,8 +391,6 @@ fn bare_sheet(move file: str, version: i64) -> Sheet fails { Trouble } {
     out.fresh = true
     out
 }
-
-fn blank(path: str) -> bool needs { std.sys.Fs } fails { Trouble } { read_file(path)?.trim().is_empty() }
 
 /// The files of the library at `path`, in the order `load_symbols` reads them.
 fn sheets(path: str) -> Vec<Sheet> needs { std.sys.Fs } fails { Trouble } {
@@ -912,13 +922,16 @@ pub fn delete_from(r: ItemsRequest, to: Row) -> ItemsReply needs { std.sys.Fs, s
         let out = ItemsReply { library_path: to.path.clone() }
         let symbols = if r.kind == "symbol" { load_symbols(to.path)? } else { [] }
         let gone: Vec<str> = []
+        // The files by their own names: some systems open "R" when asked for "r", too, or for another spelling of the same letters.
+        let present = if r.kind == "footprint" && exists(to.path) { files_in(to.path, ".kicad_mod")? } else { [] }
+        let made: Vec<Change> = []
         for n in r.names {
             let row = ItemResult { library: r.library.clone(), name: n.clone(), status: "LIS_DELETED" }
             if r.kind == "footprint" {
-                let f = kicad_sexpr.join_file(to.path, "${kicad_sexpr.item_file_name(n)}.kicad_mod")
-                if exists(f) {
-                    std.sys.Fs.remove(f) catch { std.sys.IoError { .. } => { row.status = "LIS_FAILED"; row.message = "cannot delete '$f'" } }
-                } else { row.status = "LIS_NOT_FOUND" }
+                let leaf = "${kicad_sexpr.item_file_name(n)}.kicad_mod"
+                let file = kicad_sexpr.join_file(to.path, leaf)
+                if !has(present, leaf) || made.any({ m => m.file == file }) { row.status = "LIS_NOT_FOUND" }
+                else { made.push(Change { file, text: "", fresh: false }) }
             } else if eeschema.symbol_format.find(symbols, n).is_none() {
                 // A name asked for twice, or taken along with its parent, is already done.
                 if !has(gone, n) { row.status = "LIS_NOT_FOUND" }
@@ -933,6 +946,7 @@ pub fn delete_from(r: ItemsRequest, to: Row) -> ItemsReply needs { std.sys.Fs, s
             }
             out.items.push(move row)
         }
+        change_all(made)?
         if !gone.is_empty() {
             let files = sheets(to.path)?
             for i in 0..files.len() { for p in files[i].symbols.clone() { if has(gone, p.name) && !has(files[i].gone, p.name) { files[i].gone.push(p.name.clone()) } } }
