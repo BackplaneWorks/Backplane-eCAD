@@ -196,6 +196,7 @@ pub(super) fn common(all: impl Iterator<Item = Result<Properties, String>>) -> R
 /// The fields of all that is chosen, and whether a net in them is still to be looked up. A field that someone
 /// gave a symbol can be called `Net` too, and is none.
 pub(super) fn fields_typed(sheet: &mut Sheet) -> Result<(TypedProperties, bool), String> {
+    let _span = crate::profiler::scope("edit", "fields_typed");
     let Sheet { doc, tools, .. } = sheet;
     let known = tools.selection.is_empty() || doc.nets_wanted().is_none();
     let mut later = false;

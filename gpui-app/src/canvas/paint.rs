@@ -619,6 +619,8 @@ fn ensure_selection_cache(
         .as_ref()
         .is_some_and(|c| c.matches(scene, sel_fp, hl_fp, lit_nets_fp, t, frame, light));
     if !hit {
+        let mut span = crate::profiler::scope("paint", "sel_cache_build");
+        span.arg("selected", scene.selected.len());
         let transform = Transform {
             scale: t.scale,
             offset: [t.offset[0] - x, t.offset[1] - y],
@@ -666,6 +668,8 @@ fn ensure_selection_cache(
     if scene.carry_offset.is_some() {
         let cache = slot.as_mut().unwrap();
         if cache.carry_batch.is_none() {
+            let mut span = crate::profiler::scope("paint", "carry_cache_build");
+            span.arg("selected", scene.selected.len());
             let clip = if cache.margin.is_infinite() {
                 [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY]
             } else {
@@ -704,6 +708,7 @@ fn paint_selection_and_carry(
     }
     let slot = view.selection.borrow();
     let cache = slot.as_ref().unwrap();
+    let mut span = crate::profiler::scope("paint", "sel_paint");
     let z = t.scale / cache.transform.scale;
     let delta = std::array::from_fn(|i| t.offset[i] - cache.transform.offset[i] * z);
     let d = screen(delta);
@@ -713,7 +718,12 @@ fn paint_selection_and_carry(
     for (path, color) in &cache.sel_batch.paths {
         w.paint_path_zoomed(path, d, zf, rgba(*color));
     }
+    span.arg("calls", paths);
+    span.arg("verts", verts);
+    drop(span);
     if let (Some(carry_mm), Some(carry_batch)) = (scene.carry_offset, &cache.carry_batch) {
+        let mut span = crate::profiler::scope("paint", "carry_paint");
+        span.arg("calls", carry_batch.paths.len());
         let sx = if t.flipped { -t.scale } else { t.scale };
         let carry_delta = [delta[0] + carry_mm[0] * sx, delta[1] + carry_mm[1] * t.scale];
         let cd = screen(carry_delta);
@@ -896,6 +906,8 @@ impl Batch {
 }
 
 fn chunk(scene: &Scene, t: Transform, size: XY, margin: f64, range: std::ops::Range<usize>) -> Batch {
+    let mut span = crate::profiler::scope("paint", "mesh_chunk");
+    span.arg("items", range.len());
     let (start, end) = (range.start, range.end);
     let mut paths = Batch::default();
     let clip = if margin.is_infinite() {
@@ -1146,6 +1158,7 @@ fn ensure_mesh(
     scene: &Scene,
     frame: Rect,
 ) {
+    let _span = crate::profiler::scope("paint", "ensure_mesh");
     let t = view.transform();
     let [x, y, width, height] = frame;
     let mut slot = slot.borrow_mut();
@@ -1169,6 +1182,8 @@ fn ensure_mesh(
         false
     });
     if !usable {
+        let mut span = crate::profiler::scope("paint", "mesh_build");
+        span.arg("items", scene.items.len());
         let mut transform = Transform {
             scale: t.scale,
             offset: [t.offset[0] - x, t.offset[1] - y],
@@ -1314,6 +1329,8 @@ static PROFILE_GPU: std::sync::LazyLock<bool> =
 pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scene, frame: Rect, background: u32, light: bool) {
     let start = std::time::Instant::now();
     let prof = *PROFILE_GPU;
+    let mut frame_span = crate::profiler::scope("paint", "paint_frame");
+    let span = crate::profiler::scope("paint", "grid");
     let mut batch = Batch::default();
     if scene.veiled & super::class::GRID == 0 {
         batch.grid(view, frame, light, scene.grid_colors);
@@ -1327,6 +1344,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     let grid_verts = if prof { batch.vertices() } else { 0 };
     batch.paint(w, [0.; 2]);
     batch.clear_paths();
+    drop(span);
     let t_grid = std::time::Instant::now();
     for picture in scene.prints() { picture.paint(w, t, frame); }
     super::pictures::forget(w, &view.prints, &[&scene.logos, &scene.pictures]);
@@ -1346,6 +1364,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     };
     ensure_mesh(Some(cx.background_executor()), view, &view.cache, scene, frame);
     let t_ensure = std::time::Instant::now();
+    let mut span = crate::profiler::scope("paint", "mesh_paint");
     let mut slot = view.cache.borrow_mut();
     let cache = slot.as_mut().unwrap();
     cache.send(w);
@@ -1375,6 +1394,9 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         }
         cache.mesh.paint(w, t, background, light);
     }
+    span.arg("calls", mesh_paths);
+    span.arg("verts", mesh_verts);
+    drop(span);
     let t_mesh = std::time::Instant::now();
     let mut complete = cache.stream.is_none() && cache.previous.is_none() && !cache.failed;
     let streaming = cache.stream.is_some();
@@ -1402,6 +1424,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     let label_verts = paint_net_labels(w, view, scene, t, frame, light);
     let t_labels = std::time::Instant::now();
     let (sel_paths, sel_verts) = paint_selection_and_carry(w, view, scene, t, frame, light);
+    let mut span = crate::profiler::scope("paint", "overlays");
     overlays_inner(&mut batch, scene, t, frame, false, light, false);
     let t_overlays = std::time::Instant::now();
     // KiCad marks the origins with a cross in a circle, one of them slanted. None at the page's corner.
@@ -1441,12 +1464,23 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     let over_paths = batch.paths.len();
     let over_verts = if prof { batch.vertices() } else { 0 };
     batch.paint(w, [0.; 2]);
+    span.arg("calls", over_paths);
+    drop(span);
     let submitted = std::time::Instant::now();
+    let (draws, verts) = ((mesh_paths + sel_paths + over_paths) as u64, (mesh_verts + label_verts + sel_verts) as u64);
+    if crate::profiler::active() {
+        let labels = view.labels.borrow().as_ref().map_or(0, |c| c.batch.paths.len());
+        crate::profiler::counter("paint", "paint_path_zoomed_calls", (mesh_paths + sel_paths + labels) as f64);
+        frame_span.arg("items", scene.items.len());
+        frame_span.arg("draws", draws as usize);
+        frame_span.arg("verts", verts as usize);
+    }
+    drop(frame_span);
     {
         use std::sync::atomic::Ordering::Relaxed;
         LIVE_ITEMS.store(scene.items.len() as u64, Relaxed);
-        LIVE_DRAWS.store((mesh_paths + sel_paths + over_paths) as u64, Relaxed);
-        LIVE_VERTS.store((mesh_verts + label_verts + sel_verts) as u64, Relaxed);
+        LIVE_DRAWS.store(draws, Relaxed);
+        LIVE_VERTS.store(verts, Relaxed);
         LIVE_PAINT_US.store((submitted - start).as_micros() as u64, Relaxed);
         LIVE_FRAMES.fetch_add(1, Relaxed);
     }
@@ -1464,7 +1498,9 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         ..last
     });
     let stats = std::rc::Rc::downgrade(&view.stats);
+    let (items, selected) = (scene.items.len() as u64, scene.selected.len() as u64);
     w.after_present(move |_, _| {
+        crate::profiler::record_frame_stats(draws, verts, items, selected, 0, (submitted - start).as_micros() as u64, submitted.elapsed().as_micros() as u64);
         if let Some(stats) = stats.upgrade() {
             let presented = std::time::Instant::now();
             LIVE_PRESENT_US.store(presented.saturating_duration_since(submitted).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2171,9 +2207,11 @@ fn paint_net_labels(
         view.labels.borrow_mut().take();
         return 0;
     }
+    let mut span = crate::profiler::scope("paint", "labels");
     let [x, y, width, height] = frame;
     let mut slot = view.labels.borrow_mut();
     if !slot.as_ref().is_some_and(|c| c.matches(scene, t, frame, light)) {
+        let _span = crate::profiler::scope("paint", "label_cache_build");
         let margin = 256.0;
         let transform = Transform {
             scale: t.scale,
@@ -2213,6 +2251,7 @@ fn paint_net_labels(
     for (path, color) in &cache.batch.paths {
         w.paint_path_zoomed(path, d, zf, rgba(*color));
     }
+    span.arg("calls", cache.batch.paths.len());
     cache.batch.vertices()
 }
 

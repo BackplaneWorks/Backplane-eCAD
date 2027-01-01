@@ -675,6 +675,7 @@ impl Doc {
         Ok(text)
     }
     fn refresh(&mut self) -> R<()> {
+        let _span = crate::profiler::scope("engine", "scene_extract");
         let mut profile = Profile::start();
         let h = self.h;
         let a = api();

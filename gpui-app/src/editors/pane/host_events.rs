@@ -10,6 +10,7 @@ const LAST_WORDS: Duration = Duration::from_millis(60);
 impl KicadBloodPane {
     /// Called for each picture, after it is on the screen.
     pub(super) fn tell_host(&mut self, window: &Window, cx: &App) {
+        let _span = crate::profiler::scope("edit", "tell_host");
         self.events.keyboard(self.typed_in(window, cx));
         let canvas = self.canvas_frame.get().map_or([0; 2], |[x, y, r, b]| [(r - x).round() as i64, (b - y).round() as i64]);
         self.events.drawn(canvas);

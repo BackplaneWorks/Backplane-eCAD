@@ -2405,6 +2405,7 @@ impl super::KicadBloodPane {
         shift_held: bool,
         ctrl_held: bool,
     ) {
+        let _span = crate::profiler::scope("edit", "snap_inference");
         self.active_snap_guides.clear();
         let mode = self.mode();
         if !matches!(mode, super::EditorMode::Pcb | super::EditorMode::Schematic) {

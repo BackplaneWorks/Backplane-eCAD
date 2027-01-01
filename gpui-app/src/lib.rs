@@ -10,6 +10,7 @@ pub mod ipc;
 #[cfg(any(unix, windows))]
 mod nng;
 pub mod plan;
+pub mod profiler;
 pub mod review_focus;
 pub mod theme;
 pub mod ui;

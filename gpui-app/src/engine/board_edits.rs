@@ -1572,6 +1572,7 @@ impl Doc {
 
     /// Commit a batch as one undoable step. Gives the ids of what it wrote.
     pub(super) fn commit_batch(&mut self, actor: &str, label: &str, mut batch: Batch) -> R<Vec<u64>> {
+        let _span = crate::profiler::scope("engine", "doc_commit");
         if self.kind == KB_DOC_BOARD {
             self.settle_groups(&mut batch)?;
         } else if self.kind == KB_DOC_SCHEMATIC && (!batch.gone.is_empty() || !batch.born.is_empty()) {

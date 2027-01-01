@@ -92,6 +92,7 @@ impl KicadBloodPane {
 
     /// Before each drawing.
     pub(super) fn tell_events(&mut self, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("edit", "tell_events");
         let frames = self.frames(cx);
         self.events.frames(frames.clone());
         for (kind, mode) in [(1u8, EditorMode::Pcb), (2u8, EditorMode::Schematic)] {

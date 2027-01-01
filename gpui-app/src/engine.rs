@@ -2998,6 +2998,7 @@ impl Document {
         self.apply_as(Actor::Person, edit)
     }
     fn apply_as(&mut self, actor: Actor<'_>, edit: &Edit) -> Result<Vec<u64>, String> {
+        let _span = crate::profiler::scope("engine", "doc_apply");
         let _turn = self.turn_for(edit)?;
         if matches!(edit, Edit::FillZones) {
             return self.pour_all(actor);
@@ -3062,6 +3063,7 @@ impl Document {
     /// The same without looking up the net on a sheet: it is `NET_LATER` unless the names are `known`, see
     /// `nets_wanted`, which is asked once for many items as it looks at all files around.
     pub fn properties_now(&mut self, id: u64, known: bool) -> Result<Properties, String> {
+        let _span = crate::profiler::scope("engine", "properties_now");
         let _turn = agents::person();
         self.engine.properties_with(id, Some(known))
     }

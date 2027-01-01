@@ -667,10 +667,12 @@ impl Picker for Pick<'_> {
         self.hits_allowed(at).into_iter().next()
     }
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
+        let _span = crate::profiler::scope("edit", "marquee_within");
         let pins = self.scene.pieces.iter().find(|p| !is_sheet_field(p.1)).is_some_and(|p| self.doc.kind(p.1).is_ok_and(|k| k.0.ends_with("pin")));
         within(self.scene, area, touching, pins, &mut |id| self.allowed(id))
     }
     fn within_lasso(&mut self, polygon: &[XY], touching: bool) -> Vec<u64> {
+        let _span = crate::profiler::scope("edit", "marquee_within");
         let mut hits: HashMap<u64, (bool, bool)> = HashMap::new();
         for (i, item) in self.scene.items().iter().enumerate() {
             if !self.scene.shows(i) {
@@ -1177,6 +1179,7 @@ impl Sheet {
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
+        let _span = crate::profiler::scope("edit", "sheet_refresh");
         self.shown = self.doc.revision();
         self.scene.refresh_from(self.doc.scene()?);
         self.unrouted = self.doc.unrouted()?;
@@ -1265,6 +1268,7 @@ impl Sheet {
         if !self.doc.served() {
             return (vec![], Ok(()));
         }
+        let _span = crate::profiler::scope("edit", "mirror");
         let wanted: Vec<_> = self
             .shared
             .claims()
@@ -1414,6 +1418,7 @@ impl Sheet {
     }
     /// Tell the others what the person holds or is drawing.
     fn publish(&mut self) -> Option<String> {
+        let _span = crate::profiler::scope("edit", "publish");
         let editing = self.tools.busy() && !self.tools.selecting();
         let same_held = !self.stale
             && self.held.0 == editing
@@ -1463,6 +1468,7 @@ impl Sheet {
     }
     /// Has what is dragged on a board follow the cursor.
     fn drag_along(&mut self) -> Result<(), String> {
+        let _span = crate::profiler::scope("edit", "drag_along");
         if let Some((ids, at, free)) = self.tools.to_hold() {
             // Left-dragging a large marquee selection is a bulk move, never a parallel-track drag.
             if !self.tools.drags() && ids.len() > 64 {
@@ -1631,6 +1637,7 @@ impl Sheet {
     }
     /// Where the carried items connect, and what the drawn track still has to reach.
     fn show_guides(&mut self) -> Result<(), String> {
+        let _span = crate::profiler::scope("edit", "show_guides");
         self.scene.guides.clear();
         self.light_drawn_nets()?;
         let (revision, far) = (self.doc.revision(), |a: XY, b: XY| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2));
@@ -1770,6 +1777,7 @@ impl Sheet {
     }
 
     fn show_tools(&mut self) -> Result<(), String> {
+        let _span = crate::profiler::scope("edit", "show_tools");
         self.show_figure()?;
         self.show_ghost();
         let layers = &self.layers;
@@ -4276,6 +4284,7 @@ impl KicadBloodPane {
         Ok(())
     }
     fn commit(&mut self, mut edits: Vec<Edit>) {
+        let _span = crate::profiler::scope("edit", "commit");
         // The outline is drawn. What it is filled with is asked for before there is anything of it on the board.
         if let [Edit::Stitching { area, was: None, .. }] = &edits[..] {
             let asked = self.open_drafted(area.clone());
@@ -5499,6 +5508,7 @@ impl KicadBloodPane {
 
     /// Bring the panels and the canvas in line with the document and the tools.
     fn sync(&mut self) {
+        let _span = crate::profiler::scope("edit", "sync");
         let left = self.sheet().map(|s| std::mem::take(&mut s.tools.left)).unwrap_or_default();
         if !left.is_empty() {
             self.commit(left);
@@ -5772,6 +5782,7 @@ impl KicadBloodPane {
         let first = sheet.tools.selection.first().copied();
         let changed = !(shown || first.is_none() && self.ui.properties.selected.is_none()) || sheet.stale;
         if changed && turn.is_some() {
+            let _span = crate::profiler::scope("edit", "properties_panel");
             let edited = std::mem::take(&mut sheet.stale);
             let fields = first.map(|id| (id, several::fields_typed(sheet)));
             self.names.in_panel = matches!(&fields, Some((_, Ok((_, true)))));
@@ -8544,6 +8555,7 @@ impl KicadBloodPane {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("input", "key_down");
         if !self.overlaid() {
             self.note_canvas_input();
         }
@@ -11441,6 +11453,7 @@ impl KicadBloodPane {
         }
     }
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("input", "mouse_down");
         if self.overlaid() {
             return;
         }
@@ -11655,6 +11668,7 @@ impl KicadBloodPane {
         Ok(())
     }
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("input", "mouse_move");
         if self.overlaid() {
             self.panning = None;
             return;
@@ -11765,6 +11779,7 @@ impl KicadBloodPane {
         tools.start = if idle { pick.start_at(raw, at) } else { None };
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("input", "mouse_up");
         let was_down = std::mem::take(&mut self.canvas_down);
         if self.overlaid() || !was_down {
             return;
@@ -11916,6 +11931,7 @@ impl KicadBloodPane {
     /// Fast camera-only status update for 120 Hz trackpad pan/zoom/pinch gestures:
     /// pure viewport motion does not alter the document, selection, tools, constraints, or DRC.
     fn sync_camera(&mut self) {
+        let _span = crate::profiler::scope("edit", "sync_camera");
         if let Some(sheet) = self.sheets.get(&self.mode()) {
             self.ui.status_bar.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
         }
@@ -11923,6 +11939,7 @@ impl KicadBloodPane {
 
     /// Scroll / trackpad pan & zoom following `self.input_prefs` (KiCad defaults, synced with Backplane's `mousecfg`).
     fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("input", "scroll");
         if self.overlaid() {
             return;
         }
@@ -11951,6 +11968,7 @@ impl KicadBloodPane {
 
     /// Trackpad magnify/pinch gesture (macOS AppKit `PinchEvent`): zoom smoothly at the pointer.
     fn pinch(&mut self, e: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("input", "pinch");
         if self.overlaid() {
             return;
         }
@@ -15839,6 +15857,7 @@ impl Render for KicadBloodPane {
 impl KicadBloodPane {
     /// This pane without those beside it.
     pub(super) fn alone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let _span = crate::profiler::scope("render", "pane_render");
         self.keep_up(cx);
         let shown = cx.weak_entity();
         window.after_present(move |window, cx| _ = shown.update(cx, |this, cx| this.tell_host(window, cx)));

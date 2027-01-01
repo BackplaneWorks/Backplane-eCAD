@@ -626,6 +626,7 @@ impl KicadBloodPane {
 
     /// `late` when it was sent before, without its nets.
     fn send_live_probe(&mut self, hover: Option<u64>, center: bool, number: u64, late: bool, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("edit", "send_live_probe");
         self.names.to_send = None;
         let mode = self.mode();
         if !matches!(mode, EditorMode::Schematic | EditorMode::Pcb) { return }

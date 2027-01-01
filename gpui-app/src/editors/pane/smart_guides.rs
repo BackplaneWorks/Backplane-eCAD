@@ -1032,6 +1032,7 @@ impl KicadBloodPane {
         shift_held: bool,
         alt_held: bool,
     ) {
+        let _span = crate::profiler::scope("edit", "smart_guides");
         self.active_smart_guides.clear();
         self.active_smart_guide_refs.clear();
         if !self.smart_guide_settings.enabled || self.mode() != super::EditorMode::Pcb {

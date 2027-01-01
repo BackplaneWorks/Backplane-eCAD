@@ -1192,6 +1192,7 @@ impl KicadBloodPane {
 
     /// After a change here the others catch up, whichever way it was made.
     fn tell_others(&mut self, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("edit", "tell_others");
         let mut marks: Vec<_> = self.sheets.values().chain(self.parked_schematics.values()).map(|s| (s.doc.path().to_owned(), s.doc.mark())).collect();
         marks.sort_unstable();
         if marks == self.told {
@@ -1431,6 +1432,7 @@ impl KicadBloodPane {
     }
     /// What is under the pointer or chosen here lights up in the others.
     fn show_probe(&mut self, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("edit", "show_probe");
         // A mouse tells of more places than there are pictures.
         let pointed = self.hover_at.take();
         if let Some(raw) = pointed {
@@ -1510,6 +1512,7 @@ impl KicadBloodPane {
     }
     /// What is shown changed since the last picture, or was left for the others to know.
     pub(super) fn keep_up(&mut self, cx: &mut Context<Self>) {
+        let _span = crate::profiler::scope("edit", "keep_up");
         self.follow_tab();
         self.follow_library_tab(cx);
         self.tell_others(cx);

@@ -289,6 +289,7 @@ fn push_unique(list: &mut Vec<String>, seen: &mut HashSet<String>, name: &str) {
 /// or computes per-item `scene.bounds_of()`. Caps huge bulk selections so marquee-selecting an
 /// entire HDI board completes in < 2 ms instead of blocking the UI thread.
 pub(super) fn collect_names(sheet: &mut Sheet, known: bool) -> (crate::nng::events::Names, bool) {
+    let _span = crate::profiler::scope("edit", "collect_names");
     let chosen = sheet.tools.ordered();
     let mut out = crate::nng::events::Names::default();
     if chosen.is_empty() {
@@ -341,6 +342,7 @@ pub(super) fn collect_names(sheet: &mut Sheet, known: bool) -> (crate::nng::even
 
 /// What is chosen, and whether nets are left out because their names are not `known`.
 pub(super) fn collect(sheet: &mut Sheet, known: bool) -> (CommentKey, bool) {
+    let _span = crate::profiler::scope("edit", "comment_collect");
     let chosen = sheet.tools.ordered();
     let board = sheet.doc.path().extension().is_some_and(|e| e == "kicad_pcb");
     let titles = if board && !chosen.is_empty() { titles(sheet) } else { HashMap::new() };
