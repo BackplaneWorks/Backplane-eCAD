@@ -1090,14 +1090,31 @@ impl Sheet {
         Self::read(Document::join(path)?, frame)
     }
     fn read(mut doc: Document, frame: Option<Rect>) -> Result<Read, String> {
+        let prof = std::env::var_os("KB_PROFILE_GPU").is_some();
+        let t0 = std::time::Instant::now();
         let scene = doc.scene()?;
+        let t_scene = t0.elapsed();
         let layers = doc.layers()?;
+        let t_layers = t0.elapsed();
         // The missing connections take as long as the picture, so both are worked out at once.
         let (unrouted, picture) = std::thread::scope(|scope| {
             let picture = scope.spawn(|| frame.map(|frame| canvas::prepare(&scene, frame)));
             (doc.unrouted(), picture.join())
         });
         let (unrouted, picture) = (unrouted?, picture.map_err(|_| "Drawing the file failed unexpectedly")?);
+        if prof {
+            eprintln!(
+                "sheet read {:?}: scene={:.1}ms layers={:.1}ms unrouted+prepare={:.1}ms total={:.1}ms items={} net_labels={} airwires={}",
+                doc.path().file_name().unwrap_or_default(),
+                t_scene.as_secs_f64() * 1000.0,
+                (t_layers - t_scene).as_secs_f64() * 1000.0,
+                (t0.elapsed() - t_layers).as_secs_f64() * 1000.0,
+                t0.elapsed().as_secs_f64() * 1000.0,
+                scene.items().len(),
+                scene.net_labels.len(),
+                unrouted.len(),
+            );
+        }
         Ok((doc, scene, layers, unrouted, picture))
     }
     fn new((doc, scene, layers, unrouted, picture): Read) -> Self {
@@ -11566,6 +11583,8 @@ impl KicadBloodPane {
         if let Some(from) = from {
             let d = e.position - from;
             sheet.view.pan([f32::from(d.x) as f64, f32::from(d.y) as f64]);
+            self.sync_camera();
+            return cx.notify();
         }
         let raw = sheet.view.pointer(e.position);
         let mut at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
@@ -11796,11 +11815,20 @@ impl KicadBloodPane {
                 })),
         )
     }
+    /// Fast camera-only status update for 120 Hz trackpad pan/zoom/pinch gestures:
+    /// pure viewport motion does not alter the document, selection, tools, constraints, or DRC.
+    fn sync_camera(&mut self) {
+        if let Some(sheet) = self.sheets.get(&self.mode()) {
+            self.ui.status_bar.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
+        }
+    }
+
     /// Scroll / trackpad pan & zoom following `self.input_prefs` (KiCad defaults, synced with Backplane's `mousecfg`).
     fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.overlaid() {
             return;
         }
+        let t0 = std::time::Instant::now();
         self.note_canvas_input();
         let prefs = self.input_prefs;
         let Ok(sheet) = self.sheet() else { return };
@@ -11809,12 +11837,17 @@ impl KicadBloodPane {
             ScrollDelta::Pixels(d) => (f32::from(d.x) as f64, f32::from(d.y) as f64, false),
         };
         let ctrl = e.modifiers.control || (cfg!(target_os = "macos") && e.modifiers.platform);
-        match resolve_scroll(prefs, e.modifiers.shift, ctrl, e.modifiers.alt, wheel, dx, dy) {
+        let step = resolve_scroll(prefs, e.modifiers.shift, ctrl, e.modifiers.alt, wheel, dx, dy);
+        match step {
             ScrollStep::Pan(delta) => sheet.view.pan(delta),
             ScrollStep::Zoom(factor) => sheet.view.zoom(e.position, factor),
             ScrollStep::None => return,
         }
-        self.sync();
+        self.sync_camera();
+        let dt = t0.elapsed();
+        if std::env::var_os("KB_PROFILE_GPU").is_some() && dt.as_micros() > 500 {
+            eprintln!("pane scroll step={step:?} total={:.2}ms", dt.as_secs_f64() * 1000.0);
+        }
         cx.notify();
     }
 
@@ -11829,7 +11862,7 @@ impl KicadBloodPane {
         self.note_canvas_input();
         let Ok(sheet) = self.sheet() else { return };
         sheet.view.zoom(e.position, factor);
-        self.sync();
+        self.sync_camera();
         cx.notify();
     }
 

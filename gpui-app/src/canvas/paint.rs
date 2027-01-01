@@ -246,12 +246,20 @@ impl Batch {
 
 const MARGIN: f64 = 112.;
 pub(super) const CHUNK: usize = 1024;
+/// Smooth GPU-zoom octave band: within `[ZOOM_MIN, ZOOM_MAX]` of the cached mesh's scale,
+/// `paint_path_zoomed` scales the GPU-resident `KeptVertices` directly with zero CPU re-tessellation.
+const ZOOM_MIN: f64 = 0.55;
+const ZOOM_MAX: f64 = 1.85;
 
 #[derive(Debug)]
 struct Mesh {
     transform: Transform,
     size: XY,
+    margin: f64,
     chunks: Vec<std::sync::Arc<Batch>>,
+    /// Coalesced cross-chunk display list merging consecutive same-`(color, is_fill)` paths
+    /// so large boards render in ~30–60 GPU draw calls instead of thousands.
+    display: Vec<(Path<Pixels>, u32, bool)>,
 }
 
 impl Mesh {
@@ -262,36 +270,143 @@ impl Mesh {
             std::array::from_fn(|i| t.offset[i] - self.transform.offset[i] * z),
         )
     }
+    fn covers_area(&self, t: Transform, [x, y, w, h]: Rect, scene: &Scene) -> bool {
+        if self.margin.is_infinite() {
+            return true;
+        }
+        let (z, [a, b]) = self.placement(t);
+        let m = self.margin;
+        let [right, bottom] = self.size.map(|v| v + m);
+        (a - m * z <= x && b - m * z <= y && a + right * z >= x + w && b + bottom * z >= y + h)
+            || scene.bounds.is_none_or(|[l, u, r, d]| {
+                let ([l, u], [r, d]) = (self.transform.project([l, u]), self.transform.project([r, d]));
+                let (l, r) = (l.min(r), l.max(r));
+                l >= -m && u >= -m && r <= right && d <= bottom
+            })
+    }
     /// Whether this shows all there is of `scene` in the frame: the frame is within what was drawn, or the scene is.
-    fn covers(&self, t: Transform, [x, y, w, h]: Rect, scene: &Scene) -> bool {
+    fn covers(&self, t: Transform, frame: Rect, scene: &Scene) -> bool {
         if self.transform.flipped != t.flipped {
             return false;
         }
-        let (z, [a, b]) = self.placement(t);
-        let [right, bottom] = self.size.map(|v| v + MARGIN);
-        z == 1.
-            && (a - MARGIN <= x && b - MARGIN <= y && a + right >= x + w && b + bottom >= y + h
-                || scene.bounds.is_none_or(|[l, u, r, d]| {
-                    let ([l, u], [r, d]) = (self.transform.project([l, u]), self.transform.project([r, d]));
-                    let (l, r) = (l.min(r), l.max(r));
-                    l >= -MARGIN && u >= -MARGIN && r <= right && d <= bottom
-                }))
+        let (z, _) = self.placement(t);
+        z == 1. && self.covers_area(t, frame, scene)
+    }
+    /// Whether GPU-zooming this cached mesh covers the frame cleanly within the LOD octave band.
+    fn covers_zoomed(&self, t: Transform, frame: Rect, scene: &Scene) -> bool {
+        if self.transform.flipped != t.flipped {
+            return false;
+        }
+        let (z, _) = self.placement(t);
+        (ZOOM_MIN..=ZOOM_MAX).contains(&z) && self.covers_area(t, frame, scene)
+    }
+    /// Merge consecutive same-`(color, is_fill)` paths across chunk boundaries into a flat GPU display list.
+    fn coalesce(&mut self) {
+        let raw_paths: usize = self.chunks.iter().map(|c| c.paths.len()).sum();
+        if raw_paths <= 64 {
+            self.display.clear();
+            return;
+        }
+        let mut merged = Batch::default();
+        for batch in &self.chunks {
+            for ((path, color), &is_fill) in batch.paths.iter().zip(batch.fills.iter()) {
+                merged.preserve_fill = is_fill;
+                merged.join(path.clone(), *color);
+            }
+        }
+        merged.preserve_fill = false;
+        merged.flush();
+        self.display = merged
+            .paths
+            .into_iter()
+            .zip(merged.fills)
+            .map(|((p, c), f)| (p, c, f))
+            .collect();
+    }
+    fn draw_path_count(&self) -> usize {
+        if !self.display.is_empty() {
+            self.display.len()
+        } else {
+            self.chunks.iter().map(|c| c.paths.len()).sum()
+        }
     }
     fn vertices(&self) -> usize {
-        self.chunks.iter().map(|c| c.vertices()).sum()
+        if !self.display.is_empty() {
+            self.display.iter().map(|(p, _, _)| p.vertex_count()).sum()
+        } else {
+            self.chunks.iter().map(|c| c.vertices()).sum()
+        }
     }
     fn paint(&self, w: &mut Window, t: Transform, background: u32, light: bool) {
         let (zoom, delta) = self.placement(t);
+        let d = screen(delta);
+        let z = zoom as f32;
+        if !self.display.is_empty() {
+            for (path, color, is_fill) in &self.display {
+                w.paint_path_zoomed(
+                    path,
+                    d,
+                    z,
+                    rgba(canvas_paint_color(*color, *is_fill, background, light)),
+                );
+            }
+            return;
+        }
         for batch in &self.chunks {
             for ((path, color), &is_fill) in batch.paths.iter().zip(batch.fills.iter()) {
                 w.paint_path_zoomed(
                     path,
-                    screen(delta),
-                    zoom as f32,
+                    d,
+                    z,
                     rgba(canvas_paint_color(*color, is_fill, background, light)),
                 );
             }
         }
+    }
+}
+
+/// Cached GPU-resident net name labels so panning/slight zooming never rebuilds label geometry per frame.
+#[derive(Debug)]
+pub(super) struct LabelCache {
+    labels_ptr: usize,
+    labels_len: usize,
+    transform: Transform,
+    size: XY,
+    margin: f64,
+    light: bool,
+    veiled: u16,
+    high_contrast: super::HighContrastMode,
+    active_layer: Option<i32>,
+    hidden: std::collections::HashSet<i32>,
+    selected_len: usize,
+    highlighted_len: usize,
+    batch: Batch,
+}
+
+impl LabelCache {
+    fn matches(&self, scene: &Scene, t: Transform, [x, y, w, h]: Rect, light: bool) -> bool {
+        if self.labels_ptr != scene.net_labels.as_ptr() as usize
+            || self.labels_len != scene.net_labels.len()
+            || self.light != light
+            || self.veiled != (scene.veiled & (super::class::PADS | super::class::TRACKS | super::class::VIAS))
+            || self.high_contrast != scene.high_contrast
+            || (self.high_contrast != super::HighContrastMode::Normal && self.active_layer != scene.active_layer)
+            || self.hidden != scene.hidden
+            || self.selected_len != scene.selected.len()
+            || self.highlighted_len != scene.highlighted.len()
+            || self.transform.flipped != t.flipped
+        {
+            return false;
+        }
+        // Only rebuild labels when zoom drifts by > 12% or pan moves past the cached overscan frame.
+        let z = t.scale / self.transform.scale;
+        if !(0.88..=1.14).contains(&z) {
+            return false;
+        }
+        let a = t.offset[0] - self.transform.offset[0] * z;
+        let b = t.offset[1] - self.transform.offset[1] * z;
+        let m = self.margin;
+        a - m * z <= x && b - m * z <= y && a + (self.size[0] + m) * z >= x + w && b + (self.size[1] + m) * z >= y + h
     }
 }
 
@@ -400,6 +515,7 @@ impl Cache {
                 stream.remaining -= 1;
                 if stream.remaining == 0 {
                     self.stream = None;
+                    self.mesh.coalesce();
                     break;
                 }
             }
@@ -463,14 +579,19 @@ impl Batch {
     }
 }
 
-fn chunk(scene: &Scene, t: Transform, size: XY, range: std::ops::Range<usize>) -> Batch {
+fn chunk(scene: &Scene, t: Transform, size: XY, margin: f64, range: std::ops::Range<usize>) -> Batch {
     let (start, end) = (range.start, range.end);
     let mut paths = Batch::default();
+    let clip = if margin.is_infinite() {
+        [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY]
+    } else {
+        [-margin, -margin, size[0] + margin, size[1] + margin]
+    };
     geometry(
         &mut paths,
         scene,
         t,
-        [-MARGIN, -MARGIN, size[0] + MARGIN, size[1] + MARGIN],
+        clip,
         false,
         (start..end).filter(|&i| !scene.veils(i)).map(|i| (&scene.items[i], scene.boxes[i])),
     );
@@ -574,14 +695,14 @@ fn stream_mesh(
     let queue = Arc::downgrade(&pending);
     let parts = Arc::new(parts);
     let scene = Arc::new(scene);
-    let (t, size) = (mesh.transform, mesh.size);
+    let (t, size, margin) = (mesh.transform, mesh.size, mesh.margin);
     let worker = move || {
         loop {
             let Some((i, range)) = queue.upgrade().and_then(|q| q.lock().unwrap().pop()) else {
                 break;
             };
             let start = range.start;
-            let batch = chunk(&scene, t, size, range);
+            let batch = chunk(&scene, t, size, margin, range);
             if let Some(batch) = parts[i].lock().unwrap().finish(start, batch) {
                 if tx.send((i, Arc::new(batch))).is_err() {
                     break;
@@ -621,6 +742,7 @@ fn tessellate(
     scene: &Scene,
     t: Transform,
     size: XY,
+    margin: f64,
     reuse: Vec<Option<std::sync::Arc<Batch>>>,
     mut emit: impl FnMut(std::sync::Arc<Batch>, bool) -> bool,
 ) {
@@ -629,7 +751,7 @@ fn tessellate(
         let paths = reuse
             .next()
             .flatten()
-            .unwrap_or_else(|| std::sync::Arc::new(chunk(scene, t, size, run.range.clone())));
+            .unwrap_or_else(|| std::sync::Arc::new(chunk(scene, t, size, margin, run.range.clone())));
         if !emit(paths, run.range.end == scene.items.len()) {
             break;
         }
@@ -688,6 +810,19 @@ impl Viewport {
     }
 }
 
+/// Choose tessellation overscan margin: whole-board (`INFINITY`) up to ~3.5× fit zoom so panning
+/// never triggers a CPU rebuild, and generous 1.5× viewport overscan at deep zoom.
+fn choose_margin(scene: &Scene, t: Transform, size: XY) -> f64 {
+    if let Some([l, u, r, d]) = scene.bounds {
+        let bw = (r - l).abs() * t.scale;
+        let bh = (d - u).abs() * t.scale;
+        if bw <= size[0].max(1.0) * 3.5 && bh <= size[1].max(1.0) * 3.5 {
+            return f64::INFINITY;
+        }
+    }
+    (size[0].max(size[1]) * 1.5).max(MARGIN)
+}
+
 fn ensure_mesh(
     executor: Option<&gpui::BackgroundExecutor>,
     view: &Viewport,
@@ -701,22 +836,37 @@ fn ensure_mesh(
     if let Some(c) = slot.as_mut() {
         c.receive();
     }
-    if !slot
-        .as_ref()
-        .is_some_and(|c| c.matches(scene) && c.mesh.covers(t, frame, scene))
-    {
+    let interactive = executor.is_some();
+    let usable = slot.as_ref().is_some_and(|c| {
+        if !c.matches(scene) {
+            return false;
+        }
+        if c.mesh.covers(t, frame, scene) {
+            return true;
+        }
+        // Interactive GPU-zoom octave fast path: keep scaling the GPU-resident mesh smoothly
+        // within [ZOOM_MIN, ZOOM_MAX] with zero CPU re-tessellation, and never kill an in-flight
+        // background stream on every trackpad tick while it is already building this octave.
+        if interactive && !c.failed && c.mesh.covers_zoomed(t, frame, scene) {
+            return true;
+        }
+        false
+    });
+    if !usable {
         let mut transform = Transform {
             scale: t.scale,
             offset: [t.offset[0] - x, t.offset[1] - y],
             flipped: t.flipped,
         };
         let mut size = [width, height];
+        let mut margin = choose_margin(scene, t, size);
         let mut reuse = Vec::new();
         // The last picture stays up while a layer or a class is being switched, too.
         let previous = slot.take().and_then(|c| {
             if c.same_source(scene) && !c.failed && c.stream.is_none() && c.mesh.covers(t, frame, scene) {
                 transform = c.mesh.transform;
                 size = c.mesh.size;
+                margin = c.mesh.margin;
                 reuse = c.reuse(scene);
             }
             if c.mesh.transform.flipped == t.flipped {
@@ -739,7 +889,9 @@ fn ensure_mesh(
         let mut mesh = Mesh {
             transform,
             size,
+            margin,
             chunks: Vec::new(),
+            display: Vec::new(),
         };
         let base = Scene {
             document: scene.document.clone(),
@@ -768,10 +920,11 @@ fn ensure_mesh(
         let stream = if dirty > CHUNK {
             Some(stream_mesh(executor, base.clone(), &mut mesh, reuse))
         } else {
-            tessellate(&base, transform, size, reuse, |paths, _| {
+            tessellate(&base, transform, size, margin, reuse, |paths, _| {
                 mesh.chunks.push(paths);
                 true
             });
+            mesh.coalesce();
             None
         };
         // Cache identity and colour state only. Retaining coordinates here
@@ -808,8 +961,12 @@ fn ensure_mesh(
     cache.receive();
 }
 
+static PROFILE_GPU: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("KB_PROFILE_GPU").is_some());
+
 pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scene, frame: Rect, background: u32, light: bool) {
     let start = std::time::Instant::now();
+    let prof = *PROFILE_GPU;
     let mut batch = Batch::default();
     if scene.veiled & super::class::GRID == 0 {
         batch.grid(view, frame, light, scene.grid_colors);
@@ -819,27 +976,62 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     geometry(&mut batch, scene, t, [x, y, x + width, y + height], false,
         scene.worksheet.iter().map(|i| (i, i.bounds())));
     batch.flush();
+    let grid_paths = if prof { batch.paths.len() } else { 0 };
+    let grid_verts = if prof { batch.vertices() } else { 0 };
     batch.paint(w, [0.; 2]);
     batch.clear_paths();
+    let t_grid = std::time::Instant::now();
     for picture in scene.prints() { picture.paint(w, t, frame); }
     super::pictures::forget(w, &view.prints, &[&scene.logos, &scene.pictures]);
+    let miss_reason: &'static str = if prof {
+        match view.cache.borrow().as_ref() {
+            None => "empty",
+            Some(c) if !c.same_document(scene) => "doc",
+            Some(c) if !c.same_source(scene) => "source",
+            Some(c) if !std::sync::Arc::ptr_eq(&scene.revisions, &c.scene.revisions) => "revs",
+            Some(c) if c.mesh.covers(t, frame, scene) => "hit",
+            Some(c) if !c.failed && c.mesh.covers_zoomed(t, frame, scene) => "gpu_zoom",
+            Some(c) if (t.scale / c.mesh.transform.scale - 1.0).abs() > 1e-12 => "zoom_miss",
+            Some(_) => "pan_miss",
+        }
+    } else {
+        ""
+    };
     ensure_mesh(Some(cx.background_executor()), view, &view.cache, scene, frame);
+    let t_ensure = std::time::Instant::now();
     let mut slot = view.cache.borrow_mut();
     let cache = slot.as_mut().unwrap();
     cache.send(w);
+    let (mut mesh_chunks, mut mesh_paths, mut mesh_verts, mut mesh_zoom, mut using_prev) = (0usize, 0usize, 0usize, 1.0f64, false);
     // Avoid submitting a nearly full mesh twice on consecutive frames.
     // Keep the previous picture during edits, but allow progressive display
     // on slow opens after the typical board's first-frame budget.
     if let Some(previous) = &cache.previous {
+        if prof {
+            using_prev = true;
+            mesh_chunks = previous.chunks.len();
+            mesh_paths = previous.draw_path_count();
+            mesh_verts = previous.vertices();
+            mesh_zoom = previous.placement(t).0;
+        }
         previous.paint(w, t, background, light);
     } else if cache
         .stream
         .as_ref()
         .is_none_or(|s| s.started.elapsed().as_millis() >= 50)
     {
+        if prof {
+            mesh_chunks = cache.mesh.chunks.len();
+            mesh_paths = cache.mesh.draw_path_count();
+            mesh_verts = cache.mesh.vertices();
+            mesh_zoom = cache.mesh.placement(t).0;
+        }
         cache.mesh.paint(w, t, background, light);
     }
+    let t_mesh = std::time::Instant::now();
     let mut complete = cache.stream.is_none() && cache.previous.is_none() && !cache.failed;
+    let streaming = cache.stream.is_some();
+    let unsent_chunks = cache.unsent.len();
     drop(slot);
     match &scene.review {
         None => drop(view.review.take()),
@@ -859,8 +1051,11 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         }
     }
 
-    draw_net_labels(&mut batch, scene, t, frame, light);
+    let t_before_labels = std::time::Instant::now();
+    let label_verts = paint_net_labels(w, view, scene, t, frame, light);
+    let t_labels = std::time::Instant::now();
     overlays(&mut batch, scene, t, frame, false, light);
+    let t_overlays = std::time::Instant::now();
     // KiCad marks the origins with a cross in a circle, one of them slanted. None at the page's corner.
     let grid = view.grid_at != [0.; 2] && scene.veiled & super::class::GRID == 0;
     let ink = if light { 0x50646eff } else { 0xb4c3cdff };
@@ -895,10 +1090,15 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         }
     }
     batch.flush();
+    let over_paths = if prof { batch.paths.len() } else { 0 };
+    let over_verts = if prof { batch.vertices() } else { 0 };
     batch.paint(w, [0.; 2]);
     let submitted = std::time::Instant::now();
     let last = view.stats.get();
     let frame = last.frames + 1;
+    let total_labels = scene.net_labels.len();
+    let total_airwires = scene.airwires.len();
+    let scale = t.scale;
     view.stats.set(super::FrameStats {
         submitted: Some(submitted),
         paint_time: submitted - start,
@@ -912,15 +1112,22 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         if let Some(stats) = stats.upgrade() {
             let presented = std::time::Instant::now();
             let mut latest = stats.get();
-            if std::env::var_os("KB_PROFILE_GPU").is_some() {
+            latest.record_present(frame, presented);
+            if prof {
+                let dt_ms = latest.present_interval.map_or(0.0, |d| d.as_secs_f64() * 1000.0);
                 eprintln!(
-                    "canvas frame {frame} complete={} paint={:?} present={:?}",
+                    "canvas frame {frame} dt={dt_ms:.1}ms complete={} mesh={miss_reason} prev={using_prev} stream={streaming} unsent={unsent_chunks} scale={scale:.2} z={mesh_zoom:.3} | paint={:.2}ms (grid={:.2}ms/{grid_paths}p/{grid_verts}v ensure={:.2}ms mesh={:.2}ms/{mesh_chunks}c/{mesh_paths}p/{mesh_verts}v labels={:.2}ms/{total_labels}n/{label_verts}v over={:.2}ms/{total_airwires}aw/{over_paths}p/{over_verts}v submit={:.2}ms) present={:.2}ms",
                     latest.complete,
-                    submitted - start,
-                    presented - submitted
+                    (submitted - start).as_secs_f64() * 1000.0,
+                    (t_grid - start).as_secs_f64() * 1000.0,
+                    (t_ensure - t_grid).as_secs_f64() * 1000.0,
+                    (t_mesh - t_ensure).as_secs_f64() * 1000.0,
+                    (t_labels - t_before_labels).as_secs_f64() * 1000.0,
+                    (t_overlays - t_labels).as_secs_f64() * 1000.0,
+                    (submitted - t_overlays).as_secs_f64() * 1000.0,
+                    (presented - submitted).as_secs_f64() * 1000.0,
                 );
             }
-            latest.record_present(frame, presented);
             stats.set(latest);
         }
     });
@@ -1373,6 +1580,37 @@ impl Batch {
         }
         self.arc(color, p, outer, start, sweep, 1.2);
     }
+    /// Fast net-label stroke text using 4-vertex line quads instead of 12-vertex round capsules
+    /// (~3× fewer vertices and visually identical at 5–14 px label height).
+    fn thin_text(&mut self, color: u32, p: XY, text: &str, text_w: f64, h: f64, angle: f64) {
+        if h < 1.5 {
+            return;
+        }
+        let rot = (-angle).to_radians().sin_cos();
+        let center = text_w * 0.5;
+        super::text::layout(text, |x, advance, run, glyph| {
+            let at = |dx, dy| rotate([(x - center + dx) * h, dy * h], rot, p);
+            let width =
+                (h * run.scale / if glyph.starts_with(b"Po") { 15. } else { 7. }).max(0.85);
+            if let Some(y) = run.bar {
+                self.line(color, at(0., y), at(advance, y), width);
+            }
+            let mut prev = None;
+            for pair in glyph[2..].chunks_exact(2) {
+                if pair == b" R" {
+                    prev = None;
+                    continue;
+                }
+                let dx = (pair[0] as f64 - glyph[0] as f64) / 21.;
+                let dy = (pair[1] as f64 - 90.) / 21. + 0.5;
+                let q = at(dx * run.scale, dy * run.scale + run.y);
+                if let Some(a) = prev {
+                    self.line(color, a, q, width);
+                }
+                prev = Some(q);
+            }
+        });
+    }
     pub(super) fn text(&mut self, color: u32, p: XY, text: &str, h: f64, angle: f64) {
         if h < 1.5 {
             return;
@@ -1537,7 +1775,67 @@ fn upright_angle(mut deg: f64) -> f64 {
     deg
 }
 
-/// Draw zoom-adaptive KiCad net name labels on pads, tracks, and vias.
+/// Paint zoom-adaptive KiCad net name labels using a GPU-resident overscanned `LabelCache`
+/// so panning and slight zooming cost 0.00 ms CPU instead of rebuilding label triangles every frame.
+fn paint_net_labels(
+    w: &mut Window,
+    view: &Viewport,
+    scene: &Scene,
+    t: Transform,
+    frame: Rect,
+    light: bool,
+) -> usize {
+    if scene.net_labels.is_empty() || t.scale < 5.0 {
+        view.labels.borrow_mut().take();
+        return 0;
+    }
+    let [x, y, width, height] = frame;
+    let mut slot = view.labels.borrow_mut();
+    if !slot.as_ref().is_some_and(|c| c.matches(scene, t, frame, light)) {
+        let margin = 256.0;
+        let transform = Transform {
+            scale: t.scale,
+            offset: [t.offset[0] - x, t.offset[1] - y],
+            flipped: t.flipped,
+        };
+        let mut batch = Batch::default();
+        draw_net_labels(
+            &mut batch,
+            scene,
+            transform,
+            [-margin, -margin, width + margin * 2.0, height + margin * 2.0],
+            light,
+        );
+        batch.flush();
+        *slot = Some(LabelCache {
+            labels_ptr: scene.net_labels.as_ptr() as usize,
+            labels_len: scene.net_labels.len(),
+            transform,
+            size: [width, height],
+            margin,
+            light,
+            veiled: scene.veiled & (super::class::PADS | super::class::TRACKS | super::class::VIAS),
+            high_contrast: scene.high_contrast,
+            active_layer: scene.active_layer,
+            hidden: scene.hidden.clone(),
+            selected_len: scene.selected.len(),
+            highlighted_len: scene.highlighted.len(),
+            batch,
+        });
+    }
+    let cache = slot.as_ref().unwrap();
+    let z = t.scale / cache.transform.scale;
+    let delta = std::array::from_fn(|i| t.offset[i] - cache.transform.offset[i] * z);
+    let d = screen(delta);
+    let zf = z as f32;
+    for (path, color) in &cache.batch.paths {
+        w.paint_path_zoomed(path, d, zf, rgba(*color));
+    }
+    cache.batch.vertices()
+}
+
+/// Draw zoom-adaptive KiCad net name labels on pads, tracks, and vias in 2 color-batched passes
+/// (backdrops first, foreground second) so hundreds of labels collapse into ~2 GPU draw calls.
 fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect, light: bool) {
     if scene.net_labels.is_empty() {
         return;
@@ -1548,6 +1846,13 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
         return;
     }
     let (r, b) = (x + width, y + height);
+    let has_sel = !scene.selected.is_empty();
+    let has_hl = !scene.highlighted.is_empty();
+    let hc = scene.high_contrast;
+    let active_layer = scene.active_layer;
+    // Collect visible labels first so backdrops draw in one contiguous pass and foregrounds in the next.
+    let mut backdrops: Vec<(u32, XY, &str, f64, f64, f64)> = Vec::new();
+    let mut foregrounds: Vec<(u32, XY, &str, f64, f64, f64)> = Vec::new();
     for label in scene.net_labels.iter() {
         let cls = match label.kind {
             super::NetLabelKind::Pad => super::class::PADS,
@@ -1560,20 +1865,17 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
         if label.layer >= 0 && scene.hidden.contains(&label.layer) {
             continue;
         }
-        let standing_out = scene.selected.contains(&label.item_id) || scene.highlighted.contains(&label.item_id);
-        let inactive = !standing_out
-            && label.layer >= 0
-            && scene.active_layer.is_some_and(|active| label.layer != active);
-        if inactive && scene.high_contrast == super::HighContrastMode::Hidden {
-            continue;
-        }
-        let text_w = super::text_width(&label.text).max(0.75);
+        // Fast size + viewport cull before selection/highlight HashSet lookups.
+        let text_w = if label.text_w > 0.0 { label.text_w } else { super::text_width(&label.text).max(0.75) };
         match label.kind {
             super::NetLabelKind::Pad => {
-                let p = t.project(label.pos);
                 let w_px = label.size[0] * s;
                 let h_px = label.size[1] * s;
                 let max_dim = w_px.max(h_px);
+                if max_dim < 18.0 || w_px.min(h_px) < 9.0 {
+                    continue;
+                }
+                let p = t.project(label.pos);
                 if p[0] + max_dim < x || p[0] - max_dim > r || p[1] + max_dim < y || p[1] - max_dim > b {
                     continue;
                 }
@@ -1582,11 +1884,16 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                 } else {
                     (w_px, h_px, 0.0)
                 };
-                if long < 18.0 || short < 9.0 {
-                    continue;
-                }
                 let th = (short * 0.56).min((long * 0.82) / text_w).clamp(0.0, 14.0);
                 if th < 5.2 {
+                    continue;
+                }
+                let standing_out = (has_sel && scene.selected.contains(&label.item_id))
+                    || (has_hl && scene.highlighted.contains(&label.item_id));
+                let inactive = !standing_out
+                    && label.layer >= 0
+                    && active_layer.is_some_and(|active| label.layer != active);
+                if inactive && hc == super::HighContrastMode::Hidden {
                     continue;
                 }
                 let mut ang = label.angle + extra_rot;
@@ -1594,7 +1901,7 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                     ang = -ang;
                 }
                 let ang = upright_angle(ang);
-                let alpha = if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
+                let alpha = if inactive && hc == super::HighContrastMode::Dimmed {
                     0x55
                 } else {
                     0xe6
@@ -1602,10 +1909,9 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                 let dark_ink = standing_out || light;
                 let col = if dark_ink { 0x10121600 | alpha } else { 0xffffff00 | alpha };
                 if !dark_ink && label.layer < 0 {
-                    // Subtle backdrop stroke so white net names stay crisp across bright gold TH-pad rings and dark drill holes.
-                    batch.text(0x08090b00 | (alpha / 2), [p[0] + 0.75, p[1] + 0.75], &label.text, th, ang);
+                    backdrops.push((0x08090b00 | (alpha / 2), [p[0] + 0.75, p[1] + 0.75], &label.text, text_w, th, ang));
                 }
-                batch.text(col, p, &label.text, th, ang);
+                foregrounds.push((col, p, &label.text, text_w, th, ang));
             }
             super::NetLabelKind::Track => {
                 let w_px = label.size[1] * s;
@@ -1625,12 +1931,20 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                 if p[0] + half_len < x || p[0] - half_len > r || p[1] + half_len < y || p[1] - half_len > b {
                     continue;
                 }
+                let standing_out = (has_sel && scene.selected.contains(&label.item_id))
+                    || (has_hl && scene.highlighted.contains(&label.item_id));
+                let inactive = !standing_out
+                    && label.layer >= 0
+                    && active_layer.is_some_and(|active| label.layer != active);
+                if inactive && hc == super::HighContrastMode::Hidden {
+                    continue;
+                }
                 let mut ang = label.angle;
                 if t.flipped {
                     ang = 180.0 - ang;
                 }
                 let ang = upright_angle(ang);
-                let alpha = if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
+                let alpha = if inactive && hc == super::HighContrastMode::Dimmed {
                     0x44
                 } else {
                     0xcc
@@ -1639,7 +1953,7 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                 let step = (label_px * 2.2).max(180.0);
                 if len_px <= step * 1.35 {
                     if p[0] >= x - label_px && p[0] <= r + label_px && p[1] >= y - label_px && p[1] <= b + label_px {
-                        batch.text(col, p, &label.text, th, ang);
+                        foregrounds.push((col, p, &label.text, text_w, th, ang));
                     }
                 } else {
                     let (sa, ca) = (-ang).to_radians().sin_cos();
@@ -1650,7 +1964,7 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                         let d = start + (k as f64) * step;
                         let q = [p[0] + ca * d, p[1] + sa * d];
                         if q[0] >= x - label_px && q[0] <= r + label_px && q[1] >= y - label_px && q[1] <= b + label_px {
-                            batch.text(col, q, &label.text, th, ang);
+                            foregrounds.push((col, q, &label.text, text_w, th, ang));
                         }
                     }
                 }
@@ -1668,14 +1982,22 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                 if th < 5.2 {
                     continue;
                 }
-                // Vias have a bright silver ring and dark drill hole; subtle dark backdrop keeps white net text crisp across both.
                 let col = if light { 0x101216e6 } else { 0xfffffff0 };
                 if !light {
-                    batch.text(0x08090b99, [p[0] + 0.75, p[1] + 0.75], &label.text, th, 0.0);
+                    backdrops.push((0x08090b99, [p[0] + 0.75, p[1] + 0.75], &label.text, text_w, th, 0.0));
                 }
-                batch.text(col, p, &label.text, th, 0.0);
+                foregrounds.push((col, p, &label.text, text_w, th, 0.0));
             }
         }
+    }
+    // Sort by color so each pass emits a minimal number of GPU paths (~2 total).
+    backdrops.sort_unstable_by_key(|e| e.0);
+    foregrounds.sort_unstable_by_key(|e| e.0);
+    for (col, p, text, text_w, th, ang) in backdrops {
+        batch.thin_text(col, p, text, text_w, th, ang);
+    }
+    for (col, p, text, text_w, th, ang) in foregrounds {
+        batch.thin_text(col, p, text, text_w, th, ang);
     }
 }
 
@@ -1829,10 +2151,27 @@ fn shapes<'a>(
         };
         match &item.shape {
             Shape::Line(a, b, w) => {
+                let p0 = t.project(*a);
+                let p1 = t.project(*b);
+                // Sub-pixel non-copper micro-segments (e.g. 0.001 mm User.9 CAD tessellations)
+                // contribute zero legible detail and burn millions of MSAA triangles; zooming in restores them.
+                if batch.capture.is_none()
+                    && !sketched
+                    && !standing_out
+                    && *w * s < 1.0
+                    && item.layer >= 0
+                    && !scene.copper_layers.is_empty()
+                    && !scene.copper_layers.contains(&item.layer)
+                {
+                    let len2 = (p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2);
+                    if len2 < 0.35 * 0.35 && (*w < 0.05 || len2 > 1e-12) {
+                        continue;
+                    }
+                }
                 if sketched {
-                    batch.stroke_outline(color, t.project(*a), t.project(*b), width(*w));
+                    batch.stroke_outline(color, p0, p1, width(*w));
                 } else {
-                    batch.stroke(color, t.project(*a), t.project(*b), width(*w));
+                    batch.stroke(color, p0, p1, width(*w));
                 }
             }
             Shape::Circle(p, r, w) => {
@@ -2469,13 +2808,13 @@ fn chunking_retains_order_and_observes_cancellation() {
         flipped: false,
     };
     let mut seen = Vec::new();
-    tessellate(&scene, t, [100.; 2], vec![], |batch, last| {
+    tessellate(&scene, t, [100.; 2], MARGIN, vec![], |batch, last| {
         seen.push((batch.paths[0].1, last));
         true
     });
     assert_eq!(seen, [(0, false), (1, false), (2, true)]);
     let mut n = 0;
-    tessellate(&scene, t, [100.; 2], vec![], |_, _| {
+    tessellate(&scene, t, [100.; 2], MARGIN, vec![], |_, _| {
         n += 1;
         false
     });
@@ -2675,7 +3014,9 @@ fn cached_zoom_matches_new_projection() {
             flipped: false,
         },
         size: [800., 600.],
+        margin: MARGIN,
         chunks: Vec::new(),
+        display: Vec::new(),
     };
     let t = Transform {
         scale: 12.,
@@ -2712,7 +3053,7 @@ fn inserted_and_removed_tracks_reuse_shifted_meshes() {
     };
     let size = [100., 100.];
     let mut chunks = Vec::new();
-    tessellate(&scene, transform, size, vec![], |batch, _| {
+    tessellate(&scene, transform, size, MARGIN, vec![], |batch, _| {
         chunks.push(batch);
         true
     });
@@ -2721,7 +3062,9 @@ fn inserted_and_removed_tracks_reuse_shifted_meshes() {
         mesh: Mesh {
             transform,
             size,
+            margin: MARGIN,
             chunks,
+            display: Vec::new(),
         },
         previous: None,
         stream: None,
@@ -2747,7 +3090,7 @@ fn inserted_and_removed_tracks_reuse_shifted_meshes() {
         .sum();
     assert_eq!(reused_count, 3 * CHUNK);
     let mut new = Vec::new();
-    tessellate(&scene, transform, size, reused, |batch, _| {
+    tessellate(&scene, transform, size, MARGIN, reused, |batch, _| {
         new.push(batch);
         true
     });
@@ -2789,7 +3132,7 @@ fn a_picture_with_the_whole_scene_serves_any_pan() {
     let line = |id, a, b| super::Item { id, layer: 1, color: 0xffffffff, shape: Shape::Line(a, b, 0.01) };
     let mut scene = Scene::new(vec![line(1, [0., 0.], [10., 5.])]);
     let frame = [44., 32., 800., 600.];
-    let mesh = Mesh { transform: Transform { scale: 20., offset: [10., 10.], flipped: false }, size: [800., 600.], chunks: Vec::new() };
+    let mesh = Mesh { transform: Transform { scale: 20., offset: [10., 10.], flipped: false }, size: [800., 600.], margin: MARGIN, chunks: Vec::new(), display: Vec::new() };
     let at = |scale, x| Transform { scale, offset: [x, 42.], flipped: false };
     assert!(mesh.covers(at(20., 54.), frame, &scene));
     assert!(mesh.covers(at(20., -5000.), frame, &scene), "nothing was left out that the pan could bring in");
@@ -3106,6 +3449,121 @@ fn where_the_vertices_go() {
 }
 
 #[test]
+#[ignore = "real Blood library and KB_TEST_BOARD: full CPU pipeline timing breakdown"]
+fn profile_board_pipeline() {
+    let path = std::path::PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+    let t0 = std::time::Instant::now();
+    let mut doc = crate::engine::Document::open(&path).unwrap();
+    let t_open = t0.elapsed();
+    let t1 = std::time::Instant::now();
+    let scene = doc.scene().unwrap();
+    let t_scene = t1.elapsed();
+    let t2 = std::time::Instant::now();
+    let unrouted = doc.unrouted().unwrap();
+    let t_unrouted = t2.elapsed();
+
+    let frame = [0., 0., 1400., 900.];
+    let t3 = std::time::Instant::now();
+    let prepared = prepare(&scene, frame);
+    let t_prep = t3.elapsed();
+    let chunks = prepared.cache.mesh.chunks.len();
+    let raw_paths: usize = prepared.cache.mesh.chunks.iter().map(|c| c.paths.len()).sum();
+    let draw_paths = prepared.cache.mesh.draw_path_count();
+    let total_verts = prepared.cache.mesh.vertices();
+    let max_path_verts = if !prepared.cache.mesh.display.is_empty() {
+        prepared.cache.mesh.display.iter().map(|(p, _, _)| p.vertex_count()).max().unwrap_or(0)
+    } else {
+        prepared.cache.mesh.chunks.iter().flat_map(|c| c.paths.iter()).map(|(p, _)| p.vertex_count()).max().unwrap_or(0)
+    };
+    let non_empty_chunks = prepared.cache.mesh.chunks.iter().filter(|c| !c.paths.is_empty()).count();
+    eprintln!(
+        "LOAD: open={:.1}ms scene={:.1}ms unrouted={:.1}ms ({} airwires) prepare={:.1}ms",
+        t_open.as_secs_f64() * 1000.0,
+        t_scene.as_secs_f64() * 1000.0,
+        t_unrouted.as_secs_f64() * 1000.0,
+        unrouted.len(),
+        t_prep.as_secs_f64() * 1000.0,
+    );
+    eprintln!(
+        "SCENE: items={} revisions={} net_labels={} worksheet={} | MESH(1x): chunks={chunks} (nonempty={non_empty_chunks}) raw_paths={raw_paths} draw_paths={draw_paths} verts={total_verts} max_path={max_path_verts}",
+        scene.items.len(),
+        scene.revisions.len(),
+        scene.net_labels.len(),
+        scene.worksheet.len(),
+    );
+
+    // Item breakdown by layer & shape
+    let mut by_layer = std::collections::BTreeMap::<i32, usize>::new();
+    let mut by_shape = std::collections::BTreeMap::<&'static str, usize>::new();
+    for item in scene.items.iter() {
+        *by_layer.entry(item.layer).or_default() += 1;
+        let k = match &item.shape {
+            Shape::Line(..) => "Line",
+            Shape::Circle(..) => "Circle",
+            Shape::Polygon(_, w) if *w > 0. => "PolyStroke",
+            Shape::Polygon(..) => "PolyFill",
+            Shape::Text(..) => "Text",
+            Shape::Strokes(..) => "Strokes",
+            Shape::Rect(..) => "Rect",
+            Shape::Arc(..) => "Arc",
+        };
+        *by_shape.entry(k).or_default() += 1;
+    }
+    eprintln!("SHAPES: {by_shape:?}");
+    eprintln!("LAYERS(top): {:?}", by_layer);
+
+    let [l, u, r, d] = scene.bounds.unwrap();
+    let fit = (frame[2] / (r - l)).min(frame[3] / (d - u)) * 0.9;
+    let cx = (l + r) * 0.5;
+    let cy = (u + d) * 0.5;
+
+    for zoom in [1.0, 2.0, 5.0, 15.0, 40.0] {
+        let scale = fit * zoom;
+        let t = Transform { scale, offset: [frame[2] * 0.5 - cx * scale, frame[3] * 0.5 - cy * scale], flipped: false };
+        let mut view = Viewport::default();
+        view.measure(frame);
+        view.set_camera([cx, cy], scale);
+
+        let tg = std::time::Instant::now();
+        let mut gb = Batch::default();
+        gb.grid(&view, frame, false, scene.grid_colors);
+        gb.flush();
+        let d_grid = tg.elapsed();
+
+        let tl = std::time::Instant::now();
+        let mut lb = Batch::default();
+        draw_net_labels(&mut lb, &scene, t, frame, false);
+        lb.flush();
+        let d_labels = tl.elapsed();
+
+        let to = std::time::Instant::now();
+        let mut ob = Batch::default();
+        overlays(&mut ob, &scene, t, frame, false, false);
+        ob.flush();
+        let d_over = to.elapsed();
+
+        let tm = std::time::Instant::now();
+        let p_zoom = Prepared::at(&scene, frame, Some(([cx, cy], scale)));
+        let d_mesh = tm.elapsed();
+        let zp = p_zoom.cache.mesh.draw_path_count();
+        let zv = p_zoom.cache.mesh.vertices();
+
+        eprintln!(
+            "ZOOM {zoom:>4.1}x (scale={scale:>6.2}px/mm): rebuild={:>6.1}ms ({zp:>5}p, {zv:>7}v) | grid={:>5.2}ms ({}v) | labels={:>5.2}ms ({}p, {}v) | over={:>5.2}ms ({}p, {}v)",
+            d_mesh.as_secs_f64() * 1000.0,
+            d_grid.as_secs_f64() * 1000.0,
+            gb.vertices(),
+            d_labels.as_secs_f64() * 1000.0,
+            lb.paths.len(),
+            lb.vertices(),
+            d_over.as_secs_f64() * 1000.0,
+            ob.paths.len(),
+            ob.vertices(),
+        );
+    }
+}
+
+#[test]
 fn a_directive_label_stays_in_sight_while_it_is_selected() {
     use super::{Item, class};
     let mut scene = Scene::new(vec![Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Circle([10., 10.], 1., 0.) }]);
@@ -3202,9 +3660,9 @@ fn upright_angle_and_net_labels_draw_when_zoomed_in() {
 
     let mut scene = Scene::default();
     scene.net_labels = vec![
-        NetLabel { kind: NetLabelKind::Pad, layer: 0, item_id: 1, pos: [10.0, 10.0], size: [1.6, 0.8], angle: 0.0, text: "GND".into() },
-        NetLabel { kind: NetLabelKind::Track, layer: 0, item_id: 2, pos: [20.0, 10.0], size: [6.0, 0.5], angle: 0.0, text: "+48V".into() },
-        NetLabel { kind: NetLabelKind::Via, layer: -1, item_id: 3, pos: [30.0, 10.0], size: [0.8, 0.4], angle: 0.0, text: "GND".into() },
+        NetLabel { kind: NetLabelKind::Pad, layer: 0, item_id: 1, pos: [10.0, 10.0], size: [1.6, 0.8], angle: 0.0, text: "GND".into(), text_w: super::text_width("GND") },
+        NetLabel { kind: NetLabelKind::Track, layer: 0, item_id: 2, pos: [20.0, 10.0], size: [6.0, 0.5], angle: 0.0, text: "+48V".into(), text_w: super::text_width("+48V") },
+        NetLabel { kind: NetLabelKind::Via, layer: -1, item_id: 3, pos: [30.0, 10.0], size: [0.8, 0.4], angle: 0.0, text: "GND".into(), text_w: super::text_width("GND") },
     ].into();
     let count = |scale: f64| {
         let mut b = Batch::default();
@@ -3290,4 +3748,61 @@ fn toggle_bounding_boxes_draws_visible_item_boxes_only() {
     assert!(pad_sel.contains(&0xff40ffff), "parent footprint union stays magenta: {pad_sel:x?}");
     assert!(pad_sel.contains(&0xff3030ff), "selected pad1 draws red box: {pad_sel:x?}");
     assert!(pad_sel.contains(&0xb0b0b0cc), "unselected pad2 draws grey box: {pad_sel:x?}");
+}
+
+#[test]
+fn coalesced_mesh_and_zoom_octave_reduce_draw_calls() {
+    use super::{Item, NetLabel, NetLabelKind};
+    let items: Vec<Item> = (0..CHUNK * 2 + 16)
+        .map(|i| Item {
+            id: i as u64 + 1,
+            layer: 0,
+            color: 0xc4302eff,
+            shape: Shape::Line([i as f64 * 0.2, 0.0], [i as f64 * 0.2 + 0.15, 0.5], 0.1),
+        })
+        .collect();
+    let scene = Scene::new(items);
+    let t = Transform { scale: 10.0, offset: [0.0, 0.0], flipped: false };
+    let mut chunks = Vec::new();
+    for chunk_idx in 0..70 {
+        let mut b = Batch::default();
+        b.line(0xc4302eff, [chunk_idx as f64 * 2.0, 0.0], [chunk_idx as f64 * 2.0 + 1.0, 2.0], 1.0);
+        b.flush();
+        chunks.push(Arc::new(b));
+    }
+    let mut mesh = Mesh {
+        transform: t,
+        size: [800.0, 600.0],
+        margin: f64::INFINITY,
+        chunks,
+        display: Vec::new(),
+    };
+    assert_eq!(mesh.draw_path_count(), 70);
+    mesh.coalesce();
+    assert_eq!(mesh.draw_path_count(), 1, "70 consecutive same-color chunks must coalesce to 1 GPU draw call");
+
+    let frame = [0.0, 0.0, 800.0, 600.0];
+    assert!(mesh.covers_zoomed(Transform { scale: 10.0 * 1.5, offset: [-5000.0, 3000.0], flipped: false }, frame, &scene));
+    assert!(mesh.covers_zoomed(Transform { scale: 10.0 * 0.6, offset: [9000.0, -4000.0], flipped: false }, frame, &scene));
+    assert!(!mesh.covers_zoomed(Transform { scale: 10.0 * 2.2, offset: [0.0, 0.0], flipped: false }, frame, &scene));
+    assert!(!mesh.covers_zoomed(Transform { scale: 10.0, offset: [0.0, 0.0], flipped: true }, frame, &scene));
+
+    let mut label_scene = Scene::default();
+    label_scene.net_labels = (0..40)
+        .map(|i| NetLabel {
+            kind: NetLabelKind::Via,
+            layer: -1,
+            item_id: i as u64 + 1,
+            pos: [i as f64 * 2.0, 10.0],
+            size: [0.8, 0.4],
+            angle: 0.0,
+            text: "GND".into(),
+            text_w: super::text_width("GND"),
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let mut lb = Batch::default();
+    draw_net_labels(&mut lb, &label_scene, Transform { scale: 50.0, offset: [0.0, 0.0], flipped: false }, [0.0, 0.0, 5000.0, 1000.0], false);
+    lb.flush();
+    assert_eq!(lb.paths.len(), 2, "40 via net labels (backdrop + foreground) should emit 2 GPU paths, got {}", lb.paths.len());
 }

@@ -201,6 +201,8 @@ pub struct NetLabel {
     pub angle: f64,
     /// Net name text (interned across items sharing a net).
     pub text: Arc<str>,
+    /// Precomputed Newstroke width (`text_width(&text).max(0.75)`) so per-frame painting never rescans text.
+    pub text_w: f64,
 }
 /// Signed-zero width sentinel on `Shape::Polygon` marking a filled ink polygon (outline-font
 /// glyphs and knockout text plates). `-0.0 == 0.0` keeps every geometric/measurement consumer

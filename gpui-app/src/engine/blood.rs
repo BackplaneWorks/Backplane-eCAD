@@ -1094,17 +1094,59 @@ impl Doc {
                 _ => inner.unwrap_or(usize::MAX - 2),
             })
         }).collect();
-        // Back non-copper layers (absent from `depth`) sort at rank 0 before B.Cu/inner/F.Cu zones.
-        let rank = |pass: usize, layer: i32| {
-            if pass < 3 {
-                depth.get(&layer).map_or(0, |&d| usize::MAX - d)
-            } else {
-                0
+        // Group every board pass deterministically by layer/kind so same-color primitives
+        // form long contiguous runs instead of fragmenting into thousands of GPU draw calls.
+        let back_silk = self.layers.iter().find(|l| l.name == "B.SilkS").map(|l| l.id);
+        let front_silk = self.layers.iter().find(|l| l.name == "F.SilkS").map(|l| l.id);
+        let edge_cuts = self.layers.iter().find(|l| l.name == "Edge.Cuts").map(|l| l.id);
+        let margin_layer = self.layers.iter().find(|l| l.name == "Margin").map(|l| l.id);
+        let front_color = front.and_then(|id| colors.get(&id).copied());
+        let rank = |pass: usize, item: &Item| -> usize {
+            if info.kind != KB_DOC_BOARD {
+                return 0;
+            }
+            match pass {
+                0 => {
+                    if let Some(&d) = depth.get(&item.layer) {
+                        1000 + (usize::MAX - 1000 - d)
+                    } else if Some(item.layer) == back_silk {
+                        900
+                    } else {
+                        1 + (item.layer.max(0) as usize).min(800)
+                    }
+                }
+                1 | 2 => depth.get(&item.layer).map_or(0, |&d| usize::MAX - d),
+                6 => {
+                    if item.color == crate::canvas::TH_PAD_COLOR {
+                        1
+                    } else if Some(item.layer) == front && Some(item.color) == front_color {
+                        0
+                    } else {
+                        // Group via copper rings by layer so multi-layer vias don't flip color
+                        // 10+ times per via across thousands of vias.
+                        2 + (item.layer.max(0) as usize)
+                    }
+                }
+                7 => {
+                    if Some(item.layer) == edge_cuts {
+                        2200
+                    } else if Some(item.layer) == margin_layer {
+                        2100
+                    } else if Some(item.layer) == front_silk {
+                        2000
+                    } else if item.layer < 0 {
+                        3000
+                    } else {
+                        100 + (item.layer as usize).min(1800)
+                    }
+                }
+                8 => usize::from(item.layer != KB_LAYER_HOLE as i32),
+                _ => 0,
             }
         };
         if info.kind == KB_DOC_BOARD {
-            for (n, pass) in passes[..3].iter_mut().enumerate() {
-                pass.sort_by_key(|(i, _)| rank(n, i.layer));
+            for (n, pass) in passes.iter_mut().enumerate() {
+                pass.sort_by_key(|(i, _)| rank(n, i));
             }
         }
         if infer {
@@ -1126,6 +1168,7 @@ impl Doc {
             passes[7].retain(|(_, i)| !self.redrawn(*i));
             // Notes are above the holes, or a mark could not be seen in a large one.
             passes[8].extend(drills);
+            passes[8].sort_by_key(|(i, _)| rank(8, i));
         }
         self.text_boxes.extend(new_text_boxes);
         profile.mark("scene_draw");
@@ -1204,6 +1247,7 @@ impl Doc {
     /// What a scene has apart from the shapes of the items.
     fn finish(&mut self, mut scene: Scene) -> R<()> {
         if self.kind == KB_DOC_BOARD {
+            scene.copper_layers = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
             scene.tethers = self.drawn_tethers();
             scene.net_labels = self.drawn_net_labels(&scene);
             scene.hidden.extend(
@@ -1229,7 +1273,7 @@ impl Doc {
     fn drawn_net_labels(&self, scene: &Scene) -> std::sync::Arc<[crate::canvas::NetLabel]> {
         use crate::canvas::{NetLabel, NetLabelKind};
         let copper: std::collections::HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
-        let mut interned: HashMap<(u32, u32), std::sync::Arc<str>> = HashMap::new();
+        let mut interned: HashMap<(u32, u32), (std::sync::Arc<str>, f64)> = HashMap::new();
         let mut seen_owner: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut labels = Vec::new();
         for (item, &owner) in scene.items().iter().zip(self.owners.iter()) {
@@ -1251,16 +1295,17 @@ impl Doc {
             if matches!(kind, NetLabelKind::Pad | NetLabelKind::Via) && !seen_owner.insert(owner) {
                 continue;
             }
-            let text = if let Some(s) = interned.get(&(t.net_off as u32, t.net_len as u32)) {
-                s.clone()
+            let (text, text_w) = if let Some((s, w)) = interned.get(&(t.net_off as u32, t.net_len as u32)) {
+                (s.clone(), *w)
             } else {
                 let Ok(raw) = self.text_at(t.net_off, t.net_len) else { continue };
                 if raw.is_empty() {
                     continue;
                 }
                 let arc: std::sync::Arc<str> = std::sync::Arc::from(raw);
-                interned.insert((t.net_off as u32, t.net_len as u32), arc.clone());
-                arc
+                let w = crate::canvas::text_width(raw).max(0.75);
+                interned.insert((t.net_off as u32, t.net_len as u32), (arc.clone(), w));
+                (arc, w)
             };
             match (kind, &item.shape) {
                 (NetLabelKind::Track, Shape::Line(a, b, w)) => {
@@ -1276,6 +1321,7 @@ impl Doc {
                             size: [len, *w],
                             angle: (-dy).atan2(dx).to_degrees(),
                             text,
+                            text_w,
                         });
                     }
                 }
@@ -1289,6 +1335,7 @@ impl Doc {
                             size: [*r * 2.0, *r * 2.0],
                             angle: 0.0,
                             text,
+                            text_w,
                         });
                     }
                 }
@@ -1335,7 +1382,7 @@ impl Doc {
                         _ => None,
                     };
                     if let Some((pos, size, angle)) = geom {
-                        labels.push(NetLabel { kind, layer, item_id: item.id, pos, size, angle, text });
+                        labels.push(NetLabel { kind, layer, item_id: item.id, pos, size, angle, text, text_w });
                     }
                 }
                 _ => {}

@@ -239,7 +239,7 @@ impl Steady {
         self.items.iter().flat_map(|r| &items[r.clone()])
     }
     /// Put each new shape in the place of an old one. When they do not go one for one, everything is given back.
-    pub(super) fn patch(self, doc: &Doc, passes: [Vec<Entry>; 9], rank: impl Fn(usize, i32) -> usize) -> Result<Patched, (Before, [Vec<Entry>; 9])> {
+    pub(super) fn patch(self, doc: &Doc, passes: [Vec<Entry>; 9], rank: impl Fn(usize, &Item) -> usize) -> Result<Patched, (Before, [Vec<Entry>; 9])> {
         let mut old = self.before;
         let (Some(low), Some(high)) = (self.items.first().map(|r| r.start as u32), self.items.last().map(|r| r.end as u32)) else {
             return Err((old, passes));
@@ -261,8 +261,8 @@ impl Steady {
         for (n, (pass, &end)) in passes.iter().zip(&old.keep.ends).enumerate() {
             let first = places.len();
             places.extend((start..end).filter(|&i| changed(old.owners[i])));
-            let was = places[first..].iter().map(|&i| (rank(n, old.scene.items()[i].layer), root(old.owners[i])));
-            if !was.eq(pass.iter().map(|(item, owner)| (rank(n, item.layer), root(*owner)))) {
+            let was = places[first..].iter().map(|&i| (rank(n, &old.scene.items()[i]), root(old.owners[i])));
+            if !was.eq(pass.iter().map(|(item, owner)| (rank(n, item), root(*owner)))) {
                 return Err((old, passes));
             }
             start = end;
@@ -301,7 +301,7 @@ impl Carry {
         self.before.keep.nets.get(*self.was.get(item)? as usize).copied()
     }
     /// Put the new shapes among the kept ones, each pass in the order of `rank` and of the items.
-    pub(super) fn merge(&self, passes: [Vec<Entry>; 9], rank: impl Fn(usize, i32) -> usize) -> Merged {
+    pub(super) fn merge(&self, passes: [Vec<Entry>; 9], rank: impl Fn(usize, &Item) -> usize) -> Merged {
         let old = &self.before;
         let count = old.owners.len() + passes.iter().map(Vec::len).sum::<usize>();
         let mut out = Merged {
@@ -314,7 +314,7 @@ impl Carry {
         let old_boxes = old.scene.boxes();
         let mut start = 0;
         for (n, (pass, &end)) in passes.into_iter().zip(&old.keep.ends).enumerate() {
-            let place = |item: &Item, owner: u32| (rank(n, item.layer), self.root[owner as usize]);
+            let place = |item: &Item, owner: u32| (rank(n, item), self.root[owner as usize]);
             let mut fresh = pass.into_iter().peekable();
             for i in start..end {
                 let owner = self.now[old.owners[i] as usize];
