@@ -502,15 +502,16 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
 
     let dir = kicad_cli.paths.parent(dest)
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => return error("Failed to create $dir") } }
-    std.sys.Stdio.write_out("Found $viol_count violations\nFound $unconn_count unconnected items\n${if compared { "Found $parity_count schematic parity issues\n" } else { "" }}") catch { _ => return 4 }
+    std.sys.Stdio.write_out(std.bytes.of_str(kicad_cli.paths.text_mode("Found $viol_count violations\nFound $unconn_count unconnected items\n${if compared { "Found $parity_count schematic parity issues\n" } else { "" }}"))) catch { _ => return 4 }
     // Once more: folders were made and time has passed.
     if is_the_board(dest, path) { return 4 }
-    if !kicad_cli.paths.publish_bytes(dest, out.view_of()) {
+    let report_bytes = kicad_cli.paths.text_plot(move out)
+    if !kicad_cli.paths.publish_bytes(dest, report_bytes.view_of()) {
         std.sys.Stdio.eprintln("Unable to save DRC report to $dest")
         return 4
     }
     let total = viol_count + unconn_count + parity_count
-    std.sys.Stdio.write_out("Saved DRC Report to $dest\n") catch { _ => return 4 }
+    std.sys.Stdio.write_out(std.bytes.of_str(kicad_cli.paths.text_mode("Saved DRC Report to $dest\n"))) catch { _ => return 4 }
     if saving {
         for loss in kicad_cli.upgrade.tail_losses(path, original.view_of()) {
             std.sys.Stdio.eprintln("Failed to save board: saving would discard $loss.")
@@ -524,7 +525,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         let now = std.sys.Fs.read(path) catch { _ => { std.sys.Stdio.eprintln("Failed to save board."); return 4 } }
         if now != original { std.sys.Stdio.eprintln("Failed to save board: it was changed while DRC ran."); return 4 }
         kicad_cli.paths.save_bytes(path, std.bytes.of_str(kicad_cli.paths.text_mode(text))) catch { _ => { std.sys.Stdio.eprintln("Failed to save board."); return 4 } }
-        std.sys.Stdio.write_out("Saved board\n") catch { _ => return 4 }
+        std.sys.Stdio.write_out(std.bytes.of_str(kicad_cli.paths.text_mode("Saved board\n"))) catch { _ => return 4 }
     }
     if exit_code && total != 0 { 5 } else { 0 }
 }
