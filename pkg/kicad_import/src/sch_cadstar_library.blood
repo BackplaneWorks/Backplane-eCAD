@@ -1,0 +1,647 @@
+namespace kicad_import
+
+// The parts libraries of CADSTAR, `.lib`, drawn with the symbols of a `.csa`: what `sym upgrade` makes of them.
+// KiCad reads them with a grammar whose rules take what they match at once, also where a longer rule then fails, so every
+// rule is one function here, in KiCad's order (common/io/cadstar/cadstar_parts_lib_grammar.h).
+
+/// What a text of the grammar stops at, besides the end of its line.
+enum CadStop { Nothing, Bracket, Quote, Tick, Open, Name, About, Space, LastBracket }
+
+struct CadPartPin { id: i64 = 0, kind: str = "passive" }
+
+struct CadPartDrawing { name: str = "", other: str = "", pins: Vec<CadPartPin> = [] }
+
+/// A part of the library. What is not there is .None, as what is there may be empty.
+struct CadLibPart {
+    /// The name, and how it reads in a message.
+    name: str = "", printed: str = "", number: Option<str> = .None, version: Option<str> = .None, about: str = "", foot: str = "", foot_other: str = "", value: str = ""
+    stem: str = "", model: Option<str> = .None, accepted: Option<str> = .None, shows_pins: bool = true
+    names: Map<i64, str> = Map.new(), labels: Map<i64, str> = Map.new()
+    /// The attributes by kind: the user's, those of schematics, of boards, of both and of parts.
+    extras: Vec<Vec<(Vec<u8>, str)>> = [[], [], [], [], []]
+    drawings: Vec<CadPartDrawing> = [], hidden: Vec<(Vec<u8>, str, Vec<CadPartPin>)> = []
+}
+
+struct CadPartsReader {
+    d: Vec<u8>, at: u64 = 0
+    /// The text read last, until something takes it.
+    held: Vec<u8> = [], title: Vec<u8> = [], signal: Vec<u8> = [], number: i64 = 0
+    pin: CadPartPin = CadPartPin {}, pins: Vec<CadPartPin> = [], drawing: CadPartDrawing = CadPartDrawing {}
+    part: CadLibPart = CadLibPart {}, met: Set<str> = Set.new(), all: Vec<CadLibPart> = []
+}
+
+/// Bytes as KiCad has them in a field: nothing at all if they are no UTF-8.
+fn cad_plain(d: [u8]) -> str {
+    for i in 0..d.len() { if d[i] == 0 { return cad_plain(d[0..i]) } }
+    std.text.from_utf8_slice(d[0..d.len()]) ?? ""
+}
+
+/// The same where KiCad puts them into words of its own.
+fn cad_printed(d: [u8]) -> str {
+    let s = cad_plain(d)
+    if s.is_empty() && !d.is_empty() && d[0] != 0 { "(null)" } else { s }
+}
+
+fn CadPartsReader.byte(o: CadPartsReader, i: u64) -> i64 { if i < o.d.len() { o.d[i].to_i64() } else { -1 } }
+fn CadPartsReader.fresh(o: CadPartsReader) -> bool { o.at == 0 || o.d[o.at - 1] == '\n' }
+fn cad_blank(b: i64) -> bool { b == 32 || b == 9 }
+fn cad_digit(b: i64) -> bool { b >= 48 && b <= 57 }
+fn cad_letter(b: i64) -> bool { b >= 65 && b <= 90 || b >= 97 && b <= 122 }
+
+/// Where the line goes on after its end at `i`, or nothing if it does not end there.
+fn CadPartsReader.past_end(o: CadPartsReader, i: u64) -> Option<u64> {
+    if o.byte(i) == 10 { return .Some(i + 1) }
+    if o.byte(i) == 13 && o.byte(i + 1) == 10 { .Some(i + 2) } else { .None }
+}
+
+fn CadPartsReader.line_end(mut o: CadPartsReader) -> bool { if o.past_end(o.at) is .Some(n) { o.at = n; true } else { false } }
+
+/// A line that goes on in the next.
+fn CadPartsReader.goes_on(mut o: CadPartsReader) -> bool {
+    if o.byte(o.at) != 38 { return false }
+    if o.past_end(o.at + 1) is .Some(n) { o.at = n; true } else { false }
+}
+
+fn CadPartsReader.blanks(mut o: CadPartsReader) -> bool { let from = o.at; while cad_blank(o.byte(o.at)) { o.at += 1 }; o.at > from }
+
+/// Blanks, and ends of lines that go on.
+fn CadPartsReader.gaps(mut o: CadPartsReader) -> bool {
+    let from = o.at
+    while o.blanks() || o.goes_on() {}
+    o.at > from
+}
+
+fn CadPartsReader.one(mut o: CadPartsReader, b: i64) -> bool { if o.byte(o.at) == b { o.at += 1; true } else { false } }
+
+/// A word of the format in letters of either size.
+fn CadPartsReader.word(mut o: CadPartsReader, w: str) -> bool {
+    if o.at + w.len() > o.d.len() { return false }
+    for i in 0..w.len() {
+        let b = o.d[o.at + i]
+        if b >= 'a' && b <= 'z' { b -= 32 }
+        if b != w.byte(i) { return false }
+    }
+    o.at += w.len()
+    true
+}
+
+/// A whole number, the largest one for any that is larger.
+fn CadPartsReader.whole(mut o: CadPartsReader) -> Option<i64> {
+    let from = o.at
+    let v: i64 = 0
+    while cad_digit(o.byte(o.at)) {
+        let n = o.byte(o.at) - 48
+        v = if v > (9223372036854775807 - n) / 10 { 9223372036854775807 } else { v * 10 + n }
+        o.at += 1
+    }
+    if o.at > from { .Some(v) } else { .None }
+}
+
+fn CadPartsReader.stops(o: CadPartsReader, stop: CadStop) -> bool {
+    let b = o.byte(o.at)
+    match stop {
+        .Nothing => false, .Bracket => b == 41, .Quote => b == 34, .Tick => b == 39, .Space => cad_blank(b),
+        .LastBracket => b == 41 && (o.at + 1 == o.d.len() || o.past_end(o.at + 1).is_some()),
+        _ => {
+            let i = o.at
+            while cad_blank(o.byte(i)) { i += 1 }
+            let c = o.byte(i)
+            match stop { .Open => c == 40, .About => c == 59, _ => c == 40 || c == 58 || c == 59 }
+        }
+    }
+}
+
+/// Adds to the text held what comes before `stop`, over lines that go on.
+fn CadPartsReader.text(mut o: CadPartsReader, stop: CadStop) -> bool {
+    let some = false
+    loop {
+        let from = o.at
+        while o.at < o.d.len() && o.past_end(o.at).is_none() && !(o.d[o.at] == '&' && o.past_end(o.at + 1).is_some()) && !o.stops(stop) { o.at += 1 }
+        if o.at == from { return some }
+        for i in from..o.at { o.held.push(o.d[i]) }
+        some = true
+        let _ = o.goes_on()
+    }
+}
+
+fn CadPartsReader.within(mut o: CadPartsReader, sign: i64, stop: CadStop) -> bool {
+    let from = o.at
+    if o.one(sign) && o.text(stop) && o.one(sign) { return true }
+    o.at = from
+    false
+}
+
+fn CadPartsReader.quoted_or(mut o: CadPartsReader, stop: CadStop) -> bool { o.within(34, .Quote) || o.text(stop) }
+
+/// A text in brackets, `last` on its line or not.
+fn CadPartsReader.bracketed(mut o: CadPartsReader, last: bool) -> bool {
+    let from = o.at
+    let _ = o.blanks()
+    if o.one(40) && o.quoted_or(if last { .LastBracket } else { .Bracket }) && o.one(41) && (!last || o.at == o.d.len() || o.line_end()) { return true }
+    o.at = from
+    false
+}
+
+fn CadPartsReader.taken(mut o: CadPartsReader) -> Vec<u8> { let out = o.held.clone(); o.held = []; out }
+fn CadPartsReader.said(mut o: CadPartsReader) -> str { cad_plain(o.taken()) }
+
+/// Ends the reading with KiCad's words for it. What was read before counts.
+fn cad_halt(at: u64, what: str) -> Broken { broken("$at|$what") }
+
+/// Notes that a rule was met for the part, which each may be once.
+fn CadPartsReader.once(mut o: CadPartsReader, from: u64, rule: str) -> bool fails { Broken } {
+    let _ = o.line_end()
+    if !o.met.insert(rule.clone()) { fail cad_halt(from, "$rule was already defined for this part!") }
+    true
+}
+
+/// `*WORD` at the start of a line, and blanks after it if `apart`.
+fn CadPartsReader.star(mut o: CadPartsReader, w: str, apart: bool) -> bool { o.fresh() && o.word(w) && (!apart || o.blanks()) }
+
+fn CadPartsReader.empty_line(mut o: CadPartsReader) -> bool {
+    let from = o.at
+    if o.fresh() { let _ = o.blanks(); if o.line_end() { return true } }
+    o.at = from
+    false
+}
+
+fn CadPartsReader.format(mut o: CadPartsReader) -> bool {
+    let from = o.at
+    if o.fresh() && o.one(35) {
+        let _ = o.blanks()
+        if o.word("FORMAT") { let _ = o.blanks(); if o.whole().is_some() { let _ = o.line_end(); return true } }
+    }
+    o.at = from
+    false
+}
+
+/// A node of the tree of parts, which KiCad reads and does not use.
+fn CadPartsReader.node(mut o: CadPartsReader) -> bool {
+    let from = o.at
+    if o.fresh() && o.one(43) && o.one(78) && o.whole().is_some() && o.gaps() {
+        let back = o.at
+        if !(o.one(78) && o.whole().is_some()) { o.at = back }
+        let _ = o.gaps()
+        if o.within(39, .Tick) {
+            o.held = []
+            let _ = o.gaps()
+            while o.within(39, .Tick) { o.held = []; let _ = o.gaps() }
+            let _ = o.line_end()
+            return true
+        }
+    }
+    o.at = from
+    false
+}
+
+/// The line that starts a part.
+fn CadPartsReader.header(mut o: CadPartsReader) -> bool fails { Broken } {
+    if !o.fresh() || !o.one(46) { return false }
+    if !o.text(.Name) { fail cad_halt(o.at, "parse error matching CADSTAR_PARTS_LIB::PART_NAME") }
+    let called = o.taken()
+    o.part.printed = cad_printed(called)
+    o.part.name = cad_plain(called)
+    if o.bracketed(false) { o.part.number = .Some(o.said()) }
+    for (sign, stop) in [(58i64, CadStop.About), (59i64, CadStop.Nothing)] {
+        let back = o.at
+        let _ = o.blanks()
+        if !(o.one(sign) && o.text(stop)) { o.at = back; continue }
+        if sign == 58 { o.part.version = .Some(o.said()) } else { o.part.about = o.said() }
+    }
+    let _ = o.line_end()
+    true
+}
+
+/// `number=text` after a gap, as often as it comes: the pins' names or their `labels`.
+fn CadPartsReader.pin_texts(mut o: CadPartsReader, labels: bool) -> bool {
+    let some = false
+    loop {
+        let from = o.at
+        if !o.gaps() { return some }
+        if o.whole() is .Some(n) { o.number = n } else { o.at = from; return some }
+        if !o.one(61) { o.at = from; return some }
+        if labels {
+            if !o.quoted_or(.Space) { o.at = from; return some }
+            let words = o.said()
+            if !o.part.labels.contains(o.number) { o.part.labels.insert(o.number, words) }
+        } else {
+            let start = o.at
+            while cad_digit(o.byte(o.at)) || cad_letter(o.byte(o.at)) { o.at += 1 }
+            if o.at == start || o.at - start > 10 { o.at = from; return some }
+            o.held = o.d[start..o.at].to_vec()
+            let words = o.said()
+            if !o.part.names.contains(o.number) { o.part.names.insert(o.number, words) }
+        }
+        some = true
+    }
+}
+
+/// Pins that are the same: `1=2=3`.
+fn CadPartsReader.same_pins(mut o: CadPartsReader) -> bool {
+    let from = o.at
+    if o.gaps() && o.whole().is_some() {
+        let more = false
+        loop {
+            let back = o.at
+            if o.one(61) { let _ = o.gaps(); if o.whole().is_some() { more = true; continue } }
+            o.at = back
+            break
+        }
+        if more { return true }
+    }
+    o.at = from
+    false
+}
+
+/// Lines of pins that may change places, after the line that names their kind.
+fn CadPartsReader.swaps(mut o: CadPartsReader, w: str) -> bool {
+    let from = o.at
+    if o.star("*SYM", false) {
+        let _ = o.blanks()
+        if o.text(.Nothing) { o.held = [] }
+        let _ = o.line_end()
+        let some = false
+        loop {
+            let back = o.at
+            if !(o.star(w, true) && o.whole().is_some()) { o.at = back; break }
+            loop {
+                let here = o.at
+                if !(o.gaps() && o.whole().is_some()) { o.at = here; break }
+            }
+            let _ = o.line_end()
+            some = true
+        }
+        if some { return true }
+    }
+    o.at = from
+    false
+}
+
+/// An attribute of the user's own.
+fn CadPartsReader.own_attribute(mut o: CadPartsReader) -> bool fails { Broken } {
+    let from = o.at
+    if !o.fresh() || !o.one(42) || !o.quoted_or(.Space) { o.at = from; return false }
+    o.title = o.taken()
+    if !o.blanks() || !o.text(.Nothing) { o.at = from; return false }
+    let _ = o.line_end()
+    let name = cad_plain(o.title)
+    if o.part.extras[0].any({ x => x.0 == o.title }) { fail cad_halt(from, "Duplicate attribute name '$name'") }
+    if ["VALUE", "PNM", "PLB", "EQU", "SYM", "INT", "EXT", "DFN", "NGS", "NPV", "STM", "MXP", "SPI", "PAC"].any({ w => w == name }) {
+        fail cad_halt(from, "Invalid use of in-built attribute name '$name'. Either the attribute was already defined for this part or it has an unexpected syntax.")
+    }
+    let words = o.said()
+    o.part.extras[0].push((o.title.clone(), words))
+    true
+}
+
+/// An attribute of CADSTAR's own, of the kind that its first sign tells.
+fn CadPartsReader.attribute(mut o: CadPartsReader, sign: i64, kind: u64) -> bool fails { Broken } {
+    let from = o.at
+    if !o.fresh() || !o.one(sign) { o.at = from; return false }
+    let _ = o.one(33)
+    if !o.quoted_or(.Open) { o.at = from; return false }
+    o.title = o.taken()
+    if !o.bracketed(true) { o.at = from; return false }
+    if o.part.extras[kind].any({ x => x.0 == o.title }) { fail cad_halt(from, "Duplicate attribute name '${cad_plain(o.title)}'") }
+    let words = o.said()
+    o.part.extras[kind].push((o.title.clone(), words))
+    true
+}
+
+/// One of the lines that a part may have in any order.
+fn CadPartsReader.detail(mut o: CadPartsReader) -> bool fails { Broken } {
+    let from = o.at
+    if o.star("*VALUE", true) && o.text(.Nothing) { o.part.value = o.said(); return o.once(from, "PART_VALUE")? }
+    o.at = from
+    if o.star("*PNM", false) && o.pin_texts(false) { let _ = o.line_end(); return true }
+    o.at = from
+    if o.star("*PLB", false) && o.pin_texts(true) { let _ = o.line_end(); return true }
+    o.at = from
+    if o.star("*EQU", false) && o.same_pins() {
+        loop { let back = o.at; if !(o.one(44) && o.same_pins()) { o.at = back; break } }
+        let _ = o.line_end()
+        return true
+    }
+    o.at = from
+    if o.swaps("*INT") || o.swaps("*EXT") { return true }
+    if o.star("*DFN", true) && o.text(.Nothing) { o.held = []; return o.once(from, "DFN_LINE")? }
+    o.at = from
+    if o.star("*NGS", false) { return o.once(from, "NGS_LINE")? }
+    if o.star("*NPV", false) { o.part.shows_pins = false; return o.once(from, "NPV_LINE")? }
+    if o.star("*STM", true) && o.text(.Nothing) { o.part.stem = o.said(); return o.once(from, "STM_LINE")? }
+    o.at = from
+    if o.star("*MXP", true) && o.whole().is_some() { return o.once(from, "MXP_LINE")? }
+    o.at = from
+    if o.star("*SPI", true) {
+        if o.bracketed(false) { o.held = [] }
+        let _ = o.blanks()
+        if o.quoted_or(.Nothing) { o.part.model = .Some(cad_printed(o.taken())); return o.once(from, "SPI_LINE")? }
+    }
+    o.at = from
+    if o.star("*PAC", true) {
+        if o.bracketed(false) { o.part.accepted = .Some(o.said()) }
+        if o.blanks() && o.text(.Nothing) { o.held = []; return o.once(from, "PAC_LINE")? }
+    }
+    o.at = from
+    o.own_attribute()? || o.attribute(36, 1)? || o.attribute(37, 2)? || o.attribute(126, 4)? || o.attribute(64, 3)?
+}
+
+fn CadPartsReader.pin_list(mut o: CadPartsReader) -> bool fails { Broken } {
+    let some = false
+    loop {
+        let from = o.at
+        if o.whole() is .Some(n) { o.pin.id = n } else { return some }
+        if !(o.one(46) && o.byte(o.at) >= 48 && o.byte(o.at) <= 51) { o.at = from; return some }
+        o.at += 1
+        if o.one(33) {
+            let start = o.at
+            while cad_letter(o.byte(o.at)) { o.at += 1 }
+            let word = cad_plain(o.d[start..o.at])
+            o.pin.kind = match word {
+                "U" => "passive", "I" | "TI" => "input", "N" | "Q" | "TD" => "output", "Y" => "open_collector", "P" | "G" => "power_in", "T" => "bidirectional",
+                _ => fail cad_halt(start, "Unexpected pin type '$word'"),
+            }
+        }
+        let back = o.at
+        if !(o.one(58) && o.whole().is_some()) { o.at = back }
+        o.pins.push(o.pin.clone())
+        o.pin = CadPartPin {}
+        let _ = o.blanks()
+        let _ = o.goes_on()
+        some = true
+    }
+}
+
+/// A drawing of the part with its pins.
+fn CadPartsReader.gate(mut o: CadPartsReader) -> bool fails { Broken } {
+    let from = o.at
+    if o.quoted_or(.Open) {
+        o.drawing.name = o.said()
+        if o.bracketed(false) { o.drawing.other = o.said() }
+        let _ = o.line_end()
+        if o.pin_list()? {
+            let _ = o.line_end()
+            o.drawing.pins = o.pins.clone()
+            o.pins = []
+            o.part.drawings.push(o.drawing.clone())
+            o.drawing = CadPartDrawing {}
+            return true
+        }
+    }
+    o.at = from
+    false
+}
+
+/// Pins that no drawing shows, with their signal.
+fn CadPartsReader.unseen(mut o: CadPartsReader) -> bool fails { Broken } {
+    let from = o.at
+    if o.one(47) && o.text(.Space) {
+        o.signal = o.taken()
+        if o.blanks() && o.pin_list()? {
+            let _ = o.line_end()
+            if !o.part.hidden.any({ x => x.0 == o.signal }) { o.part.hidden.push((o.signal.clone(), cad_plain(o.signal), o.pins.clone())) }
+            o.signal = []
+            o.pins = []
+            return true
+        }
+    }
+    o.at = from
+    false
+}
+
+fn CadPartsReader.entry(mut o: CadPartsReader) -> bool fails { Broken } {
+    let from = o.at
+    if o.header()? && o.fresh() && o.text(.Open) {
+        o.part.foot = o.said()
+        if o.bracketed(false) { o.part.foot_other = o.said() }
+        let _ = o.line_end()
+        while o.detail()? {}
+        while o.gate()? {}
+        while o.unseen()? {}
+        o.all.push(o.part.clone())
+        o.part = CadLibPart {}
+        o.met = Set.new()
+        return true
+    }
+    o.at = from
+    false
+}
+
+fn CadPartsReader.whole_file(mut o: CadPartsReader) fails { Broken } {
+    let _ = o.format()
+    loop {
+        let from = o.at
+        while o.empty_line() {}
+        if !o.node() { o.at = from; break }
+    }
+    let some = false
+    while o.entry()? || o.empty_line() { some = true; let _ = o.line_end() }
+    if !some {
+        // KiCad stays where the blanks of the line end.
+        if o.fresh() { while cad_blank(o.byte(o.at)) { o.at += 1 } }
+        fail cad_halt(o.at, "parse error matching plus<sor<CADSTAR_PARTS_LIB::PART_ENTRY, CADSTAR_PARTS_LIB::EMPTY_LINE>, opt<ascii::eol> >")
+    }
+    if o.word(".END") { let _ = o.line_end() }
+    while o.empty_line() {}
+    if o.at < o.d.len() { fail cad_halt(o.at, "parse error matching eof") }
+}
+
+/// Whether KiCad takes the file for a parts library of CADSTAR: by its first line, or by a part in the first six.
+pub fn is_cadstar_parts(d: [u8]) -> bool {
+    let o = CadPartsReader { d: d.to_vec() }
+    if o.format() { return true }
+    let lines: u64 = 0
+    while o.empty_line() { lines += 1 }
+    if lines > 5 { return false }
+    o.header() ?? false
+}
+
+/// The place `at` in the file, its line and what is wrong there, as KiCad prints them.
+fn cad_halted(d: [u8], at: u64, what: str) -> str fails { Broken } {
+    let (line, start) = (1u64, 0u64)
+    for i in 0..at { if d[i] == '\n' { line += 1; start = i + 1 } }
+    let end = start
+    while end < d.len() && d[end] != '\n' && !(d[end] == '\r' && end + 1 < d.len() && d[end + 1] == '\n') { end += 1 }
+    let shown = std.text.from_utf8_slice(d[start..end]) ?? fail broken("")
+    let mark = ""
+    for _ in start..at { mark.push(" ") }
+    "Error at line $line, column ${at - start + 1}\n$shown\n$mark^\n$what"
+}
+
+/// The drawing for a name: the last that has this name and its alternate, or the one of the name alone, or the first.
+fn cad_drawing_called(a: CadSchArchive, ids: [str], name: str, other: str) -> Option<str> {
+    let (any, exact): (Option<str>, Option<str>) = (.None, .None)
+    for id in ids {
+        let sd = a.symdefs.lookup(id) ?? continue
+        if sd.ref_name.lower() != name.lower() { continue }
+        if sd.alternate.lower() == other.lower() { exact = .Some(id.clone()) }
+        if any.is_none() || sd.alternate.is_empty() { any = .Some(id.clone()) }
+    }
+    if exact.is_some() { exact } else { any }
+}
+
+fn cad_library_name(name: str, other: str) -> str { easy_kept_slash(if other.is_empty() { name.clone() } else { "$name ($other)" }) }
+
+/// A name for a library: a tab stays one.
+fn easy_kept_slash(s: str) -> str {
+    s.replace("\\", "{backslash}").replace("<", "{lt}").replace(">", "{gt}").replace(":", "{colon}").replace("\"", "{dblquote}").replace("\n", "").replace("\r", "")
+}
+
+fn CadLibSym.tell(mut s: CadLibSym, name: str, value: str) { let i = s.ensure_field(name); s.fields[i].value = value.clone() }
+
+/// The symbol of a part, or nothing if KiCad makes none of it, which `said` may tell.
+fn cad_library_part(a: CadSchArchive, ids: [str], p: CadLibPart, mut drawn: Map<str, CadLibSym>, mut said: Vec<(str, i64)>) -> Option<CadLibSym> {
+    let out: Option<CadLibSym> = .None
+    let unit: u64 = 0
+    for g in p.drawings {
+        unit += 1
+        let called = cad_library_name(g.name, g.other)
+        let id = cad_drawing_called(a, ids, g.name, g.other) ?? { said.push(("Unable to find symbol $called, referenced by part ${p.printed}. The part was not loaded.", 2)); return .None }
+        if !drawn.contains(id) { if a.symdefs.lookup(id) is .Some(sd) { drawn.insert(id.clone(), cad_load_symdef(a, sd)) } }
+        let look = drawn.lookup(id) ?? return .None
+        let look = look.clone()
+        if look.pins.len() != g.pins.len() {
+            said.push(("Inconsistent pin numbers in symbol $called compared to the one defined in part ${p.printed}. The part was not loaded.", 2))
+            return .None
+        }
+        for i in 0..look.pins.len() {
+            let t = look.pins[i].term_id
+            if t <= 0 || t.to_u64() > g.pins.len() { return .None }
+            let pin = g.pins[t.to_u64() - 1]
+            look.pins[i].number = "${pin.id}"
+            look.pins[i].pin_type = pin.kind.clone()
+            look.pins[i].name = cad_overbar(p.names.lookup(t) ?? (p.labels.lookup(t) ?? ""))
+        }
+        if unit == 1 {
+            look.name = easy_kept_slash(p.name)
+            look.unit_count = p.drawings.len()
+            look.tell("Reference", p.stem)
+            look.tell("Value", p.value)
+            if look.field_idx("Value") is .Some(i) { look.fields[i].visible = true }
+            look.tell("Part Name", p.name)
+            look.tell("Description", p.about)
+            if p.number is .Some(v) { look.tell("Part Number", v) }
+            if p.version is .Some(v) { look.tell("Part Version", v) }
+            if p.accepted is .Some(v) { look.tell("Part Acceptance", v) }
+            let foot = cad_library_name(p.foot, p.foot_other)
+            if !foot.is_empty() {
+                look.filters = [p.foot.clone()]
+                if !p.foot_other.is_empty() { look.filters.push(foot.clone()) }
+                look.tell("Footprint", "cadstarpcblib:$foot")
+            }
+            if p.model is .Some(v) { look.tell("Sim.Device", "SPICE"); look.tell("Sim.Params", "model=\"$v\"") }
+            for kind in p.extras {
+                let list = kind.clone()
+                list.sort_by({ x, y => x.0.cmp(y.0) })
+                for x in list { look.tell(cad_plain(x.0), x.1) }
+            }
+            cad_hide_pins(p, mut look)
+            out = .Some(move look)
+        } else if out is .Some(s) {
+            let whole = s.clone()
+            for x in look.polys { let y = x.clone(); y.unit = unit; whole.polys.push(y) }
+            for x in look.arcs { let y = x.clone(); y.unit = unit; whole.arcs.push(y) }
+            for x in look.texts { let y = x.clone(); y.unit = unit; whole.texts.push(y) }
+            for x in look.pins { let y = x.clone(); y.unit = unit; whole.pins.push(y) }
+            out = .Some(move whole)
+        }
+    }
+    if out is .Some(s) { let whole = s.clone(); whole.hide_pin_names = !p.shows_pins; whole.hide_pin_numbers = !p.shows_pins
+        // The angles of texts are in tenths of a degree in a library.
+        for i in 0..whole.texts.len() { whole.texts[i].angle *= 10 }
+        return .Some(move whole) }
+    .None
+}
+
+/// The room of an arc, by the centre it was drawn from, which its three points only give roughly.
+fn cad_arc_room(x: CadLibArc) -> SchBox {
+    let (a, b, c) = (pt(x.start.x, -x.start.y), pt(x.end.x, -x.end.y), pt(x.center.x, -x.center.y))
+    let e = SchBox {}
+    e.add(a.x, a.y)
+    e.add(b.x, b.y)
+    let r = std.num.max(1, nearest(apart(c, a)))
+    let start = bearing_of(minus(a, c))
+    if start < 0.0 { start += 360.0 }
+    let end = bearing_of(minus(b, c))
+    while end <= start { end += 360.0 }
+    for k in 1..8 {
+        let at = k.to_f64() * 90.0
+        if at <= start || at >= end { continue }
+        match k % 4 { 0 => e.add(c.x + r, c.y), 1 => e.add(c.x, c.y + r), 2 => e.add(c.x - r, c.y), _ => e.add(c.x, c.y - r) }
+    }
+    e.grown(std.num.max(0, x.width) / 2)
+}
+
+/// Lays the pins that no drawing has around the middle of the first unit, in a spiral.
+fn cad_hide_pins(p: CadLibPart, mut s: CadLibSym) {
+    if p.hidden.is_empty() { return }
+    let m = SchMeasure.new()
+    m.fresh = true
+    let plain = s.clone()
+    plain.arcs = []
+    let room = m.body(cad_lib_sym_tree(plain), "", 1, 0, false)
+    for x in s.arcs { if x.unit == 1 { room.merge(cad_arc_room(x)) } }
+    let middle = room.middle()
+    let (x, y, dx, dy): (i64, i64, i64, i64) = (0, 1, 0, -1)
+    let list = p.hidden.clone()
+    list.sort_by({ a, b => a.0.cmp(b.0) })
+    for (_, signal, pins) in list {
+        for pin in pins {
+            if x == y || x < 0 && x == -y || x > 0 && x == 1 - y { let t = dx; dx = -dy; dy = t }
+            x += dx
+            y += dy
+            // KiCad turns the middle over, but not what it adds to it.
+            s.pins.push(CadLibPin { term_id: 0, number: "${pin.id}", name: signal.clone(), pin_type: "power_in", pos: pt(middle.x + x * 12700, middle.y - y * 12700), hidden: true })
+        }
+    }
+}
+
+/// The symbols of a parts library by name, drawn with the schematic archive `archive` at `beside`.
+/// A failure without words is something only KiCad reads.
+pub fn read_cadstar_parts(d: [u8], archive: [u8], beside: str, mut talk: LibraryTalk) -> Vec<(str, str)> fails { Broken } {
+    let a = parse_cadstar_scm(archive, beside)?
+    if !is_cadstar_parts(d) { fail broken("File does not appear to be a CADSTAR parts Library file") }
+    let o = CadPartsReader { d: d.to_vec() }
+    if (try o.whole_file()) is .Err(b) {
+        let bar = b.what.find("|") ?? fail broken("")
+        talk.lines.push((cad_halted(d, lead_int(b.what[0..bar].clone()).to_u64(), b.what[bar + 1..b.what.len()])?, 2))
+    }
+    let ids = a.symdef_order.clone()
+    ids.sort()
+    let drawn: Map<str, CadLibSym> = Map.new()
+    let met: Set<str> = Set.new()
+    let out: Vec<(str, str)> = []
+    for p in o.all {
+        let s = cad_library_part(a, ids, p, mut drawn, mut talk.lines) ?? continue
+        if met.insert(s.name.clone()) { out.push((s.name.clone(), cad_lib_sym_tree(s).pretty())) }
+    }
+    out.sort_by({ x, y => x.0.cmp(y.0) })
+    out
+}
+
+test "a part is drawn with the symbols beside it" {
+    let archive = "(CADSTARSCM (HEADER (FORMAT DESIGN 2 21) (JOBFILE \"\") (JOBTITLE \"\") (GENERATOR \"x\") (RESOLUTION (METRIC HUNDREDTH MICRON)) (TIMESTAMP 2026 1 1 1 1 1))
+ (ASSIGNMENTS (CODEDEFS (LINECODE LC1 \"Line\" 20000 (STYLE SOLID)) (TEXTCODE TC1 \"Text\" 20320 203200 152400) (ATTRNAME AT1 \"Maker\")) (SETTINGS (UNITS MM) (DESIGNORIGIN (PT 0 0)) (DESIGNAREA (PT 0 0) (PT 9 9)) (DESIGNREF (PT 0 0)) (DESIGNLIMIT (PT 9 9))))
+ (LIBRARY (SYMDEF L0 \"BOX\" \"\" (PT 0 0) (FIGURE F0 LC1 NO_SHEET (OUTLINE (PT 0 0) (PT 100000 0) (PT 100000 100000))) (TERMINAL 1 TC1 (PT 0 0)) (TEXTLOC ATTRREF TC1 (PT 100000 0) (ATTRREF AT1)) (TEXTLOC AT1 TC1 (PT 0 0)))
+  (SYMDEF L0 \"BOX\" \"\" (PT 0 0) (TERMINAL 1 TC1 (PT 0 0)) (TERMINAL 2 TC1 (PT 0 0)))))"
+    let parts = ".R1 ;a part\nFOOT\n*VALUE 4k7\nBOX\n7.1\n/GND 9.0\n\n.R2\nFOOT\nNONE\n1.0\n"
+    let talk = LibraryTalk {}
+    let made = read_cadstar_parts(std.bytes.of_str(parts), std.bytes.of_str(archive), "x.csa", mut talk)?
+    assert made.len() == 1 && made[0].0 == "R1"
+    let text = made[0].1
+    // The outline is closed, the first of two drawings with one id counts, and the pin for GND is a hidden one.
+    assert text.contains("(xy 0 0)") && text.contains("\"Maker\"") && text.contains("\"Field42\"") && text.contains("\"4k7\"")
+    assert text.contains("(number \"7\"") && text.contains("(number \"9\"") && !text.contains("(number \"2\"")
+    assert talk.lines.len() == 1 && talk.lines[0].0 == "Unable to find symbol NONE, referenced by part R2. The part was not loaded."
+}
+
+fn cad_refusal(archive: str) -> str {
+    let talk = LibraryTalk {}
+    match (try read_cadstar_parts(std.bytes.of_str(".A\nF\n"), std.bytes.of_str(archive), "x.csa", mut talk)) { .Ok(_) => "", .Err(b) => b.what.clone() }
+}
+
+test "a damaged archive fails in KiCad's words" {
+    assert cad_refusal("(CADSTARPCB)") == "The selected file is not valid or might be corrupt!"
+    assert cad_refusal("(CADSTARSCM)") == "Missing node 'HEADER' in 'CADSTARSCM'"
+    assert cad_refusal("(CADSTARSCM (LIBRARY (SYMDEF L0 \"A\" \"\")))") == "Missing Parameter 'PT' in 'SYMDEF'"
+}

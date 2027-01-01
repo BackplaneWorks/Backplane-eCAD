@@ -128,20 +128,20 @@ fn cad_line_style(a: CadSchArchive, lc_id: str) -> str {
     "solid"
 }
 
+/// The size of a text, which KiCad keeps between 1 micron and 250 mm.
 fn cad_text_metrics(a: CadSchArchive, tc_id: str) -> (i64, i64, bool, bool) {
     if a.text_codes.lookup(tc_id) is .Some(tc) {
-        let h = nearest(cad_len(a, tc.height, 50.0).to_f64() * CAD_SCH_TXT_RATIO)
         let w = cad_len(a, tc.width, 50.0)
         if w == 0 { w = cad_len(a, 2 * tc.height / 3, 50.0) }
-        return (h, w, tc.bold, tc.italic)
+        return (std.num.clamp(cad_pin_text_height(a, tc_id), 10, 2500000), std.num.clamp(w, 10, 2500000), tc.bold, tc.italic)
     }
     let d = cad_mils_to_iu(50.0)
     (d, d, false, false)
 }
 
 fn cad_pin_text_height(a: CadSchArchive, tc_id: str) -> i64 {
-    let (h, _, _, _) = cad_text_metrics(a, tc_id)
-    h
+    let high = if a.text_codes.lookup(tc_id) is .Some(tc) { cad_len(a, tc.height, 50.0) } else { cad_mils_to_iu(50.0) }
+    nearest(high.to_f64() * CAD_SCH_TXT_RATIO)
 }
 
 fn cad_pin_type(t: str) -> str {
@@ -284,6 +284,7 @@ struct CadLibPin {
     num_h: i64 = 12700
     name_h: i64 = 12700
     unit: u64 = 1
+    hidden: bool = false
 }
 
 struct CadLibPoly {
@@ -296,6 +297,7 @@ struct CadLibPoly {
 
 struct CadLibArc {
     start: kicad_plot.P
+    center: kicad_plot.P
     mid: kicad_plot.P
     end: kicad_plot.P
     width: i64
@@ -341,6 +343,8 @@ struct CadLibSym {
     arcs: Vec<CadLibArc> = []
     pins: Vec<CadLibPin> = []
     texts: Vec<CadLibText> = []
+    /// The names of the footprints that go with it.
+    filters: Vec<str> = []
 }
 
 fn CadLibSym.field_idx(s: CadLibSym, name: str) -> Option<u64> {
@@ -349,6 +353,8 @@ fn CadLibSym.field_idx(s: CadLibSym, name: str) -> Option<u64> {
 }
 
 fn CadLibSym.ensure_field(mut s: CadLibSym, name: str) -> u64 {
+    // One without a name shows as this, and is never found again by having none.
+    if name.is_empty() { s.fields.push(CadLibField { name: "Field42", value: "", pos: pt(0, 0) }); return s.fields.len() - 1 }
     if s.field_idx(name) is .Some(i) { return i }
     let i = s.fields.len()
     s.fields.push(CadLibField { name: name.clone(), value: "", pos: kicad_plot.P { x: 0, y: 0 } })
@@ -398,9 +404,9 @@ fn cad_flatten_chain(a: CadSchArchive, verts: [CadCorner], y_up: bool, origin: k
         let end = if y_up { cad_lib_pt(a, cur.end, origin) } else { cad_pt(a, cur.end) }
         if cur.way == 0 {
             if !alike(pts[pts.len() - 1], end) { pts.push(end) }
-        } else {
+        } else if cur.way != 2 || !alike(prev, end) { // A half circle that goes nowhere adds nothing.
             let center = if cur.way == 2 {
-                kicad_plot.P { x: (prev.x + end.x) / 2, y: (prev.y + end.y) / 2 }
+                pt(nearest(prev.x.to_f64() / 2.0) + nearest(end.x.to_f64() / 2.0), nearest(prev.y.to_f64() / 2.0) + nearest(end.y.to_f64() / 2.0))
             } else if y_up {
                 cad_lib_pt(a, cur.center, origin)
             } else {
@@ -414,6 +420,39 @@ fn cad_flatten_chain(a: CadSchArchive, verts: [CadCorner], y_up: bool, origin: k
     pts
 }
 
+/// An outline with the holes in it as one line that goes round both. KiCad does this with y going down.
+fn cad_sewn(a: CadSchArchive, outline: [CadCorner], holes: [Vec<CadCorner>], origin: kicad_plot.P) -> Vec<kicad_plot.P> {
+    let rings: Vec<Ring> = []
+    let ways: Vec<Vec<CadCorner>> = [outline.to_vec()]
+    for h in holes { if !h.is_empty() { ways.push(h.clone()) } }
+    if ways.len() == 1 { return [] }
+    for way in ways {
+        let r = Ring.new()
+        r.error = CAD_SCH_ARC_ACC_IU
+        let last = pt(0, 0)
+        for i in 0..way.len() {
+            let end = cad_lib_pt(a, way[i].end, origin)
+            if way[i].way == 0 || i == 0 { r.point(pt(end.x, -end.y)) } else if way[i].way != 2 || !alike(last, end) {
+                let c = if way[i].way == 2 { pt(nearest(last.x.to_f64() / 2.0) + nearest(end.x.to_f64() / 2.0), nearest(last.y.to_f64() / 2.0) + nearest(end.y.to_f64() / 2.0)) } else { cad_lib_pt(a, way[i].center, origin) }
+                let mid = cad_arc_mid(last, end, c, way[i].clockwise, true)
+                r.arc(Node { p: pt(last.x, -last.y), m: pt(mid.x, -mid.y), e: pt(end.x, -end.y), round: true })
+            }
+            last = end
+        }
+        r.close()
+        rings.push(move r)
+    }
+    let out: Vec<kicad_plot.P> = []
+    let sewn: Vec<Ring> = if (try fractured_rings(rings)) is .Ok(all) { all.clone() } else {
+        // A hole that cuts its outline leaves corners that no arc has: joined without arcs it starts at another corner than KiCad's.
+        let flat: Vec<Ring> = []
+        for r in rings { flat.push(ring_of(r.points())) }
+        fractured_rings(flat) ?? []
+    }
+    if !sewn.is_empty() { for p in sewn[0].points() { out.push(pt(p.x, -p.y)) } }
+    out
+}
+
 fn cad_apply_lib_field(a: CadSchArchive, loc: CadSchAttrLoc, origin: kicad_plot.P, mut f: CadLibField) {
     f.pos = cad_lib_pt(a, loc.pos, origin)
     let (h, w, bold, italic) = cad_text_metrics(a, loc.text_code)
@@ -421,6 +460,33 @@ fn cad_apply_lib_field(a: CadSchArchive, loc: CadSchAttrLoc, origin: kicad_plot.
     let (ang, hj, vj) = cad_field_layout(a, loc.align, loc.orient, loc.mirror)
     f.angle = ang; f.hj = hj; f.vj = vj
     f.value = cad_overbar(f.value)
+}
+
+/// Where the field of this name is among the fields of a symbol on a sheet, which gets one if it has none.
+fn cad_own_field(mut all: Vec<CadLibField>, name: str) -> u64 {
+    for i in 0..all.len() { if all[i].name == name { return i } }
+    all.push(CadLibField { name: name.clone(), value: "", pos: pt(0, 0) })
+    all.len() - 1
+}
+
+/// The field at the place a symbol on a sheet gives it. Without a size of its own it keeps the one it had.
+fn cad_placed_field(a: CadSchArchive, field: CadLibField, loc: CadSchAttrLoc, mirror: bool, snap: i64) -> CadLibField {
+    let f = field.clone()
+    f.pos = cad_pt(a, loc.pos)
+    f.visible = true
+    if a.text_codes.contains(loc.text_code) {
+        let (h, w, bold, italic) = cad_text_metrics(a, loc.text_code)
+        f.h = h; f.w = w; f.bold = bold; f.italic = italic
+    }
+    let al = loc.align.clone()
+    let turn = cad_angle_deg(a, loc.orient)
+    if mirror {
+        if nearest(turn / 90.0) % 2 != 0 { al = cad_rot180_align(al) }
+        al = cad_mirror_x_align(al)
+    }
+    let (ang, hj, vj) = cad_field_layout(a, al, cad_angle_raw(a, turn - snap.to_f64()), loc.mirror)
+    f.angle = ang; f.hj = hj; f.vj = vj
+    f
 }
 
 fn cad_fixup_lib_pins(mut sym: CadLibSym, unit: u64) {
@@ -459,6 +525,21 @@ fn cad_fixup_lib_pins(mut sym: CadLibSym, unit: u64) {
     }
 }
 
+/// What ends an import. As KiCad says it the warnings so far come before it, in `told`, and the errors so far under it.
+fn cad_stopped(d: SchDesign, why: str, mut told: Vec<str>) -> Broken {
+    for t in d.warnings { told.push(t.clone()) }
+    let all = why.clone()
+    for e in d.errors { all = "$all\n$e" }
+    broken(all)
+}
+
+/// A closed outline from its first point on: KiCad passes over the arcs before it, which have nothing to start from.
+fn cad_from_point(way: [CadCorner]) -> Vec<CadCorner> {
+    let out: Vec<CadCorner> = []
+    for v in way { if v.way == 0 || !out.is_empty() { out.push(v) } }
+    out
+}
+
 fn cad_load_symdef(a: CadSchArchive, sd: CadSchSymDef) -> CadLibSym {
     let lib_name = if sd.alternate.is_empty() { cad_escape_lib_id(sd.ref_name) }
                    else { cad_escape_lib_id("${sd.ref_name} (${sd.alternate})") }
@@ -475,17 +556,21 @@ fn cad_load_symdef(a: CadSchArchive, sd: CadSchSymDef) -> CadLibSym {
                     sym.polys.push(CadLibPoly { pts: [p0, p1], width: lw, style: ls.clone(), unit: 1 })
                 } else {
                     let c = if verts[i].way == 2 {
-                        kicad_plot.P { x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2 }
+                        pt(nearest((p0.x + p1.x).to_f64() / 2.0), nearest((p0.y + p1.y).to_f64() / 2.0))
                     } else {
                         cad_lib_pt(a, verts[i].center, sd.origin)
                     }
-                    let mid = cad_arc_mid(p0, p1, c, verts[i].clockwise, true)
+                    // KiCad bends every arc of a symbol clockwise from the start it gives it.
                     let (st, en) = if verts[i].clockwise { (p1, p0) } else { (p0, p1) }
-                    sym.arcs.push(CadLibArc { start: st, mid, end: en, width: lw, style: ls.clone(), unit: 1 })
+                    let mid = cad_arc_mid(st, en, c, true, true)
+                    sym.arcs.push(CadLibArc { start: st, center: c, mid, end: en, width: lw, style: ls.clone(), unit: 1 })
                 }
             }
         } else {
-            let pts = cad_flatten_chain(a, fig.shape.vertices, true, sd.origin)
+            let round = cad_from_point(fig.shape.vertices)
+            let pts = cad_flatten_chain(a, round, true, sd.origin)
+            if pts.len() == 1 || pts.len() > 1 && !alike(pts[0], pts[pts.len() - 1]) { pts.push(pts[0]) }
+            if fig.shape.cutouts.any({ h => !h.is_empty() }) { pts = cad_sewn(a, round, fig.shape.cutouts.map({ h => cad_from_point(h) }), sd.origin) }
             let fill = if fig.shape.kind == "SOLID" { "outline" }
                        else if fig.shape.kind == "HATCHED" { "background" }
                        else { "none" }
@@ -540,7 +625,9 @@ fn cad_load_symdef(a: CadSchArchive, sd: CadSchSymDef) -> CadLibSym {
     }
     sym.fields[pi].visible = a.part_name_visible
 
-    for key in sd.text_loc_order {
+    let order = sd.text_loc_order.clone()
+    order.sort()
+    for key in order {
         if key == "__PART_NAME__" || key == "__SYMBOL_NAME__" || key == "__LINK_ORIGIN__" || key == "__SIGNALNAME_ORIGIN__" { continue }
         let tl = sd.text_locs.lookup(key) ?? continue
         let aname = a.attr_names.lookup(key) ?? key.clone()
@@ -549,7 +636,9 @@ fn cad_load_symdef(a: CadSchArchive, sd: CadSchSymDef) -> CadLibSym {
         cad_apply_lib_field(a, tl, sd.origin, mut f)
         sym.fields[fi] = f
     }
-    for av in sd.attrs {
+    let told = sd.attrs.clone()
+    told.sort_by({ x, y => x.attr_id.cmp(y.attr_id) })
+    for av in told {
         let key = av.attr_id.clone()
         if key == "__PART_NAME__" || key == "__SYMBOL_NAME__" || key == "__LINK_ORIGIN__" || key == "__SIGNALNAME_ORIGIN__" { continue }
         let aname = a.attr_names.lookup(key) ?? key.clone()
@@ -711,6 +800,12 @@ fn cad_lib_sym_tree(s: CadLibSym) -> kicad_sexpr.Tree {
     for f in s.fields {
         items.push(cad_prop(f.name, f.value, f.pos, f.angle, f.h, f.w, f.bold, f.italic, f.hj, f.vj, f.visible))
     }
+    if !s.filters.is_empty() {
+        let names = ""
+        for f in s.filters { if !names.is_empty() { names.push(" ") }; names.push(f.replace(" ", "{space}")) }
+        let p = cad_default_lib_sym("").fields[2].clone()
+        items.push(cad_prop("ki_fp_filters", names, p.pos, 0, p.h, p.w, false, false, "", "", false))
+    }
     let max_u = std.num.max(s.unit_count, 1)
     for u in 1..max_u + 1 {
         let u0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${s.name}_${u}_0")]
@@ -747,17 +842,21 @@ fn cad_lib_sym_tree(s: CadLibSym) -> kicad_sexpr.Tree {
         }
         for pn in s.pins {
             if pn.unit != u { continue }
-            u0.push(.List([
+            let p: Vec<kicad_sexpr.Tree> = [
                 kicad_sexpr.atom("pin"),
                 kicad_sexpr.atom(pn.pin_type),
                 kicad_sexpr.atom("line"),
                 cad_at(pn.pos, pn.angle),
                 kicad_sexpr.atoms("length", [cad_iu_mm(pn.length)]),
-                .List([kicad_sexpr.atom("name"), kicad_sexpr.quoted(pn.name), cad_effects(pn.name_h, pn.name_h, false, false, "", "", false)]),
-                .List([kicad_sexpr.atom("number"), kicad_sexpr.quoted(pn.number), cad_effects(pn.num_h, pn.num_h, false, false, "", "", false)]),
-            ]))
+            ]
+            if pn.hidden { p.push(kicad_sexpr.atoms("hide", ["yes"])) }
+            for x in [
+                kicad_sexpr.Tree.List([kicad_sexpr.atom("name"), kicad_sexpr.quoted(pn.name), cad_effects(pn.name_h, pn.name_h, false, false, "", "", false)]),
+                kicad_sexpr.Tree.List([kicad_sexpr.atom("number"), kicad_sexpr.quoted(pn.number), cad_effects(pn.num_h, pn.num_h, false, false, "", "", false)]),
+            ] { p.push(x.clone()) }
+            u0.push(.List(move p))
         }
-        items.push(.List(move u0))
+        if u0.len() > 2 { items.push(.List(move u0)) }
         items.push(.List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${s.name}_${u}_1")]))
     }
     items.push(kicad_sexpr.atoms("embedded_fonts", ["no"]))
@@ -777,45 +876,36 @@ fn cad_pin_sheet_pos(sym_pos: kicad_plot.P, lib_pt_yup: kicad_plot.P, angle_deg:
     kicad_plot.P { x: sym_pos.x + rx, y: sym_pos.y + ry }
 }
 
-fn cad_net_elem_pos(a: CadSchArchive, net: CadSchNet, elem_id: str) -> Option<kicad_plot.P> {
-    if elem_id.contains("BLKT") {
-        let bt = net.block_terms.lookup(elem_id)?
-        let blk = a.blocks.lookup(bt.block_id)?
-        let term = blk.terminals.lookup(bt.term_id)?
-        return .Some(term.pos)
+/// Where a part of a net is. What is not there is told in `errors` and is at -1 and -1.
+fn cad_net_spot(a: CadSchArchive, net: CadSchNet, id: str, mut errors: Vec<str>) -> kicad_plot.P {
+    let name = if net.name.is_empty() { "${CAD_DOLLAR}${net.sig_num}" } else { net.name.clone() }
+    let lost = "The net was not properly loaded and may require manual fixing."
+    if id.contains("J") {
+        if net.junctions.lookup(id) is .Some(j) { return j.pos }
+    } else if id.contains("P") {
+        if net.terminals.lookup(id) is .Some(t) { if a.symbols.lookup(t.sym_id) is .Some(sym) { if a.symdefs.lookup(sym.symdef_id) is .Some(sd) {
+            let .Some(term) = sd.terminals.lookup(t.term_id) else {
+                errors.push("Net $name references unknown terminal ${t.term_id} on symbol ${sym.symdef_id}. $lost")
+                return pt(-1, -1)
+            }
+            let (dx, dy) = (((term.pos.x - sd.origin.x) * sym.scale_num) / std.num.max(sym.scale_den, 1), ((term.pos.y - sd.origin.y) * sym.scale_num) / std.num.max(sym.scale_den, 1))
+            let px = if sym.mirror { -dx } else { dx }
+            let (rx, ry) = match cad_snap90(cad_angle_deg(a, sym.orient)) { 90 => (-dy, px), 180 => (-px, -dy), 270 => (dy, -px), _ => (px, dy) }
+            return pt(sym.origin.x + rx, sym.origin.y + ry)
+        } } }
+    } else if id.contains("BT") {
+        if net.bus_terms.lookup(id) is .Some(t) { return t.p2 }
+    } else if id.contains("BLKT") {
+        if net.block_terms.lookup(id) is .Some(t) { if a.blocks.lookup(t.block_id) is .Some(blk) {
+            if blk.terminals.lookup(t.term_id) is .Some(term) { return term.pos }
+            errors.push("Net $name references unknown terminal ${t.term_id} on block ${t.block_id}. $lost")
+            return pt(-1, -1)
+        } }
+    } else if id.contains("D") {
+        if net.danglers.lookup(id) is .Some(d) { return d.pos }
     }
-    if elem_id.contains("BT") {
-        let bt = net.bus_terms.lookup(elem_id)?
-        return .Some(bt.p2)
-    }
-    if elem_id.contains("J") {
-        let j = net.junctions.lookup(elem_id)?
-        return .Some(j.pos)
-    }
-    if elem_id.contains("P") {
-        let t = net.terminals.lookup(elem_id)?
-        let sym = a.symbols.lookup(t.sym_id)?
-        let sd = a.symdefs.lookup(sym.symdef_id)?
-        let term = sd.terminals.lookup(t.term_id)?
-        let dx = ((term.pos.x - sd.origin.x) * sym.scale_num) / std.num.max(sym.scale_den, 1)
-        let dy = ((term.pos.y - sd.origin.y) * sym.scale_num) / std.num.max(sym.scale_den, 1)
-        let px = if sym.mirror { -dx } else { dx }
-        let py = dy
-        let comp_deg = cad_angle_deg(a, sym.orient)
-        let snap = cad_snap90(comp_deg)
-        let (rx, ry) = match snap {
-            90 => (-py, px),
-            180 => (-px, -py),
-            270 => (py, -px),
-            _ => (px, py),
-        }
-        return .Some(kicad_plot.P { x: sym.origin.x + rx, y: sym.origin.y + ry })
-    }
-    if elem_id.contains("D") {
-        let d = net.danglers.lookup(elem_id)?
-        return .Some(d.pos)
-    }
-    .None
+    errors.push("Net $name references unknown net element $id. $lost")
+    pt(-1, -1)
 }
 
 fn cad_spot(t: kicad_sexpr.Tree, name: str) -> kicad_plot.P { pt((kicad_sexpr.fixed(t.value(name, 0), 6) ?? 0) / 100, (kicad_sexpr.fixed(t.value(name, 1), 6) ?? 0) / 100) }
@@ -889,7 +979,7 @@ fn cad_text_place(a: CadSchArchive, tx: CadSchText, text: str, at: kicad_plot.P,
     let look = eeschema.text_ruler.Look { h, w, bold, italic }
     look.across = if side == "left" { -1 } else if side == "right" { 1 } else { 0 }
     look.down = if level == "top" { -1 } else if level == "bottom" { 1 } else { 0 }
-    let b = sizes.text_box(sizes.shown(text, .List([])), look, at, cad_snap90(cad_angle_deg(a, tx.orient)), false)
+    let b = sizes.turned_box(sizes.shown(text, .List([])), look, at, cad_norm360(cad_angle_deg(a, tx.orient)))
     let off = nearest(0.15 * h.to_f64())
     match cad_spin_angle(a, tx.orient, tx.mirror) {
         270 => (pt(b.x1 - off, b.y0), 90, "right"),
@@ -1103,7 +1193,8 @@ fn cad_round_grid(v: i64, grid: i64) -> i64 {
 }
 
 /// Main entry point: read a CADSTAR Schematic Archive (`.csa`) into `SchDesign`.
-pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { Broken } {
+/// The design in a schematic archive. `told` has what was said before a failure.
+pub fn read_cadstar_sch(data: [u8], path: str, stem: str, mut told: Vec<str>) -> SchDesign fails { Broken } {
     let a = parse_cadstar_scm(data, path)?
     let d = SchDesign.new()
 
@@ -1139,7 +1230,9 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
     // Map CADSTAR sheet ID -> index in d.sheets
     let sheet_idx: Map<str, u64> = Map.new()
     let sheet_num: Map<str, u64> = Map.new()
-    for i in 0..a.sheet_order.len() { sheet_num.insert(a.sheet_order[i].clone(), i + 1) }
+    for i in 0..a.sheet_order.len() { if !sheet_num.contains(a.sheet_order[i]) { sheet_num.insert(a.sheet_order[i].clone(), i + 1) } }
+    let once: Vec<str> = []
+    for id in a.sheet_order { if !once.contains(id) { once.push(id.clone()) } }
 
     if orphans.len() > 1 {
         // Synthetic root sheet containing sheet symbols for each orphan
@@ -1153,14 +1246,15 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
             let sfile = "${in_stem}_${cad_pad2(num)}.kicad_sch"
             let px = gx * cad_mils_to_iu(1000.0)
             let py = gy * cad_mils_to_iu(1000.0)
+            gx += 2
+            if gx > 10 { gx = 1; gy += 2 }
+            if sheet_idx.contains(sh_id) { continue }
             let sz = cad_mils_to_iu(1000.0)
             let sh_node = cad_sheet_box(pt(px, py), pt(sz, sz), sname, sfile.clone(), num, true)
             d.sheets[0].items.push(sh_node)
             let idx = d.sheets.len()
             d.sheets.push(SchSheet { file: sfile, items: [] })
             sheet_idx.insert(sh_id.clone(), idx)
-            gx += 2
-            if gx > 10 { gx = 1; gy += 2 }
         }
     } else {
         let root_id = orphans[0].clone()
@@ -1170,7 +1264,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
 
     let boxes: Map<str, (u64, u64)> = Map.new()
     let block_names: Vec<(str, CadSchText)> = []
-    for id in orphans { cad_below(a, in_stem, id, mut d, mut sheet_idx, mut boxes, mut block_names)? }
+    for id in once { if orphans.contains(id) { cad_below(a, in_stem, id, mut d, mut sheet_idx, mut boxes, mut block_names)? } }
 
     // The terminals of blocks.
     let block_pins: Vec<CadBlockPin> = []
@@ -1231,7 +1325,13 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
             d.parts.push(SchPart { library: lib_nick.clone(), name: pname.clone(), tree: lib_tree.clone() })
             d.looks.insert("${lib_nick}:${pname}", lib_tree)
             look_models.insert("${lib_nick}:${pname}", sym.clone())
-        } else if part.gates.is_empty() {
+        } else {
+            // What is placed of it has the empty one: KiCad draws that as well, and hides the value only when a gate was there.
+            if sym.field_idx("Part Name").is_none() { if sym.field_idx("Value") is .Some(vi) { sym.fields[vi].visible = true } }
+            d.looks.insert("${lib_nick}:${pname}", cad_lib_sym_tree(sym.clone()))
+            look_models.insert("${lib_nick}:${pname}", sym.clone())
+        }
+        if part.gates.is_empty() {
             d.warnings.push("Part definition '${part.name}' has an incomplete definition (no symbol definitions are associated with it). The part has not been loaded into the KiCad library.")
         }
         part_syms.insert(pid.clone(), move sym)
@@ -1245,13 +1345,31 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
     for sid in a.symbol_order {
         let sym = a.symbols.lookup(sid) ?? continue
         if !sym.variant_id.is_empty() && sym.variant_parent_id != sym.id { continue }
-        let .Some(sh_i) = sheet_idx.lookup(sym.layer) else { continue }
+        let scaled: Option<str> = .None
+        if sym.scale_num != 1 || sym.scale_den != 1 {
+            let called = if sym.designator.is_empty() { "ID: ${sym.id}" } else { "${sym.designator}${if sym.gate_id.is_empty() && sym.is_component { "A" } else { sym.gate_id.clone() }}" }
+            scaled = .Some("Symbol '$called' is scaled in the original CADSTAR schematic but this is not supported in KiCad. When the symbol is reloaded from the library, it will revert to the original 1:1 scale.")
+        }
+        if !sym.is_component && !sym.is_variant {
+            d.errors.push("Symbol ID '${sym.id}' is of an unknown type. It is neither a symbol or a net power / symbol. The symbol was not loaded.")
+            if scaled is .Some(w) { d.errors.push(w.clone()) }
+            continue
+        }
+        if sym.is_component && !part_syms.contains(sym.part_ref) {
+            d.errors.push("Symbol '${sym.designator}' references part '${sym.part_ref}' which could not be found in the library. The symbol was not loaded.")
+            continue
+        }
+        let .Some(sh_i) = sheet_idx.lookup(sym.layer) else {
+            // KiCad itself stops at a label that is on no sheet.
+            if sym.is_variant && sym.variant_type == "SIGNALREF" { fail broken("") }
+            d.errors.push("Symbol '${sym.designator}' references sheet ID '${sym.layer}' which does not exist in the design. The symbol was not loaded.")
+            if sym.is_variant { if scaled is .Some(w) { d.errors.push(w.clone()) } }
+            continue
+        }
+        if scaled is .Some(w) { d.errors.push(w.clone()) }
 
         if sym.is_component {
-            let .Some(base_sym) = part_syms.lookup(sym.part_ref) else {
-                d.errors.push("Symbol '${sym.designator}' references part '${sym.part_ref}' which could not be found in the library. The symbol was not loaded.")
-                continue
-            }
+            let base_sym = part_syms.lookup(sym.part_ref) ?? continue
             let gate = if sym.gate_id.is_empty() { "A" } else { sym.gate_id.clone() }
             let inst_sym = base_sym.clone()
             let customized = false
@@ -1269,28 +1387,27 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
             if sym.scale_num != sym.scale_den && sym.scale_den != 0 {
                 inst_sym = cad_scale_lib_sym(inst_sym, sym.scale_num, sym.scale_den)
                 customized = true
-                let sname = if sym.designator.is_empty() { "ID: ${sym.id}" } else { "${sym.designator}${gate}" }
-                d.errors.push("Symbol '$sname' is scaled in the original CADSTAR schematic but this is not supported in KiCad. When the symbol is reloaded from the library, it will revert to the original 1:1 scale.")
             }
 
+            // KiCad keeps the pins in the order of the numbers they have in the library.
+            let unit_pins: Vec<(str, u64)> = []
+            for i in 0..inst_sym.pins.len() { if inst_sym.pins[i].unit == cad_unit_from_gate(gate) { unit_pins.push((inst_sym.pins[i].number.clone(), i)) } }
+            unit_pins.sort_by() { x, y => x.0.cmp(y.0) }
             // Apply per-instance pin swaps (PINNUM / SYMPINNAME)
             if part_pin_maps.lookup("${sym.part_ref}${gate}") is .Some(tmap) {
-                let swaps: Map<i64, str> = Map.new()
-                for ov in sym.pin_numbers { swaps.insert(ov.term_id, cad_overbar(ov.text)) }
-                for ov in sym.pin_names { swaps.insert(ov.term_id, cad_overbar(ov.text)) }
-                if !swaps.is_empty() {
-                    // Snapshot original terminal->pin mapping before mutating
-                    for pi in 0..inst_sym.pins.len() {
-                        let tid = inst_sym.pins[pi].term_id
-                        if swaps.lookup(tid) is .Some(new_num) {
-                            if inst_sym.pins[pi].number != new_num {
-                                inst_sym.pins[pi].number = new_num
-                                customized = true
-                            }
+                // Every pin with the library number of the terminal gets the new one, also if terminals share it.
+                let stored = inst_sym.pins.map({ p => p.number.clone() })
+                for all in [sym.pin_numbers.clone(), sym.pin_names.clone()] {
+                    let swaps = all.clone()
+                    swaps.sort_by({ x, y => x.term_id.cmp(y.term_id) })
+                    for ov in swaps {
+                        let old = tmap.lookup(ov.term_id) ?? continue
+                        if old == ov.text { continue }
+                        for pi in 0..stored.len() {
+                            if stored[pi] == old { inst_sym.pins[pi].number = cad_overbar(ov.text); customized = true }
                         }
                     }
                 }
-                let _ = tmap
             }
 
             let lib_id = "${lib_nick}:${base_sym.name}"
@@ -1331,112 +1448,37 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
                 pf.pos = cad_pin_sheet_pos(pos, lf.pos, snap_deg, sym.mirror)
                 placed_fields.push(move pf)
             }
-            let set_placed_field = false
-            let _ = set_placed_field
-
-            // Reference field
-            let ref_txt = cad_escape_field(sym.designator).replace(" ", "_")
-            for fi in 0..placed_fields.len() {
-                if placed_fields[fi].name == "Reference" {
-                    placed_fields[fi].value = ref_txt.clone()
-                    if sym.has_comp_loc {
-                        placed_fields[fi].pos = cad_pt(a, sym.comp_loc.pos)
-                        placed_fields[fi].visible = true
-                        let (h, w, bold, italic) = cad_text_metrics(a, sym.comp_loc.text_code)
-                        placed_fields[fi].h = h; placed_fields[fi].w = w; placed_fields[fi].bold = bold; placed_fields[fi].italic = italic
-                        let al = sym.comp_loc.align.clone()
-                        let tdeg = cad_angle_deg(a, sym.comp_loc.orient)
-                        if sym.mirror {
-                            if nearest(tdeg / 90.0) % 2 != 0 { al = cad_rot180_align(al) }
-                            al = cad_mirror_x_align(al)
-                        }
-                        let rel_raw = cad_angle_raw(a, tdeg - snap_deg.to_f64())
-                        let (ang, hj, vj) = cad_field_layout(a, al, rel_raw, sym.comp_loc.mirror)
-                        placed_fields[fi].angle = ang; placed_fields[fi].hj = hj; placed_fields[fi].vj = vj
-                    }
-                    break
-                }
-            }
-
-            // Part Name field
+            let ri = cad_own_field(mut placed_fields, "Reference")
+            placed_fields[ri].value = cad_escape_field(sym.designator).replace(" ", "_")
+            placed_fields[ri] = cad_placed_field(a, placed_fields[ri], sym.comp_loc, sym.mirror, snap_deg)
             if sym.has_part_ref {
-                let pname_val = if a.parts.lookup(sym.part_ref) is .Some(p) { cad_escape_field(p.name) } else { "" }
-                let found_pn = false
-                for fi in 0..placed_fields.len() {
-                    if placed_fields[fi].name == "Part Name" {
-                        found_pn = true
-                        placed_fields[fi].value = pname_val.clone()
-                        placed_fields[fi].visible = a.part_name_visible
-                        if sym.has_part_loc {
-                            placed_fields[fi].pos = cad_pt(a, sym.part_loc.pos)
-                            let (h, w, bold, italic) = cad_text_metrics(a, sym.part_loc.text_code)
-                            placed_fields[fi].h = h; placed_fields[fi].w = w; placed_fields[fi].bold = bold; placed_fields[fi].italic = italic
-                            let al = sym.part_loc.align.clone()
-                            let tdeg = cad_angle_deg(a, sym.part_loc.orient)
-                            if sym.mirror {
-                                if nearest(tdeg / 90.0) % 2 != 0 { al = cad_rot180_align(al) }
-                                al = cad_mirror_x_align(al)
-                            }
-                            let rel_raw = cad_angle_raw(a, tdeg - snap_deg.to_f64())
-                            let (ang, hj, vj) = cad_field_layout(a, al, rel_raw, sym.part_loc.mirror)
-                            placed_fields[fi].angle = ang; placed_fields[fi].hj = hj; placed_fields[fi].vj = vj
-                        }
-                        break
-                    }
-                }
-                if !found_pn {
-                    placed_fields.push(CadLibField { name: "Part Name", value: pname_val, pos, visible: a.part_name_visible })
-                }
+                let pi = cad_own_field(mut placed_fields, "Part Name")
+                placed_fields[pi].value = if a.parts.lookup(sym.part_ref) is .Some(p) { cad_escape_field(p.name) } else { "" }
+                placed_fields[pi] = cad_placed_field(a, placed_fields[pi], sym.part_loc, sym.mirror, snap_deg)
+                placed_fields[pi].visible = a.part_name_visible
             }
-
-            // Instance attribute overrides
             for av in sym.attrs {
                 if !av.has_loc { continue }
-                let aname = a.attr_names.lookup(av.attr_id) ?? av.attr_id.clone()
-                let aval = cad_escape_field(av.value)
-                let (h, w, bold, italic) = cad_text_metrics(a, av.loc.text_code)
-                let al = av.loc.align.clone()
-                let tdeg = cad_angle_deg(a, av.loc.orient)
-                if sym.mirror {
-                    if nearest(tdeg / 90.0) % 2 != 0 { al = cad_rot180_align(al) }
-                    al = cad_mirror_x_align(al)
-                }
-                let rel_raw = cad_angle_raw(a, tdeg - snap_deg.to_f64())
-                let (ang, hj, vj) = cad_field_layout(a, al, rel_raw, av.loc.mirror)
-                let vis = a.attr_visible.lookup(av.attr_id) ?? false
-                let fpos = cad_pt(a, av.loc.pos)
-                let updated = false
-                for fi in 0..placed_fields.len() {
-                    if placed_fields[fi].name == aname {
-                        placed_fields[fi] = CadLibField { name: aname.clone(), value: aval.clone(), pos: fpos, angle: ang, h, w, bold, italic, hj: hj.clone(), vj: vj.clone(), visible: vis }
-                        updated = true
-                        break
-                    }
-                }
-                if !updated {
-                    placed_fields.push(CadLibField { name: aname, value: aval, pos: fpos, angle: ang, h, w, bold, italic, hj, vj, visible: vis })
-                }
+                let fi = cad_own_field(mut placed_fields, a.attr_names.lookup(av.attr_id) ?? av.attr_id.clone())
+                placed_fields[fi].value = cad_escape_field(av.value)
+                placed_fields[fi] = cad_placed_field(a, placed_fields[fi], av.loc, sym.mirror, snap_deg)
+                placed_fields[fi].visible = a.attr_visible.lookup(av.attr_id) ?? false
             }
 
             for pf in placed_fields {
                 items.push(cad_prop(pf.name, pf.value, pf.pos, pf.angle, pf.h, pf.w, pf.bold, pf.italic, pf.hj, pf.vj, pf.visible))
             }
-            let unit_pins: Vec<(str, i64)> = []
-            for pn in inst_sym.pins {
-                if pn.unit != unit { continue }
-                unit_pins.push((pn.number.clone(), pn.term_id))
-            }
-            unit_pins.sort_by() { x, y => x.0.cmp(y.0) }
             for up in unit_pins {
-                items.push(.List([kicad_sexpr.atom("pin"), kicad_sexpr.quoted(up.0), kicad_sexpr.strings("uuid", ["pin/${sym.id}/${up.1}"])]))
+                let pn = inst_sym.pins[up.1]
+                items.push(.List([kicad_sexpr.atom("pin"), kicad_sexpr.quoted(pn.number), kicad_sexpr.strings("uuid", ["pin/${sym.id}/${pn.term_id}"])]))
             }
             d.sheets[sh_i].items.push(.List(move items))
         } else if sym.is_variant {
             let .Some(sd) = a.symdefs.lookup(sym.symdef_id) else {
-                fail broken("Symbol ID '${sym.id}' references library symbol '${sym.part_ref}' which could not be found in the library. Did you export all items of the design?")
+                fail cad_stopped(d, "Symbol ID '${sym.id}' references library symbol '${sym.part_ref}' which could not be found in the library. Did you export all items of the design?", mut told)
             }
             if sd.terminals.len() != 1 {
-                fail broken("Symbol ID '${sym.id}' is a signal reference or global signal but it has too many pins. The expected number of pins is 1 but ${sd.terminals.len()} were found.")
+                fail cad_stopped(d, "Symbol ID '${sym.id}' is a signal reference or global signal but it has too many pins. The expected number of pins is 1 but ${sd.terminals.len()} were found.", mut told)
             }
             if sym.variant_type == "GLOBALSIGNAL" {
                 let lib_net = sd.alternate.clone()
@@ -1569,9 +1611,10 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
         net_ids.insert(nid.clone(), ni)
         for tid in net.term_order {
             let t = net.terminals.lookup(tid) ?? continue
+            let raw_pos = cad_net_spot(a, net, tid, mut d.errors)
+            if raw_pos.x == -1 { continue }
             let .Some(sym) = a.symbols.lookup(t.sym_id) else { continue }
             let .Some(sh_i) = sheet_idx.lookup(sym.layer) else { continue }
-            let .Some(raw_pos) = cad_net_elem_pos(a, net, tid) else { continue }
             let kp = cad_pt(a, raw_pos)
             detours[sh_i].contact(kp, ni)
             let _ = term_pts.insert((sh_i, kp.x, kp.y))
@@ -1658,7 +1701,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
             } else if !net.name.is_empty() && t.has_label {
                 let .Some(sym) = a.symbols.lookup(t.sym_id) else { continue }
                 let .Some(sh_i) = sheet_idx.lookup(sym.layer) else { continue }
-                let .Some(raw_pos) = cad_net_elem_pos(a, net, tid) else { continue }
+                let raw_pos = cad_net_spot(a, net, tid, mut d.errors)
                 let pos = cad_pt(a, raw_pos)
                 let lbl = cad_net_label(a, net_name, is_global, pos, true, t.label, 12700)
                 let item_idx = d.sheets[sh_i].items.len()
@@ -1729,8 +1772,9 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
         for conn in net.conns {
             if conn.layer == "NO_SHEET" { continue }
             let sh_i = sheet_idx.lookup(conn.layer) ?? fail broken("")
-            let .Some(start_raw) = cad_net_elem_pos(a, net, conn.start_node) else { continue }
-            let .Some(end_raw) = cad_net_elem_pos(a, net, conn.end_node) else { continue }
+            let start_raw = cad_net_spot(a, net, conn.start_node, mut d.errors)
+            let end_raw = cad_net_spot(a, net, conn.end_node, mut d.errors)
+            if start_raw.x == -1 || end_raw.x == -1 { continue }
             let verts = conn.path.clone()
             if verts.is_empty() || !alike(verts[0].end, start_raw) {
                 let prep: Vec<CadCorner> = [CadCorner { way: 0, clockwise: false, center: pt(-1, -1), end: start_raw }]
@@ -1852,7 +1896,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
         on_sheet.push((ds.layer.clone(), all))
     }
     for (layer, items) in on_sheet {
-        for sh_id in a.sheet_order {
+        for sh_id in once {
             if layer != sh_id && layer != "ALL_SHEETS" { continue }
             if sheet_idx.lookup(sh_id) is .Some(i) { for x in items { d.sheets[i].items.push(x.clone()) } }
         }
@@ -1868,7 +1912,7 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
     if grid <= 0 { grid = cad_mils_to_iu(50.0) }
 
     let meas = SchMeasure.new()
-    for sh_id in a.sheet_order {
+    for sh_id in once {
         let .Some(sh_i) = sheet_idx.lookup(sh_id) else { continue }
         let bb = cad_sheet_bbox(mut meas, d.sheets[sh_i].items, d.looks)
         for q in block_pins { if q.sheet == sh_i && q.boxed.is_some() { bb.merge(meas.label(q.as_label(cad_effects(12700, 12700, false, false, "left", "", false)))) } }

@@ -76,7 +76,7 @@ fn quoted_word(d: [u8], at: u64, line: u64 = 1, line_start: u64 = 0, source: str
 }
 
 /// The lists of a file.
-fn read_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
+fn read_lists(d: [u8], source: str = "", root: str = "CADSTARPCB") -> Cadstar fails { Broken } {
     let c = Cadstar { nodes: [] }
     let open: Vec<u64> = []
     let (at, fresh, named, line, line_start) = (0u64, true, true, 1u64, 0u64)
@@ -117,7 +117,7 @@ fn read_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
                 c.nodes[up].words.push(word.clone())
                 c.nodes[up].kids.push(k)
             }
-            if k == 0 && word != "CADSTARPCB" { fail broken("The selected file is not valid or might be corrupt!") }
+            if k == 0 && word != root { fail broken("The selected file is not valid or might be corrupt!") }
             c.nodes.push(CadNode { name: word, words: [], kids: [] })
             open.push(k)
             named = true
@@ -203,6 +203,28 @@ const CAD_TREE: [(str, str); 85] = [
     ("DRILLTABLE", "PT ORIENT READABILITY GROUPREF REUSEBLOCKREF"), ("DOCSYMBOL", "PT GROUPREF REUSEBLOCKREF READABILITY ORIENT ATTR SCALE"),
 ]
 
+/// What only schematics have, or have otherwise.
+const CAD_SCH_WORDS: [(str, str); 33] = [
+    ("TERMINALCODE", "ss"), ("TERMINAL", "ls"), ("PINLABELLOC", "ls"), ("PINNUMNAMELOC", "ls"), ("SHEET", "ss"), ("COMP", "s"), ("PARTREF", "s"), ("TERMATTR", "l"), ("SYMPINNAME", "ls"), ("SYMPINLABEL", "ls"), ("PINNUM", "ll"),
+    ("GLOBALSIGNAL", "s"), ("SIGNALREFERENCELINK", "s-s"), ("SYMBOL", "sss"), ("VSYMMASTER", "ss"), ("GATE", "s"), ("SIGLOC", "s"), ("BUS", "sss"), ("BUSNAME", "s"), ("BLOCK", "s-s"), ("PARENT", "s"), ("CHILD", "s"), ("BLOCKNAME", "s"),
+    ("TERM", "ssl"), ("BUSTERM", "ss"), ("BLOCKTERM", "ssl"), ("CONN", "ssss"), ("CONLINECODE", "s"), ("JPT", "sss"), ("DANGLER", "sss"), ("ATTRCOL", "ss"), ("SYMDEF", "sss"), ("NET", "s"),
+]
+
+const CAD_SCH_TREE: [(str, str); 34] = [
+    ("CADSTARSCM", "HEADER ASSIGNMENTS LIBRARY PARTS SHEETS SCHEMATIC DISPLAY"), ("ASSIGNMENTS", "CODEDEFS SETTINGS GRIDS"), ("CODEDEFS", "LINECODE HATCHCODE TEXTCODE ROUTECODE ATTRNAME NETCLASS SPCCLASSNAME TERMINALCODE"),
+    ("SETTINGS", "UNITS UNITSPRECISION INTERLINEGAP BARLINEGAP ANGULARPRECISION DESIGNORIGIN DESIGNAREA DESIGNREF DESIGNLIMIT PINNOOFFSET PINNOANGLE"),
+    ("TERMINALCODE", "ANNULUS BOX BULLET ROUND CROSS DIAMOND FINGER OCTAGON PLUS POINTER RECTANGLE ROUNDED SQUARE STAR TRIANGLE"),
+    ("SYMDEF", "PT VERSION FIGURE TEXT TEXTLOC ATTR TERMINAL PINLABELLOC PINNUMNAMELOC"), ("TERMINAL", "ORIENT PT"), ("PINLABELLOC", "PT ORIENT ALIGN JUSTIFICATION"), ("PINNUMNAMELOC", "PT ORIENT ALIGN JUSTIFICATION"),
+    ("SHEETS", "SHEET"), ("SCHEMATIC", "GROUP REUSEBLOCK FIGURE SYMBOL BUS BLOCK NET TEXT DOCSYMBOL VHIERARCHY"), ("COMP", "ATTRLOC"), ("PARTREF", "ATTRLOC"), ("TERMATTR", "ATTR"), ("SYMPINNAME", "ATTRLOC"), ("SYMPINLABEL", "ATTRLOC"), ("PINNUM", "ATTRLOC"),
+    ("SYMBOLVARIANT", "GLOBALSIGNAL"), ("SIGNALREFERENCELINK", "PT ORIENT ALIGN JUSTIFICATION"), ("SYMBOL", "PT COMP PARTREF VSYMMASTER GROUPREF REUSEBLOCKREF SIGNALREFERENCELINK ORIENT SCALE READABILITY GATE SYMBOLVARIANT TERMATTR SYMPINLABEL SYMPINNAME PINNUM ATTR"),
+    ("SIGLOC", "PT ORIENT ALIGN JUSTIFICATION"), ("BUS", "OPENSHAPE OUTLINE SOLID HATCHED BUSNAME"), ("BUSNAME", "SIGLOC"), ("BLOCK", "PARENT CHILD BLOCKNAME TERMINAL FIGURE"), ("BLOCKNAME", "ATTRLOC"),
+    ("TERM", "SIGLOC"), ("BUSTERM", "SIGLOC PT"), ("BLOCKTERM", "SIGLOC"), ("CONN", "GROUPREF REUSEBLOCKREF ATTR PATH CONLINECODE"), ("NET", "JPT NETCODE SIGNAME SIGNUM NETCLASSREF SPACINGCLASS ATTR TERM BUSTERM BLOCKTERM DANGLER CONN"),
+    ("JPT", "PT GROUPREF REUSEBLOCKREF SIGLOC"), ("DANGLER", "SIGLOC PT"), ("DISPLAY", "ATTRCOLORS"), ("ATTRCOLORS", "ATTRCOL"),
+]
+
+/// What a schematic keeps the first of only, by its first word.
+const CAD_SCH_NAMED: [str; 26] = ["LINECODE", "HATCHCODE", "TEXTCODE", "ROUTECODE", "ATTRNAME", "SYMDEF", "PART", "FIGURE", "TEXT", "ATTR", "TERMINAL", "PINLABELLOC", "PINNUMNAMELOC", "SYMBOL", "BUS", "BLOCK", "NET", "JPT", "TERM", "BUSTERM", "BLOCKTERM", "DANGLER", "DOCSYMBOL", "ATTRCOL", "PINNUM", "SYMPINNAME"]
+
 /// The lists of which KiCad looks at the first one in them only.
 const CAD_FIRST: [str; 15] = ["RESOLUTION", "RELPERMIT", "LOSSTANGENT", "RESISTIVITY", "MAKE", "LAYERHEIGHT", "LINECODE", "HATCH", "TEXTCODE", "PADREASSIGN", "VIAREASSIGN", "LAYERPAIR", "WORKINGGRID", "SCREENGRID", "DIMTEXT"]
 
@@ -213,9 +235,9 @@ const CAD_ONCE: [(str, str); 12] = [
 ]
 
 /// How KiCad reads a file, by the names of its lists.
-struct CadGrammar { forms: Map<str, str>, kids: Map<str, Set<str>>, once: Map<(str, str), u64>, first: Set<str> }
+struct CadGrammar { forms: Map<str, str>, kids: Map<str, Set<str>>, once: Map<(str, str), u64>, first: Set<str>, schematic: bool = false }
 
-fn cad_grammar() -> CadGrammar {
+fn cad_grammar(schematic: bool = false) -> CadGrammar {
     let g = CadGrammar { forms: Map.new(), kids: Map.new(), once: Map.new(), first: Set.new() }
     for f in CAD_WORDS { g.forms.insert(f.0.clone(), f.1.clone()) }
     for f in CAD_TREE {
@@ -230,6 +252,17 @@ fn cad_grammar() -> CadGrammar {
         if f.1.starts_with("DIMTEXT") { n += 1 }
         g.once.insert((where.clone(), w.clone()), n)
     } }; n += 1 }
+    if schematic {
+        g.schematic = true
+        for f in CAD_SCH_WORDS { g.forms.insert(f.0.clone(), f.1.clone()) }
+        for f in CAD_SCH_TREE {
+            let all: Set<str> = Set.new()
+            for w in f.1.split(" ") { all.insert(w.clone()) }
+            g.kids.insert(f.0.clone(), all)
+        }
+        for w in ["BUSNAME", "BLOCKNAME"] { g.first.insert(w.clone()) }
+        for w in ["SYMBOL", "DANGLER"] { g.once.insert((w.clone(), "PT"), n) }
+    }
     g
 }
 
@@ -245,7 +278,7 @@ fn Cadstar.take(mut c: Cadstar, g: CadGrammar, k: u64) fails { Broken } {
         return
     }
     if name == "ROUTE" { c.take_route(k)?; return }
-    if is_shape(name) || name == "CUTOUT" { c.take_outline(k)?; return }
+    if is_shape(name) || name == "CUTOUT" || name == "PATH" { c.take_outline(k)?; return }
     if is_corner(name) { c.take_corner(k)?; return }
     if name == "METRIC" {
         c.check_words(k, "s")?
@@ -253,6 +286,20 @@ fn Cadstar.take(mut c: Cadstar, g: CadGrammar, k: u64) fails { Broken } {
         return
     }
     let first = if c.nodes[k].kids.is_empty() { "" } else { c.nodes[c.nodes[k].kids[0]].name.clone() }
+    if g.schematic && (g.kids.lookup("TERMINALCODE") ?? Set.new()).contains(name) {
+        c.check_word(k, 0)?
+        match name {
+            "ROUND" | "DIAMOND" | "OCTAGON" | "SQUARE" => {},
+            "ANNULUS" | "BOX" | "CROSS" | "PLUS" | "STAR" => c.check_word(k, 1)?,
+            _ => {
+                if name == "ROUNDED" { c.check_word(k, 3)? }
+                if c.nodes[k].words.len() > 2 { c.check_word(k, 2)? }
+                c.check_word(k, 1)?
+            }
+        }
+        if first == "ORIENT" { c.check_words(c.nodes[k].kids[0], "l")? }
+        return
+    }
     if name == "ROUNDED" || name == "BULLET" || name == "FINGER" || name == "RECTANGLE" || name == "DIAMOND" || name == "OCTAGON" || name == "SQUARE" {
         if name == "ROUNDED" { c.check_word(k, 3)? }
         if name == "ROUNDED" || name == "BULLET" || name == "FINGER" || name == "RECTANGLE" { c.check_word(k, 2)?; c.check_word(k, 1)? }
@@ -265,6 +312,9 @@ fn Cadstar.take(mut c: Cadstar, g: CadGrammar, k: u64) fails { Broken } {
         let id = if c.nodes[k].words.is_empty() { "" } else { c.nodes[k].words[0].clone() }
         match name {
             "CADSTARPCB" => fail broken("Missing node 'HEADER' in 'CADSTARPCB'"),
+            "CADSTARSCM" => fail broken("Missing node 'HEADER' in 'CADSTARSCM'"),
+            "TERMINAL" => fail broken("Missing node 'PT' in 'TERMINAL ${c.n(k, 0)}'"),
+            "ASSIGNMENTS" if g.schematic => {}
             "ASSIGNMENTS" => fail broken("Missing node 'TECHNOLOGY' in 'ASSIGNMENTS'"),
             "LAYERDEFS" => fail broken("Missing Parameter 'LAYERSTACK' in 'LAYERDEFS'"),
             "MATERIAL" => fail broken("Missing Parameter 'RESISTIVITY' in 'MATERIAL ${c.s(k, 1)}'"),
@@ -297,7 +347,7 @@ fn Cadstar.take(mut c: Cadstar, g: CadGrammar, k: u64) fails { Broken } {
             if what == "TEXT" && !name.ends_with("DIM") { c.texts.push(left[i]) }
             kept.push(left[i])
             c.take(g, left[i]) catch { Broken { what: why } => fail broken(if name == "DESIGNAREA" { "$why (whilst parsing '$what' in '$name')" } else { why }) }
-            if what == "HEADER" {
+            if what == "HEADER" && !g.schematic {
                 // What another header does not say stays as it was.
                 let kind = ""
                 for h in kept { if c.nodes[h].name == "HEADER" { if c.last(h, "FORMAT") is .Some(f) { kind = c.s(f, 0) } } }
@@ -306,13 +356,27 @@ fn Cadstar.take(mut c: Cadstar, g: CadGrammar, k: u64) fails { Broken } {
                 if kind != "LAYOUT" { fail broken("The selected file is an unknown CADSTAR format so cannot be imported into KiCad.") }
             }
         }
+        if g.schematic {
+            let named: Set<(str, str)> = Set.new()
+            let all = kept.clone()
+            kept = []
+            for i in all {
+                let what = c.nodes[i].name.clone()
+                if CAD_SCH_NAMED.any({ w => w == what }) && !named.insert((what, c.s(i, 0))) { continue }
+                kept.push(i)
+            }
+        }
         c.nodes[k].kids = kept
         if (name == "EXTLINE" || name == "LINEARLINE" || name == "LEADERLINE" || name == "ANGULARLINE") && points < most { fail broken("Missing Parameter 'PT' in '$name'") }
         if name == "DESIGNAREA" && points != 2 { fail broken("Unexpected number of points in '$name'. Found $points but expected 2.") }
     }
     if name == "DIMARROW" { for w in ["ARROWSTYLE", "ARROWANGLEA", "ARROWANGLEB"] { if !c.has(k, w) { fail broken("Missing Parameter '$w' in 'DIMARROW'") } } }
-    if (name == "COMP" || name == "DOCSYMBOL") && !c.has(k, "PT") { fail broken("Missing Parameter 'PT' in '$name'") }
-    if name == "ATTRLOC" || name == "TEXTLOC" || name == "SYMDEF" && !c.has(k, "STUB") {
+    if g.schematic {
+        if name == "ASSIGNMENTS" && !c.has(k, "SETTINGS") { fail broken("Missing node 'SETTINGS' in 'ASSIGNMENTS'") }
+        if name == "BUSTERM" && c.all(k, "PT").len() < 2 { fail broken("Missing node 'PT' in 'BUSTERM'") }
+    }
+    if (name == "COMP" && !g.schematic || name == "DOCSYMBOL" || name == "SYMBOL") && !c.has(k, "PT") { fail broken("Missing Parameter 'PT' in '$name'") }
+    if ["ATTRLOC", "TEXTLOC", "SIGLOC", "PINLABELLOC", "PINNUMNAMELOC", "SIGNALREFERENCELINK"].any({ w => w == name }) || name == "SYMDEF" && !c.has(k, "STUB") {
         // -1 stands for a place that is not there.
         let home = c.home(k)
         if home.x == -1 || home.y == -1 { fail broken(if name == "SYMDEF" { "Missing Parameter 'PT' in 'SYMDEF'" } else { "Missing node 'PT' in '$name'" }) }
@@ -331,7 +395,7 @@ fn Cadstar.take_corner(c: Cadstar, k: u64) fails { Broken } {
 fn Cadstar.take_outline(c: Cadstar, k: u64) fails { Broken } {
     let name = c.nodes[k].name.clone()
     for i in c.nodes[k].kids { if is_corner(c.nodes[i].name) { c.take_corner(i) catch { Broken { what } => fail broken("$what (whilst parsing '${c.nodes[i].name}' in '$name')") } } }
-    if name == "OPENSHAPE" || name == "CUTOUT" { return }
+    if name == "OPENSHAPE" || name == "CUTOUT" || name == "PATH" { return }
     for i in c.all(k, "CUTOUT") { c.take_outline(i) catch { Broken { what } => fail broken("$what (whilst parsing 'CUTOUT' in '$name')") } }
     if name == "HATCHED" { c.check_words(k, "s")? }
 }

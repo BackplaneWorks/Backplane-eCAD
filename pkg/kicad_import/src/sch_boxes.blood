@@ -342,6 +342,14 @@ fn SchMeasure.text_box(mut m: SchMeasure, text: str, k: eeschema.text_ruler.Look
     e
 }
 
+/// The box of a text turned by any angle: that of two corners of it, as KiCad has it.
+fn SchMeasure.turned_box(mut m: SchMeasure, text: str, k: eeschema.text_ruler.Look, at: kicad_plot.P, angle: f64) -> SchBox {
+    let b = m.room(text, k, .List([]))
+    let e = SchBox {}
+    for c in [pt(b.x, b.y), pt(b.x + b.w, b.y + b.h)] { let q = plus(at, turned_any(c, angle)); e.add(q.x, q.y) }
+    e
+}
+
 /// SCH_FIELD::GetBoundingBox, on a symbol or on anything that isn't turned. `owner` is the item the field is of.
 pub fn SchMeasure.field(mut m: SchMeasure, p: kicad_sexpr.Tree, owner: kicad_sexpr.Tree, pose: SchPose) -> SchBox {
     let text = m.shown(p.arg(1), owner)

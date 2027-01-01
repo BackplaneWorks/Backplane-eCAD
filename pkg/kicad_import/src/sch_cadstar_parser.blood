@@ -8,55 +8,8 @@ const CAD_UNDEF: i64 = -1
 
 /// Read a `(CADSTARSCM ...)` archive into a `Cadstar` node tree.
 pub fn read_cadstar_scm_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
-    let c = Cadstar { nodes: [] }
-    let open: Vec<u64> = []
-    let (at, fresh, done, named, line, line_start) = (0u64, true, false, true, 1u64, 0u64)
-    while at < d.len() {
-        let b = d[at]
-        if b == '\n' { fresh = true; at += 1; line += 1; line_start = at; continue }
-        if b == ' ' || b == '\r' || b == '\t' || b == 0 { at += 1; continue }
-        if fresh && b == '#' { while at < d.len() && d[at] != '\n' { at += 1 }; continue }
-        fresh = false
-        if b == '(' {
-            if done || !named { fail broken("") }
-            named = false
-            at += 1
-            continue
-        }
-        if b == ')' {
-            if open.is_empty() || !named { fail broken("") }
-            open.truncate(open.len() - 1)
-            if open.is_empty() { done = true }
-            at += 1
-            continue
-        }
-        let word = ""
-        if b == '"' {
-            let (w, next) = quoted_word(d, at, line, line_start, source)?
-            word = w; at = next
-        } else {
-            let from = at
-            while at < d.len() && d[at] != ' ' && d[at] != '\n' && d[at] != '\r' && d[at] != '\t' && d[at] != 0 && d[at] != '(' && d[at] != ')' { at += 1 }
-            word = strict_western(d[from..at])?
-        }
-        if done { fail broken("") }
-        if !named {
-            let k = c.nodes.len()
-            if !open.is_empty() {
-                let up = open[open.len() - 1]
-                c.nodes[up].words.push(word.clone())
-                c.nodes[up].kids.push(k)
-            }
-            c.nodes.push(CadNode { name: word, words: [], kids: [] })
-            open.push(k)
-            named = true
-            if open.len() > 200 { fail broken("") }
-            continue
-        }
-        if open.is_empty() { fail broken("") }
-        c.nodes[open[open.len() - 1]].words.push(word)
-    }
-    if !done || !named || c.nodes.is_empty() || c.nodes[0].name != "CADSTARSCM" { fail broken("") }
+    let c = read_lists(d, source, "CADSTARSCM")?
+    c.take(cad_grammar(true), 0)?
     c
 }
 
@@ -271,7 +224,7 @@ struct CadSchConn {
 struct CadSchNet {
     id: str
     name: str = ""
-    sig_num: i64 = 0
+    sig_num: i64 = CAD_UNDEF
     junctions: Map<str, CadSchJpt>
     jpt_order: Vec<str> = []
     terminals: Map<str, CadSchSymTerm>
@@ -298,7 +251,7 @@ struct CadSchDocSym {
 
 struct CadSchArchive {
     format_type: str = ""
-    format_version: i64 = 19
+    format_version: i64 = -1
     job_title: str = ""
     unit_divider: i64 = 10
     design_limit: kicad_plot.P = kicad_plot.P { x: 0, y: 0 }
@@ -336,6 +289,11 @@ struct CadSchArchive {
     has_reuse_blocks: bool = false
 }
 
+/// Where a text starts from, or none for a word that KiCad doesn't know.
+fn cad_align_word(s: str) -> str {
+    if s is "BOTTOMLEFT" | "BOTTOMCENTER" | "BOTTOMRIGHT" | "CENTERLEFT" | "CENTERCENTER" | "CENTERRIGHT" | "TOPLEFT" | "TOPCENTER" | "TOPRIGHT" { s.clone() } else { "NO_ALIGNMENT" }
+}
+
 fn parse_attr_loc(c: Cadstar, k: u64, tc_idx: u64) -> CadSchAttrLoc {
     let loc = CadSchAttrLoc { text_code: c.s(k, tc_idx) }
     for ch in c.nodes[k].kids {
@@ -343,7 +301,7 @@ fn parse_attr_loc(c: Cadstar, k: u64, tc_idx: u64) -> CadSchAttrLoc {
         if nm == "PT" { loc.pos = c.place(ch) }
         else if nm == "ORIENT" { loc.orient = c.n(ch, 0) }
         else if nm == "MIRROR" { loc.mirror = true }
-        else if nm == "ALIGN" { loc.align = c.s(ch, 0) }
+        else if nm == "ALIGN" { loc.align = cad_align_word(c.s(ch, 0)) }
         else if nm == "JUSTIFICATION" { loc.justify = c.s(ch, 0) }
     }
     loc
@@ -351,7 +309,7 @@ fn parse_attr_loc(c: Cadstar, k: u64, tc_idx: u64) -> CadSchAttrLoc {
 
 fn parse_attr_val(c: Cadstar, k: u64) -> CadSchAttrVal {
     let v = CadSchAttrVal { attr_id: c.s(k, 0), value: c.s(k, 1) }
-    if c.first(k, "ATTRLOC") is .Some(al) {
+    if c.last(k, "ATTRLOC") is .Some(al) {
         v.has_loc = true
         v.loc = parse_attr_loc(c, al, 0)
     }
@@ -365,11 +323,11 @@ fn parse_sch_shape(c: Cadstar, k: u64) -> CadSchShape fails { Broken } {
     s
 }
 
+/// A figure. One with something else than a shape in it has nothing to draw.
 fn parse_sch_figure(c: Cadstar, k: u64) -> CadSchFigure fails { Broken } {
-    let sh = c.shape_in(k) ?? fail broken("")
     CadSchFigure {
         id: c.s(k, 0), line_code: c.s(k, 1), layer: c.s(k, 2),
-        shape: parse_sch_shape(c, sh)?,
+        shape: if c.shape_in(k) is .Some(sh) { parse_sch_shape(c, sh)? } else { CadSchShape { kind: "OPENSHAPE", vertices: [] } },
     }
 }
 
@@ -433,14 +391,14 @@ fn parse_sch_text(c: Cadstar, k: u64, mut f: CadFields) -> CadSchText {
         if nm == "PT" { t.pos = c.place(ch) }
         else if nm == "ORIENT" { t.orient = c.n(ch, 0) }
         else if nm == "MIRROR" { t.mirror = true }
-        else if nm == "ALIGN" { t.align = c.s(ch, 0) }
+        else if nm == "ALIGN" { t.align = cad_align_word(c.s(ch, 0)) }
         else if nm == "JUSTIFICATION" { t.justify = c.s(ch, 0) }
     }
     t
 }
 
 fn parse_sch_terminal(c: Cadstar, k: u64) -> CadSchTerminal {
-    let t = CadSchTerminal { id: c.n(k, 0), term_code: c.s(k, 1), pos: kicad_plot.P { x: 0, y: 0 } }
+    let t = CadSchTerminal { id: c.n(k, 0), term_code: c.s(k, 1), pos: kicad_plot.P { x: CAD_UNDEF, y: CAD_UNDEF } }
     for ch in c.nodes[k].kids {
         let nm = c.nodes[ch].name.clone()
         if nm == "PT" { t.pos = c.place(ch) }
@@ -465,20 +423,19 @@ fn parse_sch_symdef(c: Cadstar, k: u64, mut fields: CadFields) -> CadSchSymDef f
         else if nm == "TERMINAL" {
             let term = parse_sch_terminal(c, ch)
             let tid = term.id
-            if !sd.terminals.contains(tid) { sd.terminal_order.push(tid) }
+            if sd.terminals.contains(tid) { continue }
+            sd.terminal_order.push(tid)
             sd.terminals.insert(tid, move term)
         } else if nm == "PINLABELLOC" {
-            sd.pin_label_locs.insert(c.n(ch, 0), parse_attr_loc(c, ch, 1))
+            if !sd.pin_label_locs.contains(c.n(ch, 0)) { sd.pin_label_locs.insert(c.n(ch, 0), parse_attr_loc(c, ch, 1)) }
         } else if nm == "PINNUMNAMELOC" {
-            sd.pin_num_locs.insert(c.n(ch, 0), parse_attr_loc(c, ch, 1))
+            if !sd.pin_num_locs.contains(c.n(ch, 0)) { sd.pin_num_locs.insert(c.n(ch, 0), parse_attr_loc(c, ch, 1)) }
         } else if nm == "TEXTLOC" {
-            let raw_id = c.s(ch, 0)
-            let key = if raw_id == "PART_NAME" { "__PART_NAME__" }
-                      else if raw_id == "SYMBOL_NAME" { "__SYMBOL_NAME__" }
-                      else if raw_id == "LINK_ORIGIN" { "__LINK_ORIGIN__" }
-                      else if raw_id == "SIGNALNAME_ORIGIN" { "__SIGNALNAME_ORIGIN__" }
-                      else { raw_id }
-            if !sd.text_locs.contains(key) { sd.text_loc_order.push(key.clone()) }
+            // An attribute is named in a list of its own; without that list it has no name.
+            let key = c.said(ch, "ATTRREF")
+            for spot in CAD_SPOTS { if spot.0 == c.s(ch, 0) { key = spot.1.clone() } }
+            if sd.text_locs.contains(key) { continue }
+            sd.text_loc_order.push(key.clone())
             sd.text_locs.insert(move key, parse_attr_loc(c, ch, 1))
         } else if nm == "ATTR" {
             sd.attrs.push(parse_attr_val(c, ch))
@@ -496,10 +453,12 @@ fn parse_sch_part(c: Cadstar, k: u64) -> CadSchPart {
             for dc in c.nodes[ch].kids {
                 let dnm = c.nodes[dc].name.clone()
                 if dnm == "GATEDEFINITION" {
+                    if p.gates.any({ g => g.gate_id == c.s(dc, 0) }) { continue }
                     p.gates.push(CadSchPartGate {
                         gate_id: c.s(dc, 0), sym_name: c.s(dc, 1), alternate: c.s(dc, 2), pin_count: c.n(dc, 3),
                     })
                 } else if dnm == "PARTDEFINITIONPIN" {
+                    if p.pins.any({ q => q.id == c.n(dc, 0) }) { continue }
                     let pin = CadSchPartPin { id: c.n(dc, 0) }
                     for pc in c.nodes[dc].kids {
                         let pnm = c.nodes[pc].name.clone()
@@ -538,14 +497,14 @@ fn parse_sch_symbol(c: Cadstar, k: u64) -> CadSchSymbol {
         else if nm == "COMP" {
             s.is_component = true
             s.designator = c.s(ch, 0)
-            if c.first(ch, "ATTRLOC") is .Some(al) {
+            if c.last(ch, "ATTRLOC") is .Some(al) {
                 s.has_comp_loc = true
                 s.comp_loc = parse_attr_loc(c, al, 0)
             }
         } else if nm == "PARTREF" {
             s.has_part_ref = true
             s.part_ref = c.s(ch, 0)
-            if c.first(ch, "ATTRLOC") is .Some(al) {
+            if c.last(ch, "ATTRLOC") is .Some(al) {
                 s.has_part_loc = true
                 s.part_loc = parse_attr_loc(c, al, 0)
             }
@@ -571,7 +530,7 @@ fn parse_sch_symbol(c: Cadstar, k: u64) -> CadSchSymbol {
 fn parse_sch_bus(c: Cadstar, k: u64) -> CadSchBus fails { Broken } {
     let sh = c.shape_in(k) ?? fail broken("")
     let b = CadSchBus { id: c.s(k, 0), line_code: c.s(k, 1), layer: c.s(k, 2), shape: parse_sch_shape(c, sh)? }
-    if c.first(k, "BUSNAME") is .Some(bn) {
+    if c.last(k, "BUSNAME") is .Some(bn) {
         b.name = c.s(bn, 0)
         if c.first(bn, "SIGLOC") is .Some(sl) {
             b.has_label = true
@@ -590,7 +549,7 @@ fn parse_sch_block(c: Cadstar, k: u64) -> CadSchBlock fails { Broken } {
         else if nm == "CHILD" { b.kind = "CHILD"; b.assoc_layer = c.s(ch, 0) }
         else if nm == "BLOCKNAME" {
             b.name = c.s(ch, 0)
-            if c.first(ch, "ATTRLOC") is .Some(al) {
+            if c.last(ch, "ATTRLOC") is .Some(al) {
                 b.has_label = true
                 b.label = parse_attr_loc(c, al, 0)
             }
@@ -617,15 +576,15 @@ fn parse_sch_net(c: Cadstar, k: u64) -> CadSchNet fails { Broken } {
         if nm == "SIGNAME" { n.name = c.s(ch, 0) }
         else if nm == "SIGNUM" { n.sig_num = c.n(ch, 0) }
         else if nm == "JPT" {
-            let j = CadSchJpt { id: c.s(ch, 0), layer: c.s(ch, 2), pos: kicad_plot.P { x: 0, y: 0 } }
-            if c.first(ch, "PT") is .Some(p) { j.pos = c.place(p) }
-            if c.first(ch, "SIGLOC") is .Some(sl) { j.has_label = true; j.label = parse_attr_loc(c, sl, 0) }
+            let j = CadSchJpt { id: c.s(ch, 0), layer: c.s(ch, 2), pos: pt(CAD_UNDEF, CAD_UNDEF) }
+            if c.last(ch, "PT") is .Some(p) { j.pos = c.place(p) }
+            if c.last(ch, "SIGLOC") is .Some(sl) { j.has_label = true; j.label = parse_attr_loc(c, sl, 0) }
             let id = j.id.clone()
             if !n.junctions.contains(id) { n.jpt_order.push(id.clone()) }
             n.junctions.insert(move id, move j)
         } else if nm == "TERM" {
             let t = CadSchSymTerm { id: c.s(ch, 0), sym_id: c.s(ch, 1), term_id: c.n(ch, 2) }
-            if c.first(ch, "SIGLOC") is .Some(sl) { t.has_label = true; t.label = parse_attr_loc(c, sl, 0) }
+            if c.last(ch, "SIGLOC") is .Some(sl) { t.has_label = true; t.label = parse_attr_loc(c, sl, 0) }
             let id = t.id.clone()
             if !n.terminals.contains(id) { n.term_order.push(id.clone()) }
             n.terminals.insert(move id, move t)
@@ -633,27 +592,27 @@ fn parse_sch_net(c: Cadstar, k: u64) -> CadSchNet fails { Broken } {
             let pts = c.all(ch, "PT")
             if pts.len() < 2 { fail broken("") }
             let bt = CadSchBusTerm { id: c.s(ch, 0), bus_id: c.s(ch, 1), p1: c.place(pts[0]), p2: c.place(pts[1]) }
-            if c.first(ch, "SIGLOC") is .Some(sl) { bt.has_label = true; bt.label = parse_attr_loc(c, sl, 0) }
+            if c.last(ch, "SIGLOC") is .Some(sl) { bt.has_label = true; bt.label = parse_attr_loc(c, sl, 0) }
             let id = bt.id.clone()
             if !n.bus_terms.contains(id) { n.bus_term_order.push(id.clone()) }
             n.bus_terms.insert(move id, move bt)
         } else if nm == "BLOCKTERM" {
             let bt = CadSchBlockTerm { id: c.s(ch, 0), block_id: c.s(ch, 1), term_id: c.n(ch, 2) }
-            if c.first(ch, "SIGLOC") is .Some(sl) { bt.has_label = true; bt.label = parse_attr_loc(c, sl, 0) }
+            if c.last(ch, "SIGLOC") is .Some(sl) { bt.has_label = true; bt.label = parse_attr_loc(c, sl, 0) }
             let id = bt.id.clone()
             if !n.block_terms.contains(id) { n.block_term_order.push(id.clone()) }
             n.block_terms.insert(move id, move bt)
         } else if nm == "DANGLER" {
-            let d = CadSchDangler { id: c.s(ch, 0), layer: c.s(ch, 2), pos: kicad_plot.P { x: 0, y: 0 } }
+            let d = CadSchDangler { id: c.s(ch, 0), layer: c.s(ch, 2), pos: pt(CAD_UNDEF, CAD_UNDEF) }
             if c.first(ch, "PT") is .Some(p) { d.pos = c.place(p) }
-            if c.first(ch, "SIGLOC") is .Some(sl) { d.has_label = true; d.label = parse_attr_loc(c, sl, 0) }
+            if c.last(ch, "SIGLOC") is .Some(sl) { d.has_label = true; d.label = parse_attr_loc(c, sl, 0) }
             let id = d.id.clone()
             if !n.danglers.contains(id) { n.dangler_order.push(id.clone()) }
             n.danglers.insert(move id, move d)
         } else if nm == "CONN" {
             let conn = CadSchConn { start_node: c.s(ch, 0), end_node: c.s(ch, 1), route_code: c.s(ch, 2), layer: c.s(ch, 3) }
-            if c.first(ch, "PATH") is .Some(pa) { c.take_outline(pa)?; conn.path = c.corners(pa) }
-            if c.first(ch, "CONLINECODE") is .Some(lc) { conn.line_code = c.s(lc, 0) }
+            if c.last(ch, "PATH") is .Some(pa) { c.take_outline(pa)?; conn.path = c.corners(pa) }
+            if c.last(ch, "CONLINECODE") is .Some(lc) { conn.line_code = c.s(lc, 0) }
             n.conns.push(move conn)
         }
     }
@@ -668,6 +627,7 @@ fn parse_cadstar_scm(d: [u8], source: str = "") -> CadSchArchive fails { Broken 
         symdefs: Map.new(), parts: Map.new(), sheet_names: Map.new(),
         symbols: Map.new(), buses: Map.new(), blocks: Map.new(), nets: Map.new(),
     }
+    // Of several with one id the first counts, in whatever list it is.
     for k in c.nodes[0].kids {
         let nm = c.nodes[k].name.clone()
         if nm == "HEADER" {
@@ -686,7 +646,7 @@ fn parse_cadstar_scm(d: [u8], source: str = "") -> CadSchArchive fails { Broken 
                         if cnm == "LINECODE" {
                             let lc = CadSchLineCode { width: c.n(ck, 2), style: c.said(ck, "STYLE") }
                             if lc.style.is_empty() { lc.style = "SOLID" }
-                            a.line_codes.insert(c.s(ck, 0), move lc)
+                            if !a.line_codes.contains(c.s(ck, 0)) { a.line_codes.insert(c.s(ck, 0), move lc) }
                         } else if cnm == "TEXTCODE" {
                             let tc = CadSchTextCode { line_width: c.n(ck, 2), height: c.n(ck, 3), width: c.n(ck, 4) }
                             if c.first(ck, "FONT") is .Some(fn_k) {
@@ -694,9 +654,9 @@ fn parse_cadstar_scm(d: [u8], source: str = "") -> CadSchArchive fails { Broken 
                                 if c.n(fn_k, 1) == 700 { tc.bold = true }
                                 for fch in c.nodes[fn_k].kids { if c.nodes[fch].name == "ITALIC" { tc.italic = true } }
                             }
-                            a.text_codes.insert(c.s(ck, 0), move tc)
+                            if !a.text_codes.contains(c.s(ck, 0)) { a.text_codes.insert(c.s(ck, 0), move tc) }
                         } else if cnm == "ATTRNAME" {
-                            a.attr_names.insert(c.s(ck, 0), c.s(ck, 1))
+                            if !a.attr_names.contains(c.s(ck, 0)) { a.attr_names.insert(c.s(ck, 0), c.s(ck, 1)) }
                         }
                     }
                 } else if anm == "GRIDS" {
@@ -721,7 +681,8 @@ fn parse_cadstar_scm(d: [u8], source: str = "") -> CadSchArchive fails { Broken 
                 if c.nodes[lk].name == "SYMDEF" {
                     let sd = parse_sch_symdef(c, lk, mut a.fields)?
                     let id = sd.id.clone()
-                    if !a.symdefs.contains(id) { a.symdef_order.push(id.clone()) }
+                    if a.symdefs.contains(id) { continue }
+                    a.symdef_order.push(id.clone())
                     a.symdefs.insert(move id, move sd)
                 }
             }
@@ -730,7 +691,8 @@ fn parse_cadstar_scm(d: [u8], source: str = "") -> CadSchArchive fails { Broken 
                 if c.nodes[pk].name == "PART" {
                     let pt_def = parse_sch_part(c, pk)
                     let id = pt_def.id.clone()
-                    if !a.parts.contains(id) { a.part_order.push(id.clone()) }
+                    if a.parts.contains(id) { continue }
+                    a.part_order.push(id.clone())
                     a.parts.insert(move id, move pt_def)
                 }
             }
@@ -739,8 +701,9 @@ fn parse_cadstar_scm(d: [u8], source: str = "") -> CadSchArchive fails { Broken 
                 if c.nodes[sk].name == "SHEET" {
                     let id = c.s(sk, 0)
                     let name = c.s(sk, 1)
-                    if !a.sheet_names.contains(id) { a.sheet_order.push(id.clone()) }
-                    a.sheet_names.insert(move id, move name)
+                    // One listed twice counts twice among the places, with the name it had first.
+                    a.sheet_order.push(id.clone())
+                    if !a.sheet_names.contains(id) { a.sheet_names.insert(move id, move name) }
                 }
             }
         } else if nm == "SCHEMATIC" {
@@ -773,22 +736,26 @@ fn parse_cadstar_scm(d: [u8], source: str = "") -> CadSchArchive fails { Broken 
                 } else if snm == "SYMBOL" {
                     let sym = parse_sch_symbol(c, sk)
                     let id = sym.id.clone()
-                    if !a.symbols.contains(id) { a.symbol_order.push(id.clone()) }
+                    if a.symbols.contains(id) { continue }
+                    a.symbol_order.push(id.clone())
                     a.symbols.insert(move id, move sym)
                 } else if snm == "BUS" {
                     let b = parse_sch_bus(c, sk)?
                     let id = b.id.clone()
-                    if !a.buses.contains(id) { a.bus_order.push(id.clone()) }
+                    if a.buses.contains(id) { continue }
+                    a.bus_order.push(id.clone())
                     a.buses.insert(move id, move b)
                 } else if snm == "BLOCK" {
                     let b = parse_sch_block(c, sk)?
                     let id = b.id.clone()
-                    if !a.blocks.contains(id) { a.block_order.push(id.clone()) }
+                    if a.blocks.contains(id) { continue }
+                    a.block_order.push(id.clone())
                     a.blocks.insert(move id, move b)
                 } else if snm == "NET" {
                     let n = parse_sch_net(c, sk)?
                     let id = n.id.clone()
-                    if !a.nets.contains(id) { a.net_order.push(id.clone()) }
+                    if a.nets.contains(id) { continue }
+                    a.net_order.push(id.clone())
                     a.nets.insert(move id, move n)
                 }
             }
@@ -798,7 +765,7 @@ fn parse_cadstar_scm(d: [u8], source: str = "") -> CadSchArchive fails { Broken 
                 if dnm == "ATTRCOLORS" {
                     for ac in c.nodes[dk].kids {
                         if c.nodes[ac].name == "ATTRCOL" {
-                            a.attr_visible.insert(c.s(ac, 0), !c.has(ac, "INVISIBLE"))
+                            if !a.attr_visible.contains(c.s(ac, 0)) { a.attr_visible.insert(c.s(ac, 0), !c.has(ac, "INVISIBLE")) }
                         }
                     }
                 } else if dnm == "SCMITEMCOLORS" {

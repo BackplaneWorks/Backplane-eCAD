@@ -15,7 +15,7 @@ struct Source { path: str, data: Vec<u8>, stem: str, fonts: kicad_plot.FontPlace
 fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kicad_import.Broken } {
     match kind {
         "Altium" => kicad_import.read_altium_roots(s.data, s.path, s.stem, s.others.view_of())?,
-        "CADSTAR Schematic Archive" => kicad_import.read_cadstar_sch(s.data, s.path, s.stem)?,
+        "CADSTAR Schematic Archive" => kicad_import.read_cadstar_sch(s.data, s.path, s.stem, mut told)?,
         "DipTrace" => kicad_import.read_diptrace_sch(s.data, s.path, s.stem)?,
         "LTspice" => kicad_import.read_ltspice(s.data, kicad_cli.paths.parent(s.path), kicad_cli.import_job.stem_of(s.path), s.stem)?,
         "EasyEDA (JLCEDA) Std" => easyeda_sheets(s, mut told, 1)?,
