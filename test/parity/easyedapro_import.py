@@ -298,7 +298,10 @@ def one(file):
     ours, theirs = load(CLI, file, 'ours'), kept(file)
     if deferred(ours[0], ours[1]): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:400] if theirs[1].strip() else ""}'
     # At bytes that are no text KiCad reads on until there is no memory left, and ours says so at once.
-    if 'std::bad_alloc' in theirs[1]: return n, 'same' if ours[0] == theirs[0] and ours[1] == theirs[1].replace('std::bad_alloc', 'The text is not UTF-8') else f'DIFFERS: KiCad runs out of memory, ours ends with {ours[0]} {ours[1][-300:]!r}'
+    allocation = ': bad allocation\n' if os.name == 'nt' else ': std::bad_alloc\n'
+    if theirs[0] != 0 and theirs[1].endswith(allocation):
+        expected = theirs[1][:-len(allocation)] + ': The text is not UTF-8\n'
+        return n, 'same' if ours[0] == theirs[0] and ours[1] == expected else f'DIFFERS: KiCad runs out of memory, ours ends with {ours[0]} {ours[1][-300:]!r}'
     if theirs[0] < 0: return n, 'same' if ours[0] in (0, 1, 2, 3) and ours[1].count('panic') == 0 else f'DIFFERS: KiCad crashes, ours ends with {ours[0]} {ours[1][-300:]!r}'
     if ours[:2] != theirs[:2]: return n, f'DIFFERS: {ours[0]} {ours[1]!r}\n  KiCad: {theirs[0]} {theirs[1]!r}'
     if ours[2:4] != theirs[2:4]: return n, 'DIFFERS: ' + ('the report' if ours[2] != theirs[2] else 'the design rules')

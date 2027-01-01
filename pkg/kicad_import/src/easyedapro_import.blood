@@ -119,7 +119,9 @@ fn index_json(data: [u8], name: str) -> std.json.Value fails { Broken } {
 /// What KiCad says at a character of `pro_text` that is none: nothing it can print at half a pair.
 fn odd_words(what: str, place: str) -> str {
     if what.contains("U+0001") { return "$place: (null)" }
-    what.replace("control character U+0002 (STX) must be escaped to \\u0002", "ill-formed UTF-8 byte").replace("<U+0002>", "<U+0000>")
+    // For a value above U+10FFFF the Windows reader reports a NUL in the JSON string.
+    let reason = if std.os.windows() { "control character U+0000 (NUL) must be escaped to \\u0000" } else { "ill-formed UTF-8 byte" }
+    what.replace("control character U+0002 (STX) must be escaped to \\u0002", reason).replace("<U+0002>", "<U+0000>")
 }
 
 /// The rows of a file, apart where a line is empty. What is no JSON is passed over.
@@ -722,4 +724,14 @@ test "the text of a professional file ends where KiCad's reader does" {
     let what = ""
     let _ = pro_text([98, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9]) catch { Broken { what: w } => { what = w; "" } }
     assert what == "The text is not UTF-8"
+}
+
+test "a project key with a character beyond Unicode gets the platform JSON error" {
+    let what = ""
+    // The bytes F4 90 80 80 follow z in the key.
+    let _ = index_json([123, 34, 122, 0xf4, 0x90, 0x80, 0x80, 34, 58, 49, 125], "project.json") catch { Broken { what: w } => { what = w; std.json.Value.Null } }
+    assert what.contains("column 4")
+    assert what.contains("<U+0000>")
+    if std.os.windows() { assert what.contains("control character U+0000 (NUL)") }
+    else { assert what.contains("ill-formed UTF-8 byte") }
 }

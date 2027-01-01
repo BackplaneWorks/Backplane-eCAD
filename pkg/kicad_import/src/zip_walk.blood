@@ -85,7 +85,10 @@ fn Zip.find_list(mut z: Zip, d: [u8]) -> bool {
     if b - a < note { return false }
     if number != 0 || first != 0 || here != all { z.warning("assuming this is a multi-part zip concatenated") }
     // Where archives of over 4 GB have their own list. There is no place before the start of a file.
-    if z.place < 42 { z.error("Seek error on file '${z.path}' (error 22: Invalid argument)") } else { z.place -= 42 }
+    if z.place < 42 {
+        let why = if std.os.windows() { "131: An attempt was made to move the file pointer before the beginning of the file." } else { "22: Invalid argument" }
+        z.error("Seek error on file '${z.path}' (error $why)")
+    } else { z.place -= 42 }
     let (c, e) = z.bytes(d, 20)
     if e - c == 20 && small_number(d, c, 4) == 0x07064b50 {
         z.place = small_number(d, c + 8, 8)
@@ -531,5 +534,7 @@ test "an archive is walked as KiCad does, and what is wrong with a file lasts" {
     // The end of a list alone is an archive of nothing, and too short for where KiCad looks next.
     let bare: Vec<u8> = d[d.len() - 22..d.len()].to_vec()
     for i in 4..22u64 { bare[i] = 0 }
-    assert walked(bare)? == "Error: Seek error on file 'a.zip' (error 22: Invalid argument)"
+    assert walked(bare)? == if std.os.windows() {
+        "Error: Seek error on file 'a.zip' (error 131: An attempt was made to move the file pointer before the beginning of the file.)"
+    } else { "Error: Seek error on file 'a.zip' (error 22: Invalid argument)" }
 }
