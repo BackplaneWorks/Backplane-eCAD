@@ -530,9 +530,10 @@ pub struct TextRecord {
 }
 
 /// Whether UTF-16 in `n` bytes has half of a pair without the other.
-fn broken_wide(d: [u8], from: u64, n: u64) -> bool {
+fn broken_wide(d: [u8], from: u64, n: u64, stop_at_zero: bool = false) -> bool {
     let i = from
     while i + 1 < from + n {
+        if stop_at_zero && d[i] == 0 && d[i + 1] == 0 { return false }
         let high = d[i + 1] & 0xfc
         i += 2
         if high != 0xd8 && high != 0xdc { continue }
@@ -540,6 +541,13 @@ fn broken_wide(d: [u8], from: u64, n: u64) -> bool {
         i += 2
     }
     false
+}
+
+test "Windows ignores broken UTF-16 only after the Altium font name" {
+    let field: [u8] = [0x41, 0, 0, 0, 0x0a, 0xdc]
+    assert !broken_wide(field, 0, 6, true)
+    assert broken_wide(field, 0, 6, false)
+    assert broken_wide([0x41, 0, 0x0a, 0xdc, 0, 0], 0, 6, true)
 }
 
 test "halves of pairs" {
@@ -561,10 +569,10 @@ fn read_text(mut r: Reader, words: Map<u64, str>) -> TextRecord fails { Broken }
     t.comment = r.byte() != 0; t.designator = r.byte() != 0
     r.skip(1)
     t.font = r.byte(); t.bold = r.byte() != 0; t.italic = r.byte() != 0
-    // KiCad reads no name at all when what is left behind its end is no text.
+    // Windows stops at the first zero. KiCad on Linux and macOS validates all 64 bytes.
     let name = r.pos
     t.face = r.wide(64)
-    if !r.bad && broken_wide(r.d, name, 64) { t.face = "" }
+    if !r.bad && broken_wide(r.d, name, 64, std.os.windows()) { t.face = "" }
     t.inverted = r.byte() != 0
     t.margin = r.unit()
     let word = r.uint(4)
