@@ -79,3 +79,12 @@ test "a mark that is lost on opening is told with the first save" {
         assert d.markers_dirty && d.left_out.contains("for R1:")
     }
 }
+
+test "an editor asks for a sheet as it does for a board" {
+    let told = Older { board: "(kicad_sch (version 20230121) (text \"T\" (exclude_from_sim no) (effects (font (size 1 1)))))" }
+    let got = std.json.decode<Older>(in_older_words(std.json.encode(told))) ?? Older { board: "" }
+    assert got.board == "(kicad_sch (version 20230121) (text \"T\" (effects (font (size 1 1)))))" && got.error.is_empty()
+    told.board = "(kicad_sch (version 20230121) (text \"T\" (exclude_from_sim no)) (lib_symbols (symbol \"P\" (power local))))"
+    got = std.json.decode<Older>(in_older_words(std.json.encode(told))) ?? Older { board: "" }
+    assert got.board.is_empty() && !got.error.is_empty()
+}

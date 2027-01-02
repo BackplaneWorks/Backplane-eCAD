@@ -125,6 +125,10 @@ pub fn in_older_words(input: str) -> str {
     let file = given.board.clone()
     let out = Older { board: "" }
     if older_words(file) is .Some(text) { out.board = move text; out.warning = lost_in_older_words(file) }
+    else {
+        out.error = older_sheet_error(file)
+        if out.error.is_empty() && older_sheet(file) is .Some(text) { out.board = move text; out.warning = lost_in_older_sheet(file) }
+    }
     std.json.encode(out)
 }
 
