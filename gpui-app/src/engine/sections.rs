@@ -24,6 +24,14 @@ impl Doc {
     }
     /// All of them in one undo step.
     pub(super) fn put_sections(&mut self, actor: &str, label: &str, sections: &[Sexpr]) -> R<()> {
+        for files in sections.iter().filter(|s| s.key() == "embedded_files") {
+            // KiCad 8 and older open no file with one. Those that are there can still be taken out one by one.
+            let since = if self.kind == KB_DOC_BOARD { 20240706 } else { 20240620 };
+            let now = self.section("embedded_files").map_or(0, |s| s.all("file").count());
+            if files.all("file").count() > now && (1..since).contains(&self.file_version()?) {
+                return Err("A file cannot be embedded in a document of an older format. Use Upgrade File Format first".into());
+            }
+        }
         let keys = sections.iter().map(|s| section_id(s.key())).collect::<R<_>>()?;
         self.commit_keyed(actor, label, Batch { put: sections.to_vec(), ..Default::default() }, keys, as_filed).map(|_| ())
     }

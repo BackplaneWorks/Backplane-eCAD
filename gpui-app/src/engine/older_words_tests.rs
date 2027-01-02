@@ -85,6 +85,8 @@ fn what_an_older_board_has_no_word_for_is_not_drawn() {
         if version < 20260206 {
             assert!(draw(Plate::Barcode).unwrap_err().starts_with("A barcode cannot be on a board of an older format"));
         }
+        let embedded = doc.put_sections("Embed files", &[sexpr::parse(r#"(embedded_files (file (name "a.txt") (type other) (data |a|) (checksum "0")))"#).unwrap()]);
+        assert_eq!(embedded.is_ok(), version >= 20241229, "{embedded:?}");
         let text = doc.text().unwrap();
         let board = sexpr::parse(&text).unwrap();
         assert_eq!(board.get("gr_text_box").unwrap().get("knockout").is_some(), version >= 20260206);
