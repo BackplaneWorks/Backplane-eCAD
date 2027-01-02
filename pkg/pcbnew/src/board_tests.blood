@@ -645,3 +645,10 @@ test "an annular width that is missing or outside the limits is KiCad's" {
         assert b.setup.ring == k.1
     }
 }
+
+test "a part's sheet is a property up to KiCad 7 and has a word of its own since" {
+    for (version, words, sheet) in [("20221018", "(property \"Sheetname\" \"C1\")", "C1"), ("20230620", "(property \"Sheetname\" \"C1\")", ""), ("20240108", "(sheetname \"C1\")", "C1")] {
+        let .Ok(b) = try pcbnew.board.parse("(kicad_pcb (version $version) (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal)) (footprint \"R:R\" (layer \"F.Cu\") (at 1 1) $words))") else { assert false; return }
+        assert b.fps[0].sheet == sheet && b.fps[0].fields.contains("Sheetname") == (version == "20230620")
+    }
+}

@@ -482,3 +482,19 @@ test "a layout repeated in the format of KiCad 7 has every text's place first an
     }
     assert seen == 3
 }
+
+test "sheets are channels on a board of KiCad 7, which has them as a property" {
+    let fps = ""
+    for n in 1..4u64 {
+        let end = "000000-0000-4000-8000-00000000000$n)"
+        fps = "$fps (footprint \"R:R\" (layer \"F.Cu\") (tstamp 50$end (at ${n * 20} 10) (property \"Sheetfile\" \"c.kicad_sch\") (property \"Sheetname\" \"C$n\") (path \"/0000000$n-0000-4000-8000-000000000000/99999999-0000-4000-8000-000000000000\") (attr smd) (fp_text reference \"R$n\" (at $n 2) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))) (tstamp 51$end) (fp_text value \"1k\" (at 0 3) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))) (tstamp 52$end) (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (tstamp 54$end))"
+    }
+    let board = "(kicad_pcb (version 20221018) (generator pcbnew) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (37 \"F.SilkS\" user) (49 \"F.Fab\" user)) $fps)"
+    for version in ["20221018", "20230620"] {
+        let r = try replicate(Request { board: board.replace("20221018", version), source: "C1", source_kind: SHEET, targets: [Target { name: "C2", kind: SHEET }, Target { name: "C3", kind: SHEET }], anchor_reference: "R1", seed: "t" })
+        // From then on it has words of its own, and the property is a field like any other.
+        if version == "20230620" { assert r is .Err(_); continue }
+        let .Ok(done) = r else { assert false; return }
+        assert done.all_succeeded && done.board.contains("(property \"Sheetname\" \"C2\")")
+    }
+}

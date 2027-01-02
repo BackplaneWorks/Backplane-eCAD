@@ -3380,6 +3380,8 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
                 if name == "Reference" { b.fps[me].reference = value.clone() }
                 if name == "Value" { b.fps[me].value = value.clone() }
                 if b.version < 20230620 && name == "ki_description" { name = "Description" }
+                // Up to KiCad 7 the sheet is a property, which is no field of the part.
+                if b.version < 20230620 && (name == "Sheetname" || name == "Sheet name") { b.fps[me].sheet = value.clone() }
                 if !is_field(name, b.version) { j = d.n[j].after; continue }
                 if kid(d, j, "at") != NONE { read_text(mut b, d, j, fr, .Field, value, name) }
                 b.fps[me].fields.insert(move name, move value)
