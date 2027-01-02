@@ -1192,7 +1192,9 @@ impl Doc {
             match pass {
                 0 => {
                     if let Some(&d) = depth.get(&item.layer) {
-                        1000 + (usize::MAX - 1000 - d)
+                        // Copper is above the rest, also that of the back, which is the deepest.
+                        let up = usize::MAX - d;
+                        if up < 1000 { 1000 + up } else { up }
                     } else if Some(item.layer) == back_silk {
                         900
                     } else {
