@@ -584,10 +584,8 @@ struct Sheet {
     erc_stamp: Option<ErcCanvasStamp>,
     /// Last canvas theme preset synced onto `scene` (`colors`, `via_color`, `th_pad_color`, `grid_colors`).
     theme_preset: Option<crate::theme::ThemePreset>,
-    /// What came of moves that were made on another thread, for the pane to take note of.
-    landed: Option<Result<(), String>>,
-    /// The revision before them, and how many were made. Nothing else was if that is where the document is now.
-    moved_since: Option<(u64, u64)>,
+    /// What came of edits that were made on another thread, for the pane to take note of.
+    landed: Vec<Vec<crate::engine::Done>>,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -1206,7 +1204,7 @@ impl Sheet {
             // Those of a board are the view's own. Edit Grids changes them.
             (view.fast_grid_1, view.fast_grid_2) = (1.27, 0.635);
         }
-        let mut sheet = Self { unrouted, sketch: None, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), sch_highlight: Default::default(), highlighted_net_chain: None, highlighted_sch_conn: None, highlight_bus_members: false, lit_later: None, lit_for: Default::default(), sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), marked: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], construction: None, children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None, theme_preset: None, landed: None, moved_since: None };
+        let mut sheet = Self { unrouted, sketch: None, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), sch_highlight: Default::default(), highlighted_net_chain: None, highlighted_sch_conn: None, highlight_bus_members: false, lit_later: None, lit_for: Default::default(), sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), marked: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], construction: None, children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None, theme_preset: None, landed: vec![] };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1254,7 +1252,7 @@ impl Sheet {
         let _span = crate::profiler::scope("edit", "sheet_refresh");
         // Something else was done since, so what was made ready for them is no longer of use.
         if let Some(landed) = self.doc.flush_pending() {
-            self.note_moves(landed.done);
+            self.landed.extend(landed.done);
         }
         self.scene.put_back();
         self.shown = self.doc.revision();
@@ -1901,6 +1899,9 @@ impl Sheet {
 
     fn show_tools(&mut self) -> Result<(), String> {
         let _span = crate::profiler::scope("edit", "show_tools");
+        if self.holds_look() {
+            return Ok(());
+        }
         self.show_figure()?;
         self.show_ghost();
         let layers = &self.layers;
@@ -3066,8 +3067,17 @@ pub struct KicadBloodPane {
     last_constraint_value: HashMap<geometric_constraints::ConstraintKind, (f64, bool)>,
     constraint_cache: constraint_solver::ConstraintBoardCache,
     sub_grid_cache: sub_grids::SubGridCache,
-    /// Rings when another thread has made moves. The other end is listened to once there are any.
+    /// Rings when another thread has made an edit. The other end is listened to once there is one.
     moves_made: (async_channel::Sender<()>, Option<async_channel::Receiver<()>>),
+    /// How long an edit is waited for before the window goes on without it.
+    patience: Duration,
+    /// What is being made there, and what comes after it.
+    sent: std::collections::VecDeque<deferred::Sent>,
+    /// What was done in the meantime that needs it, and whether that is being caught up with.
+    held: std::collections::VecDeque<deferred::Input>,
+    replaying: bool,
+    /// Requests of agents wait for it as well.
+    serve_later: bool,
     sub_grid_place: Option<sub_grids::SubGridPlaceState>,
     smart_guide_settings: smart_guides::SmartGuideSettings,
     smart_guides_state: smart_guides::SmartGuides,
@@ -3479,6 +3489,11 @@ impl KicadBloodPane {
             last_constraint_value: HashMap::new(),
             constraint_cache: constraint_solver::ConstraintBoardCache::default(),
             sub_grid_cache: sub_grids::SubGridCache::default(),
+            patience: deferred::PATIENCE,
+            sent: Default::default(),
+            held: Default::default(),
+            replaying: false,
+            serve_later: false,
             moves_made: { let (ring, rung) = async_channel::unbounded(); (ring, Some(rung)) },
             sub_grid_place: None,
             smart_guide_settings: smart_guides::load_smart_guide_settings(),
@@ -3670,6 +3685,7 @@ impl KicadBloodPane {
     /// Swap an already-open parked `.kicad_sch` into the active `EditorMode::Schematic` slot
     /// without dropping or refusing unsaved edits on the previously active sheet.
     fn activate_parked_schematic(&mut self, path: &Path, instance: Option<&str>) -> bool {
+        self.land_moves(true);
         if self
             .sheets
             .get(&EditorMode::Schematic)
@@ -4318,34 +4334,14 @@ impl KicadBloodPane {
         }
         let edits = &*self.numbered(edits)?;
         let mode = self.mode();
-        let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
-        let (mut changed, mut failed, mut displaced) = (vec![], None, None);
+        let (mut changed, mut failed) = (vec![], None);
         for edit in edits {
+            let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Outset { .. } | Edit::Stack { .. } | Edit::Stitching { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
-                        sheet.tools.selection = Self::expand_group_selection(&mut sheet.doc, &made).into_iter().collect();
-                    }
-                    if let Edit::PutOn { what, .. } = edit {
-                        // As in KiCad crosses are left alone, the rest is there to be moved on.
-                        let chosen = if *what == PutOn::NoConnects { vec![] } else { Self::expand_group_selection(&mut sheet.doc, &made) };
-                        sheet.tools.choose(&chosen);
-                    }
-                    if matches!(edit, Edit::CutCorners { .. }) {
-                        // What could not be cut stays selected too.
-                        sheet.tools.selection.extend(Self::expand_group_selection(&mut sheet.doc, &made));
-                    }
-                    if mode == EditorMode::Schematic {
-                        if let Some(last) = Self::to_repeat(sheet, edit, &made) {
-                            self.last_made = Some(last);
-                        }
-                    }
-                    Self::drew(sheet, edit, &made, &mut self.hierarchy.new_files);
-                    let taken = sheet.shared.person_edited(&ids, area);
-                    sheet.shared.record(HUMAN_ACTOR_ID, op_name(edit), made.clone());
+                    self.note_edit(mode, edit, &made, &ids, area);
                     changed.extend(made);
-                    displaced = displaced.or(taken.first().map(|t| t.displaced_actor_id.clone()));
                 }
                 Err(e) => {
                     failed = Some(e);
@@ -4353,12 +4349,37 @@ impl KicadBloodPane {
                 }
             }
         }
-        if let Some(actor) = displaced {
-            self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
-        }
         // Even after a failure, show what the document now holds.
         let refreshed = self.refresh(mode);
         failed.map_or(refreshed.map(|_| changed), Err)
+    }
+    /// What the tools, the log and the others on the document have to know of an edit that was made: `ids` and `area` are
+    /// what it touched before.
+    fn note_edit(&mut self, mode: EditorMode, edit: &Edit, made: &[u64], ids: &[u64], area: Option<Rect>) {
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return };
+        if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Outset { .. } | Edit::Stack { .. } | Edit::Stitching { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+            sheet.tools.selection = Self::expand_group_selection(&mut sheet.doc, made).into_iter().collect();
+        }
+        if let Edit::PutOn { what, .. } = edit {
+            // As in KiCad crosses are left alone, the rest is there to be moved on.
+            let chosen = if *what == PutOn::NoConnects { vec![] } else { Self::expand_group_selection(&mut sheet.doc, made) };
+            sheet.tools.choose(&chosen);
+        }
+        if matches!(edit, Edit::CutCorners { .. }) {
+            // What could not be cut stays selected too.
+            sheet.tools.selection.extend(Self::expand_group_selection(&mut sheet.doc, made));
+        }
+        if mode == EditorMode::Schematic {
+            if let Some(last) = Self::to_repeat(sheet, edit, made) {
+                self.last_made = Some(last);
+            }
+        }
+        Self::drew(sheet, edit, made, &mut self.hierarchy.new_files);
+        let taken = sheet.shared.person_edited(ids, area);
+        sheet.shared.record(HUMAN_ACTOR_ID, op_name(edit), made.to_vec());
+        if let Some(t) = taken.first() {
+            self.ui.status_bar.takeover_banner = Some(format!("Took over {}'s region", t.displaced_actor_id));
+        }
     }
     /// An agent's edit, on the document it named, whatever the person has on screen.
     fn apply_agent(
@@ -4413,7 +4434,11 @@ impl KicadBloodPane {
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
         sheet.refresh()?;
         self.heed_moves();
-        let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+        self.follow_layers(mode);
+        Ok(())
+    }
+    fn follow_layers(&mut self, mode: EditorMode) {
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return };
         // The board may have more or fewer of them now.
         if mode == self.ui.toolbar.mode && !self.ui.layers.layers.iter().map(|l| &l.name).eq(sheet.layers.iter().map(|l| &l.name)) {
             self.ui.layers.layers = sheet.layer_entries();
@@ -4422,110 +4447,94 @@ impl KicadBloodPane {
             }
             self.ui.layers.active_layer = sheet.tools.layer.clone();
         }
-        Ok(())
     }
-    fn commit(&mut self, mut edits: Vec<Edit>) {
+    fn commit(&mut self, edits: Vec<Edit>) {
+        self.commit_then(edits, |_| {});
+    }
+    /// Has the person's edits made, and does `after` once they are: at once, or when the board is there.
+    fn commit_then(&mut self, mut edits: Vec<Edit>, after: impl FnOnce(&mut Self) + 'static) {
         let _span = crate::profiler::scope("edit", "commit");
         // The outline is drawn. What it is filled with is asked for before there is anything of it on the board.
         if let [Edit::Stitching { area, was: None, .. }] = &edits[..] {
             let asked = self.open_drafted(area.clone());
-            return self.say(asked);
+            self.say(asked);
+            return after(self);
         }
-        if self.defer_move(&edits) {
-            return;
-        }
-        if !edits.is_empty() {
+        // One more move of what is being moved needs nothing but to be made after the others.
+        let moves = matches!(&edits[..], [Edit::Move { .. }]);
+        if !edits.is_empty() && !moves {
             self.land_moves(true);
         }
         let zone_note = match self.deduplicate_person_zone_names(&mut edits) {
             Ok(note) => note,
             Err(e) => {
                 self.say(Err(e));
-                return;
+                return after(self);
             }
         };
-        let may_auto_constrain = self.mode() == EditorMode::Pcb
-            && self.auto_constraints
-            && edits.iter().any(|e| matches!(e, Edit::Graphic { .. }));
-        let may_solve_constraints = self.mode() == EditorMode::Pcb
-            && !may_auto_constrain
-            && edits.iter().any(|e| {
-                matches!(
-                    e,
-                    Edit::Move { .. }
-                        | Edit::Drag { .. }
-                        | Edit::DragFree { .. }
-                        | Edit::Rotate { .. }
-                        | Edit::Flip { .. }
-                        | Edit::Mirrored { .. }
-                        | Edit::MirroredAbout { .. }
-                        | Edit::Redraw { .. }
-                        | Edit::SetProperty { .. }
-                )
-            });
-        let run_commit = |pane: &mut Self| {
-            let from = pane.sheet().map(|s| s.doc.revision());
-            let result = pane.apply(&edits);
-            let done = result.is_ok();
-            let made = result.as_deref().map(<[u64]>::to_vec).unwrap_or_default();
-            pane.say(result.map(|_| ()));
-            if let Err(e) = pane.go_on(&edits, &made) {
-                pane.message = Some(e);
-            }
-            // Its copper is as before until it is filled again.
-            if let (true, [Edit::Redraw { id, .. }]) = (done, &edits[..]) {
-                if pane.sheet().is_ok_and(|s| s.doc.kind(*id).is_ok_and(|k| k.0 == "zone")) {
-                    pane.message = Some("Zone changed. B fills it again".into());
-                }
-            }
-            if done {
-                if let Ok(from) = from && pane.mode() == EditorMode::Pcb && edits.iter().all(keeps_outline) {
-                    let sides: Vec<u64> = edits.iter().filter(|e| !matches!(e, Edit::Move { .. })).flat_map(|e| shared::touches(e).0).collect();
-                    pane.outline_stands(from, edits.len() as u64, &sides);
-                }
-                if may_auto_constrain && !made.is_empty() {
-                    pane.apply_auto_constraints_for_ids(&made);
-                } else if may_solve_constraints {
-                    pane.resolve_constraints_after_edits(&edits);
-                }
-            }
-            done
-        };
-        let done = if may_auto_constrain || may_solve_constraints {
-            crate::engine::steps::together(|| run_commit(self))
-        } else {
-            run_commit(self)
-        };
-        if done {
-            let matched_block = self
-                .design_blocks
-                .placing_block
-                .as_ref()
-                .and_then(|(entry, held_text)| {
-                    edits
-                        .iter()
-                        .any(|e| matches!(e, Edit::Paste { text, .. } if text == held_text))
-                        .then(|| entry.clone())
-                });
-            if let Some(entry) = matched_block {
-                self.design_blocks.placing_block = None;
-                if self.design_blocks.repeated_placement {
-                    self.design_blocks.rearm_repeat = Some(entry);
-                }
-            } else if !self.sheet().is_ok_and(|s| s.tools.holding()) {
-                self.design_blocks.placing_block = None;
-            }
-            if let Some(said) = self.net_kept(&edits) {
-                self.message = Some(said);
-            }
-            if let Some(note) = zone_note {
-                self.message = Some(match self.message.take() {
-                    Some(prev) if !prev.is_empty() => format!("{prev} {note}"),
-                    _ => note,
-                });
-            }
-            self.after_zone(&edits);
+        let board = self.mode() == EditorMode::Pcb;
+        let constrain = board && self.auto_constraints && edits.iter().any(|e| matches!(e, Edit::Graphic { .. }));
+        let solve = board && !constrain && edits.iter().any(deferred::solved_after);
+        let what = edits.clone();
+        self.make(edits, constrain || solve, move |pane, made| {
+            pane.follow_edits(&what, made, constrain, solve, zone_note);
+            after(pane);
+        });
+    }
+    /// What comes after the person's edits, made or refused.
+    fn follow_edits(&mut self, edits: &[Edit], result: Result<Vec<u64>, String>, constrain: bool, solve: bool, zone_note: Option<String>) {
+        let done = result.is_ok();
+        let made = result.as_deref().map(<[u64]>::to_vec).unwrap_or_default();
+        self.say(result.map(|_| ()));
+        if let Err(e) = self.go_on(edits, &made) {
+            self.message = Some(e);
         }
+        if !done {
+            return;
+        }
+        // Its copper is as before until it is filled again.
+        if let [Edit::Redraw { id, .. }] = edits
+            && self.sheet().is_ok_and(|s| s.doc.kind(*id).is_ok_and(|k| k.0 == "zone"))
+        {
+            self.message = Some("Zone changed. B fills it again".into());
+        }
+        if constrain && !made.is_empty() {
+            self.apply_auto_constraints_for_ids(&made);
+        } else if solve {
+            self.follow_board();
+            let none = self.sheets.get(&EditorMode::Pcb).is_some_and(|s| self.constraint_cache.known_empty(s.doc.path(), s.doc.revision()));
+            if !none {
+                self.resolve_constraints_after_edits(edits);
+            }
+        }
+        let matched_block = self
+            .design_blocks
+            .placing_block
+            .as_ref()
+            .and_then(|(entry, held_text)| {
+                edits
+                    .iter()
+                    .any(|e| matches!(e, Edit::Paste { text, .. } if text == held_text))
+                    .then(|| entry.clone())
+            });
+        if let Some(entry) = matched_block {
+            self.design_blocks.placing_block = None;
+            if self.design_blocks.repeated_placement {
+                self.design_blocks.rearm_repeat = Some(entry);
+            }
+        } else if !self.sheet().is_ok_and(|s| s.tools.holding()) {
+            self.design_blocks.placing_block = None;
+        }
+        if let Some(said) = self.net_kept(edits) {
+            self.message = Some(said);
+        }
+        if let Some(note) = zone_note {
+            self.message = Some(match self.message.take() {
+                Some(prev) if !prev.is_empty() => format!("{prev} {note}"),
+                _ => note,
+            });
+        }
+        self.after_zone(edits);
     }
     fn change_corner(&mut self, add: bool) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
@@ -5758,12 +5767,8 @@ impl KicadBloodPane {
         let _span = crate::profiler::scope("edit", "sync");
         (self.carried_on, self.carried_look) = (None, None);
         self.sync_all();
-        if self.sheets.get(&EditorMode::Pcb).is_some_and(Sheet::shows_moves_wrong) {
-            self.land_moves(true);
-            self.sync_all();
-        }
         // Without the engine's turn not all of it was done.
-        if !self.behind || self.sheets.get(&EditorMode::Pcb).is_some_and(|s| s.doc.has_pending_commit()) {
+        if !self.behind || self.is_making() {
             self.carried_on = self.carrying().map(|c| (c, Instant::now()));
             self.carried_look = self.carried_on.as_ref().and_then(|_| self.carry_look());
         }
@@ -9180,10 +9185,13 @@ impl KicadBloodPane {
     }
 
     pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        self.message = None;
         if !self.leaves_moves(command) {
+            if self.holds(|_| deferred::Input::Run(command)) {
+                return cx.notify();
+            }
             self.land_moves(true);
         }
+        self.message = None;
         self.ui.status_bar.takeover_banner = None;
         // Anything but a step or a look around gives up a turn by hand.
         let goes_on = matches!(command, Command::Rotate | Command::RotateBack | Command::RotateFreely | Command::ZoomIn | Command::ZoomOut | Command::Fit
@@ -9380,9 +9388,9 @@ impl KicadBloodPane {
                     sheet.tools.cancel();
                     return Ok(());
                 }
-                self.history(false)?
+                self.step_back(false)?
             }
-            Redo => self.history(true)?,
+            Redo => self.step_back(true)?,
             Open => self.project.update(cx, |p, cx| p.ask_file(cx)),
             Save => self.save_behind(cx)?,
             SaveAs => self.ask_save_as(cx)?,
@@ -9939,8 +9947,11 @@ impl KicadBloodPane {
                 {
                     self.design_blocks.placing_sheet = None;
                 }
-                self.apply(&edits)?;
-                self.after_zone(&edits);
+                let what = edits.clone();
+                self.make(edits, false, move |pane, made| match made {
+                    Ok(_) => pane.after_zone(&what),
+                    Err(why) => pane.say(Err(why)),
+                });
             }
         }
         Ok(())
@@ -10127,11 +10138,14 @@ impl KicadBloodPane {
 
     /// A click in the chrome.
     fn act(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
-        self.message = None;
         // A tool or a command decides for itself.
         if !matches!(action, UiAction::ZoomIn | UiAction::ZoomOut | UiAction::ToggleLayerVisibility(_) | UiAction::ToggleObjectVisibility(_) | UiAction::ApplyLayerPreset(_) | UiAction::SelectTool(_)) {
+            if self.holds(|_| deferred::Input::Act(action.clone())) {
+                return cx.notify();
+            }
             self.land_moves(true);
         }
+        self.message = None;
         if !matches!(action, UiAction::ZoomIn | UiAction::ZoomOut) {
             self.forget_waiting();
         }
@@ -11725,6 +11739,9 @@ impl KicadBloodPane {
             self.panning = Some(e.position);
             return;
         }
+        if self.holds(|camera| deferred::Input::Press(e.clone(), camera)) {
+            return;
+        }
         self.canvas_down = true;
         let _turn = self.my_turn();
         let Ok(sheet) = self.sheet() else { return };
@@ -11795,13 +11812,14 @@ impl KicadBloodPane {
             }
         };
         self.message = error;
-        self.commit(edits);
-        if let Some((corner, size)) = block_sheet_rect {
-            self.open_block_sheet_dialog(corner, size);
-        }
-        self.point_again();
-        let on = self.go_on_routing();
-        self.say(on);
+        self.commit_then(edits, move |pane| {
+            if let Some((corner, size)) = block_sheet_rect {
+                pane.open_block_sheet_dialog(corner, size);
+            }
+            pane.point_again();
+            let on = pane.go_on_routing();
+            pane.say(on);
+        });
         self.sync();
     }
     /// Synthesize a left click (`dbl == false`) or left double-click (`dbl == true`) at the active
@@ -11827,9 +11845,10 @@ impl KicadBloodPane {
                 }
             };
             self.message = error;
-            self.commit(edits);
-            let on = self.go_on_routing();
-            self.say(on);
+            self.commit_then(edits, |pane| {
+                let on = pane.go_on_routing();
+                pane.say(on);
+            });
             self.sync();
             return Ok(());
         }
@@ -11942,6 +11961,14 @@ impl KicadBloodPane {
             return cx.notify();
         }
         let raw = sheet.view.pointer(e.position);
+        if self.holds(|camera| deferred::Input::Point(e.clone(), camera)) {
+            if let Ok(sheet) = self.sheet() {
+                let at = sheet.view.display_cursor();
+                self.ui.status_bar.cursor_mm = at.unwrap_or(self.ui.status_bar.cursor_mm);
+            }
+            return cx.notify();
+        }
+        let Ok(sheet) = self.sheet() else { return };
         let mut at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         if let Some(snapped) = self.snap_to_board_sub_grid(raw, e.modifiers.shift) {
             at = snapped;
@@ -12032,6 +12059,10 @@ impl KicadBloodPane {
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let _span = crate::profiler::scope("input", "mouse_up");
+        // The press before it may be held as well.
+        if (self.canvas_down || !self.held.is_empty()) && self.holds(|camera| deferred::Input::Release(e.clone(), camera)) {
+            return cx.notify();
+        }
         let was_down = std::mem::take(&mut self.canvas_down);
         if self.overlaid() || !was_down {
             return;
@@ -12068,17 +12099,18 @@ impl KicadBloodPane {
         if err.is_some() {
             self.message = err;
         }
-        self.commit(edits);
-        if let Some((corner, size)) = block_sheet_rect {
-            self.open_block_sheet_dialog(corner, size);
-        }
-        self.point_again();
-        self.say_pins();
+        self.commit_then(edits, move |pane| {
+            if let Some((corner, size)) = block_sheet_rect {
+                pane.open_block_sheet_dialog(corner, size);
+            }
+            pane.point_again();
+            pane.say_pins();
+        });
         self.sync();
         cx.notify();
     }
     fn mouse_up_out(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.canvas_down {
+        if self.canvas_down || self.held.iter().any(|i| matches!(i, deferred::Input::Press(..))) {
             self.mouse_up(e, window, cx);
         }
     }
@@ -12237,6 +12269,15 @@ impl KicadBloodPane {
     // IPC
 
     fn serve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_making() {
+            // They are about the document as it will be. The window goes on meanwhile.
+            self.land_moves(false);
+            if self.is_making() {
+                self.serve_later = true;
+                self.await_moves(cx);
+                return;
+            }
+        }
         let requests = self.ipc.drain_requests();
         // Redrawing the old document would hold up the new one.
         let only_opening =
@@ -16113,6 +16154,14 @@ impl KicadBloodPane {
     /// This pane without those beside it.
     pub(super) fn alone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let _span = crate::profiler::scope("render", "pane_render");
+        self.land_moves(false);
+        if self.is_releasing() {
+            // A command may open a window or a dialog, which is not for the middle of a picture.
+            cx.defer_in(window, |this, window, cx| {
+                this.release_held(window, cx);
+                cx.notify();
+            });
+        }
         self.keep_up(cx);
         let shown = cx.weak_entity();
         window.after_present(move |window, cx| _ = shown.update(cx, |this, cx| this.tell_host(window, cx)));

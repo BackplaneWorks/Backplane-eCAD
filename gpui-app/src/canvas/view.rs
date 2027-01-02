@@ -34,6 +34,8 @@ pub struct Viewport {
     pub(super) labels: Rc<std::cell::RefCell<Option<super::paint::LabelCache>>>,
     /// Cached GPU-resident selection/highlight + carry ghost geometry so mass-select and drag run at 120 FPS.
     pub(super) selection: Rc<std::cell::RefCell<Option<super::paint::SelectionCache>>>,
+    /// The next of `selection`, while it is made.
+    pub(super) selecting: Rc<std::cell::RefCell<Option<super::paint::Drawing>>>,
     /// Pictures of what `cache` and `review` have, so that a frame in which only the camera moved draws a few quads.
     pub(super) board: Rc<std::cell::RefCell<super::paint::Board<gpui::RetainedTile>>>,
     pub(super) review_board: Rc<std::cell::RefCell<super::paint::Board<gpui::RetainedTile>>>,
@@ -90,6 +92,7 @@ impl Default for Viewport {
             review: Default::default(),
             labels: Default::default(),
             selection: Default::default(),
+            selecting: Default::default(),
             board: Default::default(),
             review_board: Default::default(),
             stats: Default::default(),
@@ -258,6 +261,14 @@ impl Viewport {
             offset: [x + w * 0.5 - cx * sx, y + h * 0.5 - cy * scale],
             flipped: self.flipped,
         }
+    }
+    /// Where a place of the window is now that showed the same of the document when this was the camera.
+    pub fn as_seen_from(&self, camera: (XY, f64), p: Point<Pixels>) -> Point<Pixels> {
+        let (now, [x, y, w, h], ([cx, cy], scale)) = (self.transform(), self.frame.get(), camera);
+        let sx = if self.flipped { -scale } else { scale };
+        let then = Transform { scale, offset: [x + w * 0.5 - cx * sx, y + h * 0.5 - cy * scale], flipped: self.flipped };
+        let [x, y] = now.project(then.inverse(xy(p)));
+        gpui::point(gpui::px(x as f32), gpui::px(y as f32))
     }
     /// Where a point of the document is drawn, from the top left of the view.
     pub fn seen_at(&self, p: XY) -> XY {

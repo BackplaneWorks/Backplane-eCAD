@@ -46,7 +46,7 @@ fn boxes_by_run(shapes: impl Iterator<Item = (u64, [f64; 4])>) -> HashMap<u64, [
 /// By net, a digest of its copper, the lines found for it, and per-endpoint copper/owner metadata.
 type Known = HashMap<String, (u64, std::sync::Arc<[[XY; 2]]>, std::sync::Arc<[crate::canvas::AirwireMeta]>)>;
 /// What is still to be joined, as it was when somebody asked.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Airwires {
     /// The document and its revision.
     of: Option<(u64, u64)>,
@@ -306,7 +306,7 @@ impl Doc {
             .map(|(net, k)| Unrouted { net: net.clone(), lines: k.1.clone(), meta: k.2.clone() })
             .collect();
         out.sort_by(|a, b| a.net.cmp(&b.net));
-        self.airwires = Airwires { of: Some((self.h, self.rev)), known };
+        self.airwires = Airwires { of: Some((self.h, self.rev)), known }.into();
         Ok(out)
     }
 

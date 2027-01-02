@@ -532,7 +532,7 @@ pub struct Document {
     steps: steps::Steps,
     /// Why some of what was to be worked out again stays as it was, not yet told.
     kept: Vec<String>,
-    /// Moves that are still being made, and what became of those that are.
+    /// What is still being made, and what became of what was.
     pending: Option<deferred::Pending>,
     landed: Option<deferred::Landed>,
     #[cfg(test)]
@@ -865,7 +865,7 @@ trait Session {
     fn reader(&self) -> Reader;
     /// `None` when something else was read since `reader`.
     /// A second one to work with on another thread while this stays as it is. It goes before this does.
-    fn twin(&self) -> Box<dyn Session + Send>;
+    fn twin(&mut self) -> Box<dyn Session + Send>;
     /// All that was read and done since, for the one this is a twin of. Nothing is left here.
     fn read_since(&mut self, base: u64) -> Result<Reader, String>;
     /// Whether all of these are there, on a board, and none is locked.
@@ -3233,13 +3233,16 @@ impl Document {
 
 pub mod agents;
 mod deferred;
-pub use deferred::Landed;
+pub use deferred::{Done, Landed};
+pub(crate) use deferred::{Act, First, Until, Work};
 mod annotate;
 pub(crate) mod ems;
 pub(crate) mod jsonc;
 pub mod steps;
 mod structure_file;
 mod blood;
+#[cfg(test)]
+pub(crate) use blood::asked;
 use blood::older_words;
 pub(crate) use blood::delta::Delta;
 pub use blood::Joining;

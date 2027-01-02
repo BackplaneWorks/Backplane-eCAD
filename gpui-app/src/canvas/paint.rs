@@ -826,6 +826,13 @@ impl SelectionCache {
         self.revisions_ptr = scene.revisions.as_ptr() as usize;
         self.transform = self.transform.moved([-moved.by[0], -moved.by[1]]);
     }
+    /// Whether it may be seen until there is another. What is carried has to be what was picked up.
+    fn stands_in(&self, scene: &Scene, t: Transform, light: bool) -> bool {
+        self.document_ptr == std::sync::Arc::as_ptr(&scene.document) as usize
+            && self.light == light
+            && self.transform.flipped == t.flipped
+            && (scene.goes().is_none() && scene.dropped.is_none() || self.selected == *scene.apart())
+    }
     fn matches(
         &self,
         scene: &Scene,
@@ -926,14 +933,57 @@ fn build_parallel_overlay_batch(
     batch
 }
 
-/// Makes what `paint_selection_and_carry` draws, if it is not there. It is when something selected is picked up.
+/// What stands out, while another thread draws it.
+#[derive(Debug)]
+pub(super) struct Drawing {
+    /// All of it but the paths.
+    of: SelectionCache,
+    drawn: std::sync::mpsc::Receiver<Batch>,
+}
+impl Drawing {
+    fn start(of: SelectionCache, scene: &Scene) -> Self {
+        let (send, drawn) = std::sync::mpsc::channel();
+        let (transform, clip, light) = (of.transform, of.clip, of.light);
+        let draw = move |scene: &Scene| {
+            let mut span = crate::profiler::scope("paint", "sel_cache_build");
+            span.arg("selected", scene.apart().len());
+            // Nobody may want it any more.
+            _ = send.send(build_parallel_overlay_batch(scene, transform, clip, &standing(scene), light));
+        };
+        let (there, other) = (draw.clone(), scene.clone());
+        if std::thread::Builder::new().name("selection".into()).spawn(move || there(&other)).is_err() {
+            draw(scene);
+        }
+        Self { of, drawn }
+    }
+    /// What was drawn, if that is done within `patience`. A drawing that failed is an empty one, and is not tried again.
+    fn take(slot: &mut Option<Self>, patience: std::time::Duration) -> Option<SelectionCache> {
+        use std::sync::mpsc::RecvTimeoutError::Timeout;
+        let sel_batch = match slot.as_ref()?.drawn.recv_timeout(patience) {
+            Err(Timeout) => return None,
+            drawn => drawn.unwrap_or_default(),
+        };
+        slot.take().map(|d| SelectionCache { sel_batch, ..d.of })
+    }
+}
+/// How long a frame waits for the drawing it began, so that what is soon drawn is seen at once. The rest of a frame at
+/// 120 Hz is needed for other things. It says when a selection is seen, never what is. The tests see it at once.
+const PATIENCE: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 600_000 } else { 2 });
+
+/// Has what `paint_selection_and_carry` draws, which is made on another thread. It is made anew when something selected
+/// is picked up. Until that is done the last one stands in for it. False when there is nothing to show.
 fn ensure_selection_cache(view: &Viewport, scene: &Scene, t: Transform, frame: Rect, light: bool) -> bool {
+    ensure_selection_within(PATIENCE, view, scene, t, frame, light).0
+}
+/// The same, and whether another frame has to look for what is still being drawn.
+fn ensure_selection_within(patience: std::time::Duration, view: &Viewport, scene: &Scene, t: Transform, frame: Rect, light: bool) -> (bool, bool) {
+    let (mut slot, mut drawing) = (view.selection.borrow_mut(), view.selecting.borrow_mut());
     let any = !scene.apart().is_empty()
         || !scene.highlighted.is_empty()
         || !scene.lit_nets.is_empty();
     if !any {
-        view.selection.borrow_mut().take();
-        return false;
+        (*slot, *drawing) = (None, None);
+        return (false, false);
     }
     let [x, y, width, height] = frame;
     // What is carried into the frame may come from outside of it.
@@ -942,46 +992,63 @@ fn ensure_selection_cache(view: &Viewport, scene: &Scene, t: Transform, frame: R
         let (x0, y0) = (l.min(x), u.min(y));
         [x0, y0, (l + w).max(x + width) - x0, (u + h).max(y + height) - y0]
     });
-    let mut slot = view.selection.borrow_mut();
-    if let Some(c) = slot.as_mut() {
+    for c in slot.as_mut().into_iter().chain(drawing.as_mut().map(|d| &mut d.of)) {
         follow(&mut c.travel, scene, [&mut c.transform]);
         c.bring(scene);
     }
-    if let Some(cache) = slot.as_mut().filter(|c| c.matches(scene, t, need, light)) {
+    let fits = |slot: &mut Option<SelectionCache>| {
+        let Some(cache) = slot.as_mut().filter(|c| c.matches(scene, t, need, light)) else { return false };
         // The same ids in another set need not be compared again.
         (cache.selected, cache.highlighted, cache.lit_nets) = (scene.apart().clone(), scene.highlighted.clone(), scene.lit_nets.clone());
-        return true;
+        true
+    };
+    if fits(&mut slot) {
+        return (true, false);
     }
-    let mut span = crate::profiler::scope("paint", "sel_cache_build");
-    span.arg("selected", scene.apart().len());
-    let transform = Transform { offset: [t.offset[0] - x, t.offset[1] - y], ..t };
-    let m = choose_margin(scene, t, [width, height]);
-    let (l, u) = (need[0] - x, need[1] - y);
-    let clip = [l - m, u - m, l + need[2] + m, u + need[3] + m];
-    *slot = Some(SelectionCache {
-        document_ptr: std::sync::Arc::as_ptr(&scene.document) as usize,
-        revisions_ptr: scene.revisions.as_ptr() as usize,
-        selected: scene.apart().clone(),
-        highlighted: scene.highlighted.clone(),
-        lit_nets: scene.lit_nets.clone(),
-        hidden: scene.hidden.clone(),
-        veiled: scene.veiled & !super::class::OVER,
-        light,
-        zone_display: scene.zone_display,
-        sketch: scene.sketch,
-        keep_fills: scene.keep_fills,
-        high_contrast: scene.high_contrast,
-        active_layer: scene.active_layer,
-        colors: scene.colors.clone(),
-        part_colors: [scene.via_color, scene.th_pad_color],
-        net_colors: shown_net_colors(scene).cloned().unwrap_or_default(),
-        travel: scene.travel,
-        transform,
-        clip,
-        sel_batch: build_parallel_overlay_batch(scene, transform, clip, &standing(scene), light),
-        pictures: Raster::default(),
-    });
-    true
+    // One at a time: what changes faster than it is drawn is seen as often as it can be.
+    if let Some(done) = Drawing::take(&mut drawing, std::time::Duration::ZERO) {
+        *slot = Some(done);
+        if fits(&mut slot) {
+            return (true, false);
+        }
+    }
+    if drawing.is_none() {
+        let m = choose_margin(scene, t, [width, height]);
+        let (l, u) = (need[0] - x, need[1] - y);
+        let of = SelectionCache {
+            document_ptr: std::sync::Arc::as_ptr(&scene.document) as usize,
+            revisions_ptr: scene.revisions.as_ptr() as usize,
+            selected: scene.apart().clone(),
+            highlighted: scene.highlighted.clone(),
+            lit_nets: scene.lit_nets.clone(),
+            hidden: scene.hidden.clone(),
+            veiled: scene.veiled & !super::class::OVER,
+            light,
+            zone_display: scene.zone_display,
+            sketch: scene.sketch,
+            keep_fills: scene.keep_fills,
+            high_contrast: scene.high_contrast,
+            active_layer: scene.active_layer,
+            colors: scene.colors.clone(),
+            part_colors: [scene.via_color, scene.th_pad_color],
+            net_colors: shown_net_colors(scene).cloned().unwrap_or_default(),
+            travel: scene.travel,
+            transform: Transform { offset: [t.offset[0] - x, t.offset[1] - y], ..t },
+            clip: [l - m, u - m, l + need[2] + m, u + need[3] + m],
+            sel_batch: Batch::default(),
+            pictures: Raster::default(),
+        };
+        *drawing = Some(Drawing::start(of, scene));
+        let _span = crate::profiler::scope("paint", "sel_cache_wait");
+        if let Some(done) = Drawing::take(&mut drawing, patience) {
+            *slot = Some(done);
+            return (true, false);
+        }
+    }
+    if slot.as_ref().is_some_and(|c| !c.stands_in(scene, t, light)) {
+        *slot = None;
+    }
+    (slot.is_some(), true)
 }
 
 fn paint_selection_and_carry(
@@ -992,7 +1059,11 @@ fn paint_selection_and_carry(
     frame: Rect,
     light: bool,
 ) -> (usize, usize) {
-    if !ensure_selection_cache(view, scene, t, frame, light) {
+    let (shown, awaited) = ensure_selection_within(PATIENCE, view, scene, t, frame, light);
+    if awaited {
+        w.request_animation_frame();
+    }
+    if !shown {
         return (0, 0);
     }
     let mut slot = view.selection.borrow_mut();
@@ -5086,6 +5157,54 @@ fn what_is_carried_into_view_from_far_away_is_there() {
     let going = Going::new(scene.carry.as_ref().unwrap(), t);
     let rest = cache.put(t, None);
     assert!(cache.in_hand(true).any(|p| in_sight(p.0, sight(going.back(frame), rest.zoom, rest.offset))));
+}
+/// A frame does not wait for a selection that takes long. The last one is seen until the next is there.
+#[test]
+fn a_selection_is_drawn_while_frames_go_on() {
+    use super::GpuCarryTransform;
+    let (view, frame, none) = (Viewport::default(), [0., 0., 800., 600.], std::time::Duration::ZERO);
+    view.measure(frame);
+    let look = |scene: &Scene| ensure_selection_within(none, &view, scene, view.transform(), frame, false);
+    let shown = || view.selection.borrow().as_ref().map(|c| c.selected.len());
+    // Takes the place of a drawing that is not done, until `send` is used.
+    let stall = |scene: &Scene| {
+        let (send, drawn) = std::sync::mpsc::channel();
+        *view.selecting.borrow_mut() = Some(Drawing { of: selection_of(scene, view.transform()), drawn });
+        send
+    };
+    let all = carried_board(300);
+    let mut few = all.clone();
+    few.selected = [10, 11].into_iter().collect();
+    let mut one = all.clone();
+    one.selected = [12].into_iter().collect();
+
+    let first = stall(&few);
+    assert_eq!(look(&few), (false, true));
+    // Another one is wanted by now. None is begun beside the first, which is shown when it is done.
+    assert_eq!(look(&all), (false, true));
+    first.send(Batch::default()).unwrap();
+    look(&all);
+    assert!(shown().is_some());
+    *view.selecting.borrow_mut() = None;
+    assert!(ensure_selection_cache(&view, &few, view.transform(), frame, false));
+    let next = stall(&all);
+    assert_eq!((look(&all), shown()), ((true, true), Some(2)));
+    // It is not taken for something else that is picked up.
+    let mut carried = one.clone();
+    carried.carry = Some(GpuCarryTransform::shift([3., 4.]));
+    assert_eq!((look(&carried), shown()), ((false, true), None));
+    // Done, it needs no more frames.
+    next.send(Batch::default()).unwrap();
+    assert_eq!((look(&all), shown()), ((true, false), Some(all.selected.len())));
+    assert!(view.selecting.borrow().is_none());
+    // One that failed is not begun again and again.
+    drop(stall(&one));
+    assert_eq!((look(&one), look(&one)), ((true, false), (true, false)));
+    // Nothing selected is seen at once.
+    let _late = stall(&all);
+    one.selected = Default::default();
+    assert_eq!((look(&one), shown()), ((false, false), None));
+    assert!(view.selecting.borrow().is_none());
 }
 #[test]
 fn the_selection_is_drawn_again_only_when_it_is_another() {

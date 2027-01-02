@@ -792,10 +792,6 @@ impl Scene {
         let only = self.active_layer.filter(|_| self.high_contrast == HighContrastMode::Hidden);
         Sight { hidden: self.hidden.clone(), veiled: self.veiled, only }
     }
-    /// Whether what is seen now is something else than when the hidden rest was left where it is.
-    pub(crate) fn sees_what_was_left(&self) -> bool {
-        self.left.as_ref().is_some_and(|left| *left != self.sight())
-    }
     /// Shows the items where they are.
     pub(crate) fn put_back(&mut self) {
         (self.shift, self.dropped, self.left) = ([0.; 2], None, None);

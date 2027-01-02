@@ -4,11 +4,31 @@ Status: the design that the editor is being moved to. "Today" says what it repla
 
 ## Today
 
-`KicadBloodPane::commit` has two ways. A move of more than 128 items of a board, without constraints, sub-grids or
-another actor, is shown at once and made on another thread (`engine/deferred.rs`). Every other edit is applied, and
-the scene read anew, before the next frame. The first way is carried by `Scene::shift`, `dropped` and `left`,
-`Pending::part`, `pending_whole`, `goes_on_moving`, `leaves_moves` and `is_all`, and about sixty reads in `engine.rs`
-call `settle()`, which waits for the thread. An edit of another kind cannot use any of it.
+An edit of the person, whatever it is and however many items it is about, and each undo and redo, is made by a twin of
+the document on another thread (`engine/deferred.rs`, `editors/pane/deferred.rs`). The twin has the last state's memory
+to make the next one in, reads it, and is installed whole. Meanwhile:
+
+- The window waits for it for at most 5 ms (`PATIENCE`), so that what is soon made is in the next picture. That is the
+  only number that decides anything, and only how soon the result is seen.
+- Until then a board shows what is moved where it goes, and everything else as the tool showed it last (`Until`).
+- Frames do not ask the engine for anything. Panning, zooming and drawing go on.
+- Input that needs the document as it will be is held and done in its order, at the places on the board it was meant for
+  (`Input`, `release_held`). So are agents' requests. Something else that is moved of what is being moved joins it.
+- What follows from an edit is given to `make` as `then`, and comes after it, or after its refusal.
+- New parts of a schematic get their numbers there too (`Numbering`), which is to read every sheet of the project.
+
+What stands out on the canvas is drawn on another thread in the same way, and the last one is shown until then
+(`Drawing` in `canvas/paint.rs`).
+
+Still made on the window's thread, after waiting for what is being made:
+
+- Dialogs and rarer commands that call `apply` and not `commit` or `make`.
+- Edits that constraints of a board are solved after, if it has any.
+- Edits that add sheets to a schematic, and undo that several sheets have a part in.
+- Edits while a review or a plan is shown.
+
+`settle()` is still what keeps a read from seeing an older document. `Scene::shift`, `dropped`, `left`, `Pending::part`,
+`pending_whole`, `goes_on_moving`, `leaves_moves` and `is_all` are what is left of showing moves in a way of their own.
 
 ## Rules
 
@@ -63,8 +83,11 @@ person is told why. Picking and snapping see the snapshot through the overlay.
    - Reading only what changed (`kb_scene_export`) is worth little now: to copy all items, strings, primitives and points
      of 100 000 items out of the engine takes about 2 ms of an edit.
 2. Snapshots, and reads moved to them, until no read needs `settle()`.
-3. The writer thread for all edits; the overlay taken from the tools' previews; `engine/deferred.rs` goes.
-4. Agents and undo through the same queue.
+3. The writer thread for all edits; the overlay taken from the tools' previews.
+   - Done: all that goes through `commit`, undo and redo, on boards and schematics, as said under "Today".
+   - Next: the rest of `apply`'s callers; a writer that stays instead of a twin for each edit; what is moved, turned,
+     flipped or gone as one overlay over the snapshot, for further edits to go on from before the first is made.
+4. Agents through the same queue.
 
 ## How it is checked
 
@@ -73,9 +96,9 @@ person is told why. Picking and snapping see the snapshot through the overlay.
 - **Scaling.** Each operation at 1, 100 and all items, on generated documents of about 1k, 10k and 100k items of
   different make (many small parts, few large pours, dense text, deep sheets). The test fails on growth with the document
   where the change stayed the same, not on a time of one machine. (`engine/scaling_tests.rs` measures it so far.) Real boards are a second check, not the target.
-- **Slow engine.** With an engine that takes a second for each step, every tool goes on working, in the right order, and
-  refusals take back just what they should.
-- **Window's thread.** It never calls the engine. A debug build fails when it does.
+- **Slow engine.** With an engine that takes as long as it likes for each step, every tool goes on working, in the right
+  order, and refusals take back just what they should (`editors/pane/deferred_move_tests.rs`).
+- **Window's thread.** It never calls the engine. Those tests count its calls while an edit is made, and there are none.
 
 ## Still proportional to the document
 

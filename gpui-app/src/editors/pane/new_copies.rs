@@ -7,7 +7,11 @@ use std::collections::BTreeMap;
 /// The sheets of the project by KiCad's paths, with their files.
 type Copies = HashMap<String, PathBuf>;
 
-fn may_add_copies(edit: &Edit) -> bool {
+/// Whether the edits that follow it are about what it makes.
+pub(super) fn puts_down(edit: &Edit) -> bool {
+    matches!(edit, Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::PlaceSymbol { .. } | Edit::PlaceUnit { .. } | Edit::PlaceFootprint { .. })
+}
+pub(super) fn may_add_copies(edit: &Edit) -> bool {
     match edit {
         Edit::Sheet { .. } | Edit::Paste { .. } | Edit::Duplicate { .. } => true,
         Edit::SetProperty { key, .. } => sexpr::is_sheet_file(key),
@@ -33,7 +37,7 @@ impl KicadBloodPane {
         if then.is_empty() || !then.iter().all(|e| matches!(e, Edit::Rotate { .. } | Edit::Flip { .. } | Edit::SwapPlaces { .. })) {
             return self.apply_counted(edits);
         }
-        let new = matches!(first, Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::PlaceSymbol { .. } | Edit::PlaceUnit { .. } | Edit::PlaceFootprint { .. });
+        let new = puts_down(first);
         let mode = self.mode();
         let earlier = self.sheet()?.doc.history().last();
         let (last, chosen) = (self.last_made.clone(), self.sheet()?.tools.selection.clone());

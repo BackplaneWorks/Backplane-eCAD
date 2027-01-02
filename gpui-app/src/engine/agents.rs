@@ -23,17 +23,30 @@ use std::{
 struct Turns {
     owner: Option<ThreadId>,
     depth: usize,
+    /// Tells this turn from those before it, one of which a thread may have given away.
+    turn: u64,
+    turns: u64,
     /// People's threads that wait for theirs.
     people: Vec<ThreadId>,
 }
-static TURNS: Mutex<Turns> = Mutex::new(Turns { owner: None, depth: 0, people: Vec::new() });
+impl Turns {
+    fn begin(&mut self, who: ThreadId) {
+        self.turns += 1;
+        (self.owner, self.turn) = (Some(who), self.turns);
+    }
+}
+static TURNS: Mutex<Turns> = Mutex::new(Turns { owner: None, depth: 0, turn: 0, turns: 0, people: Vec::new() });
 static NEXT: Condvar = Condvar::new();
 
 /// The documents are this thread's until it is dropped. A thread may take it again.
-pub struct Turn(());
+pub struct Turn(u64);
 impl Drop for Turn {
     fn drop(&mut self) {
         let mut t = lock(&TURNS);
+        if t.owner.is_none() || t.turn != self.0 {
+            // It was given away.
+            return;
+        }
         t.depth -= 1;
         if t.depth == 0 {
             t.owner = None;
@@ -58,10 +71,12 @@ fn take(person: bool) -> Turn {
             t = NEXT.wait(t).unwrap_or_else(|e| e.into_inner());
         }
         t.people.retain(|p| *p != me);
-        t.owner = Some(me);
+        if t.owner != Some(me) {
+            t.begin(me);
+        }
     }
     t.depth += 1;
-    Turn(())
+    Turn(t.turn)
 }
 pub(crate) fn person() -> Turn {
     take(true)
@@ -77,9 +92,11 @@ pub(super) fn person_now() -> Option<Turn> {
     if t.owner.is_some_and(|o| o != me) {
         return None;
     }
-    t.owner = Some(me);
+    if t.owner.is_none() {
+        t.begin(me);
+    }
     t.depth += 1;
-    Some(Turn(()))
+    Some(Turn(t.turn))
 }
 
 /// Waits for what another thread does with the documents, which has this one's turn until it is done, if this has one.
@@ -104,6 +121,28 @@ pub(super) fn lend<T>(to: ThreadId, wait: impl FnOnce() -> T) -> T {
         Lent(lent)
     };
     wait()
+}
+
+/// Gives this thread's turn away, if it has one, for as long as `wait` takes. When that comes back with nothing the turn
+/// is gone: what this thread still holds of it counts no longer.
+pub(super) fn aside<T>(wait: impl FnOnce() -> Option<T>) -> Option<T> {
+    let me = std::thread::current().id();
+    let had = {
+        let mut t = lock(&TURNS);
+        let had = (t.owner == Some(me)).then_some((t.turn, t.depth));
+        if had.is_some() {
+            (t.owner, t.depth) = (None, 0);
+            NEXT.notify_all();
+        }
+        had
+    };
+    let out = wait()?;
+    if let Some(had) = had {
+        std::mem::forget(take(true));
+        let mut t = lock(&TURNS);
+        (t.turn, t.depth) = had;
+    }
+    Some(out)
 }
 
 /// A claim an agent holds, or the person.

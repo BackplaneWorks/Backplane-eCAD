@@ -754,6 +754,10 @@ impl IpcBridge {
 
     /// Register a wake callback invoked whenever an IPC request arrives (in-process or socket),
     /// so an idle GPUI window wakes up immediately without polling.
+    /// Has the requests looked at that were left for later.
+    pub fn wake(&self) {
+        fire_waker(&self.waker);
+    }
     pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
         if let Ok(mut guard) = self.waker.lock() {
             *guard = Some(waker);

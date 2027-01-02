@@ -14,30 +14,15 @@ impl KicadBloodPane {
         if mode == EditorMode::Schematic {
             return self.sheet_history(redo);
         }
-        let _turn = sheet.doc.turn()?;
-        let turn = |doc: &mut Document, redo| if redo { doc.redo() } else { doc.undo() };
-        let step = sheet.doc.user_step(redo);
-        // `take_back` forgets an abandoned batch from `Steps`, even though the engine still
-        // keeps it on its own redo stack; never replay a step our history no longer tracks.
-        if redo && step.is_none() {
-            return Err(nothing(redo));
+        let before = sheet.doc.revision();
+        let done = sheet.doc.back(redo);
+        if done.is_ok() {
+            sheet.shared.record(HUMAN_ACTOR_ID, word(redo), vec![]);
         }
-        turn(&mut sheet.doc, redo).map_err(|e| match e.ends_with("history entry not found") {
-            true => nothing(redo),
-            false => e,
-        })?;
-        // One step can be several edits.
-        let mut done = 1;
-        while step.is_some() && sheet.doc.user_step(redo) == step {
-            if let Err(e) = turn(&mut sheet.doc, redo) {
-                (0..done).try_for_each(|_| turn(&mut sheet.doc, !redo))?;
-                self.refresh(mode)?;
-                return Err(e);
-            }
-            done += 1;
+        if sheet.doc.revision() != before || done.is_ok() {
+            self.refresh(mode)?;
         }
-        sheet.shared.record(HUMAN_ACTOR_ID, word(redo), vec![]);
-        self.refresh(mode)?;
+        done?;
         if mode == EditorMode::Pcb {
             self.sync_interactive_offset_after_history();
         }
@@ -48,6 +33,13 @@ impl KicadBloodPane {
         let files: Vec<&Sheet> = self.open_schematics().map(|s| &*s).collect();
         let due = |redo| due(files.iter().map(|s| s.doc.history()), redo).is_some();
         (due(false), due(true))
+    }
+    /// Whether the next step is one of the sheet on screen alone.
+    pub(super) fn is_step_here(&mut self, redo: bool) -> bool {
+        let files: Vec<&mut Sheet> = self.open_schematics().collect();
+        let Some(step) = due(files.iter().map(|s| s.doc.history()), redo) else { return false };
+        let mut with = files.iter().enumerate().filter(|(_, s)| s.doc.history().at(redo) == Some(step));
+        matches!((with.next(), with.next()), (Some((0, s)), None) if s.doc.history().page_instance(step).is_none())
     }
     fn sheet_history(&mut self, redo: bool) -> Result<(), String> {
         let _turn = crate::engine::person_turn();

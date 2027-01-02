@@ -5,8 +5,8 @@ use std::ops::Range;
 
 /// What was drawn, set aside while the next scene is made.
 pub(super) struct Before {
-    items: Vec<Raw>,
-    owners: Vec<u32>,
+    items: Lent<Vec<Raw>>,
+    owners: Lent<Vec<u32>>,
     scene: Scene,
     layers: Vec<LayerInfo>,
     keep: Keep,
@@ -23,11 +23,17 @@ pub(super) struct Keep {
     /// Where each paint pass ends.
     ends: Vec<usize>,
     /// The net of each item, by `net_key`.
-    nets: Vec<u64>,
+    nets: Lent<Vec<u64>>,
     /// The roots with a text that has variables.
     spelled: Vec<(u64, u64)>,
     /// The scene before this one, for its memory.
     older: Option<Scene>,
+}
+impl Keep {
+    /// For a twin of the document, which makes the next one and so has the use of that memory.
+    pub(super) fn lend(&mut self) -> Self {
+        Self { rev: self.rev, ends: self.ends.clone(), nets: self.nets.clone(), spelled: self.spelled.clone(), older: self.older.take() }
+    }
 }
 
 /// What an edit left of the items that there were.
@@ -255,10 +261,10 @@ pub(super) struct Steady {
 /// What `Steady::patch` made.
 pub(super) struct Patched {
     pub scene: Scene,
-    pub owners: Vec<u32>,
+    pub owners: Lent<Vec<u32>>,
     pub keep: Keep,
     /// The last list of items, whose memory the next can have.
-    pub spare: Vec<Raw>,
+    pub spare: Lent<Vec<Raw>>,
     /// Items whose net or class may be another now.
     pub nets: bool,
     pub classes: bool,
@@ -428,7 +434,7 @@ impl Merged {
 
 impl Keep {
     pub(super) fn new(rev: u64, ends: Vec<usize>, nets: Vec<u64>, spelled: Vec<(u64, u64)>) -> Self {
-        Self { rev, ends, nets, spelled, older: None }
+        Self { rev, ends, nets: nets.into(), spelled, older: None }
     }
     /// The same places at a later revision.
     pub(super) fn at(self, rev: u64, spelled: Vec<(u64, u64)>) -> Self {

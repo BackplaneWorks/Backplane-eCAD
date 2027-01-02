@@ -1195,6 +1195,10 @@ impl KicadBloodPane {
     /// After a change here the others catch up, whichever way it was made.
     fn tell_others(&mut self, cx: &mut Context<Self>) {
         let _span = crate::profiler::scope("edit", "tell_others");
+        // They are told once it is made. Until then the engine has no time to say where it is.
+        if self.is_making() {
+            return;
+        }
         let mut marks: Vec<_> = self.sheets.values().chain(self.parked_schematics.values()).map(|s| (s.doc.path().to_owned(), s.doc.mark())).collect();
         marks.sort_unstable();
         if marks == self.told {

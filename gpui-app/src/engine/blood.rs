@@ -273,7 +273,17 @@ impl Drop for Thread {
 }
 thread_local! { static THREAD: Thread = Thread(LIB.get().unwrap()); }
 
+/// How often this thread has asked the engine for anything. While another has the document each can be a wait.
+#[cfg(test)]
+pub(crate) fn asked() -> usize {
+    ASKED.get()
+}
+#[cfg(test)]
+thread_local! { static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub(super) fn api() -> Api {
+    #[cfg(test)]
+    ASKED.set(ASKED.get() + 1);
     THREAD.with(|t| t.0)
 }
 
@@ -391,6 +401,15 @@ impl<T: Clone> std::ops::DerefMut for Lent<T> {
         std::sync::Arc::make_mut(&mut self.0)
     }
 }
+impl<T: Default> Lent<T> {
+    /// Its memory, for something else to be put there. What another still goes by is left alone.
+    fn room(&mut self) -> &mut T {
+        if std::sync::Arc::get_mut(&mut self.0).is_none() {
+            *self = Self::default();
+        }
+        std::sync::Arc::get_mut(&mut self.0).expect("it is new")
+    }
+}
 impl<'a, T> IntoIterator for &'a Lent<T>
 where
     &'a T: IntoIterator,
@@ -422,7 +441,7 @@ struct Doc {
     locked: HashMap<u64, bool>,
     /// Of the file, once asked for: the engine goes through the whole board to say it.
     version: std::cell::Cell<Option<i64>>,
-    groups: groups::Groups,
+    groups: Lent<groups::Groups>,
     refs: Option<HashMap<String, Option<u64>>>,
     part_names: part_names::PartNames,
     rev: u64,
@@ -450,8 +469,10 @@ struct Doc {
     /// Full path of the open file (used for file-based sheet recursion checks).
     file: PathBuf,
     items: Lent<Vec<Raw>>,
-    /// Memory for the next `items`, primitives and points.
+    /// Memory for the next `items` and `strings`, which a twin of the document takes along, as it does that of the
+    /// primitives and points of a board.
     spare: Lent<Vec<Raw>>,
+    spare_strings: Lent<Vec<u8>>,
     prims: Vec<kicad_scene_Prim>,
     points: Vec<kicad_scene_Pt>,
     ids: Lent<Vec<u64>>,
@@ -472,13 +493,13 @@ struct Doc {
     layout: Option<std::sync::Arc<crate::canvas::worksheet::Layout>>,
     page: Option<crate::editors::page_settings::PageSettings>,
     /// The record each of the scene's shapes was drawn for.
-    owners: Vec<u32>,
+    owners: Lent<Vec<u32>>,
     /// Cached KiCad laid-out `level_box` `(origin, sin, cos, [x0, y0, x1, y1])` for board texts,
     /// keyed by `(uuid_hi, uuid_lo)` (or `(0, item_idx)` when unkeyed).
-    text_boxes: HashMap<(u64, u64), (XY, f64, f64, [f64; 4])>,
+    text_boxes: Lent<HashMap<(u64, u64), (XY, f64, f64, [f64; 4])>>,
     /// The dimensions on a board, for drawing them and telling what the mouse is on.
     /// By item: those in a footprint share its id.
-    dimensions: HashMap<u32, dimensions::Dimension>,
+    dimensions: Lent<HashMap<u32, dimensions::Dimension>>,
     pictures: pictures::Pictures,
     drills: drills::Drills,
     rules: routing::Rules,
@@ -490,7 +511,7 @@ struct Doc {
     cutters: recut::Cutters,
     optimized: track_drag::optimize::Tally,
     classes_known: nets::Classes,
-    airwires: ratsnest::Airwires,
+    airwires: Lent<ratsnest::Airwires>,
     /// The nets that the scene names, by `net_key`.
     net_names: std::sync::Arc<crate::id_hash::IdMap<u64, crate::canvas::NetName>>,
     bodies: std::cell::RefCell<ratsnest::Bodies>,
@@ -499,6 +520,51 @@ struct Doc {
     sheet_nets: std::sync::Arc<sheet_nets::SheetNets>,
     /// Which view this is: each numbers its items by itself.
     view: std::sync::Arc<()>,
+}
+impl Doc {
+    /// Another one of the same document as it is now, to work with on another thread. What takes long to copy is shared
+    /// until one of the two changes it. Only the one it is made from closes the document.
+    ///
+    /// Every field is named here, so that a new one has to say whether the other goes on with it. Those left out are
+    /// what was looked up for some revision, which is looked up again when it is asked for.
+    fn doubled(&mut self) -> Self {
+        // On a board nobody asks for the last two. What they hold is not what is taken along, only their memory.
+        let (prims, points) = if self.kind == KB_DOC_BOARD { (std::mem::take(&mut self.prims), std::mem::take(&mut self.points)) } else { Default::default() };
+        let (spare, spare_strings) = (std::mem::take(&mut self.spare), std::mem::take(&mut self.spare_strings));
+        let keep = self.keep.as_mut().map(recycle::Keep::lend);
+        let Self {
+            h, reworded, fonts, looks, legacy_dots, free_wires, open: _, locked: _, version: _, groups,
+            refs: _, part_names: _, rev, turning, redo_count, kind, project, here, project_gen, place,
+            placed, written, remote_keys, remote, assembly, folder, file, items, spare: _, spare_strings: _, prims: _,
+            points: _, ids, pieces, known_pins: _, index, stable, strings, layers, scene, keep: _, deltas,
+            known_dirty: _, zone_lines: _, layout, page, owners, text_boxes, dimensions, pictures,
+            drills, rules, fans: _, stacks, repour, measured: _, cutters: _, optimized, classes_known:
+            _, airwires, net_names, bodies: _, picked: _, sheet_nets, view,
+        } = self;
+        Self {
+            h: h.clone(), reworded: reworded.clone(), fonts: fonts.clone(), looks: looks.clone(),
+            legacy_dots: legacy_dots.clone(), free_wires: free_wires.clone(), groups: groups.clone(),
+            rev: rev.clone(), turning: turning.clone(), redo_count: redo_count.clone(), kind:
+            kind.clone(), project: project.clone(), here: here.clone(), project_gen:
+            project_gen.clone(), place: place.clone(), placed: placed.clone(), written: written.clone(),
+            remote_keys: remote_keys.clone(), remote: remote.clone(), assembly: assembly.clone(),
+            folder: folder.clone(), file: file.clone(), items: items.clone(), ids: ids.clone(), pieces:
+            pieces.clone(), index: index.clone(), stable: stable.clone(), strings: strings.clone(),
+            layers: layers.clone(), scene: scene.clone(), keep, prims, points, spare, spare_strings, deltas: deltas.clone(), layout: layout.clone(),
+            page: page.clone(), owners: owners.clone(), text_boxes: text_boxes.clone(), dimensions:
+            dimensions.clone(), pictures: pictures.clone(), drills: drills.clone(), rules:
+            rules.clone(), stacks: stacks.beside(), repour: repour.clone(), optimized: *optimized,
+            airwires: airwires.clone(), net_names: net_names.clone(), sheet_nets: sheet_nets.clone(),
+            view: view.clone(),
+            ..Self::default()
+        }
+    }
+    /// To let go of hundreds of thousands of shapes takes longer than a frame has.
+    fn let_go(self) {
+        if self.items.len() >= crate::canvas::LARGE || self.owners.len() >= crate::canvas::LARGE {
+            _ = std::thread::Builder::new().name("old scene".into()).spawn(move || drop(self));
+        }
+    }
 }
 /// An open document, for as long as anything shows it.
 struct Open {
@@ -793,10 +859,12 @@ impl Doc {
         if before.is_some() {
             self.items = std::mem::take(&mut self.spare);
         }
-        read_into(&mut self.items, info.item_count, |p, n, r| unsafe {
+        read_into(self.items.room(), info.item_count, |p, n, r| unsafe {
             a.kb_scene_items(h, p, n, r)
         })?;
-        read_into(&mut self.strings, info.string_bytes, |p, n, r| unsafe {
+        let strings = std::mem::replace(&mut self.strings, std::mem::take(&mut self.spare_strings));
+        self.spare_strings = strings;
+        read_into(self.strings.room(), info.string_bytes, |p, n, r| unsafe {
             a.kb_scene_strings(h, p, n, r)
         })?;
         profile.mark("scene_items");
@@ -847,7 +915,7 @@ impl Doc {
         }
         profile.mark("scene_pieces");
         if self.kind == KB_DOC_SCHEMATIC || !calm(&[KB_ITEM_GROUP]) {
-            self.groups = groups::Groups::read(self)?;
+            self.groups = groups::Groups::read(self)?.into();
         }
         let layers = read(info.layer_count, |p, n, r| unsafe {
             a.kb_scene_layers(h, p, n, r)
@@ -873,7 +941,7 @@ impl Doc {
         profile.mark("references");
         self.read_looks()?;
         if !calm(&[KB_ITEM_DIMENSION]) {
-            self.dimensions = self.read_dimensions();
+            self.dimensions = self.read_dimensions().into();
         }
         let no_pictures = calm(&[KB_ITEM_IMAGE]) && !steady.as_ref().is_some_and(|s| s.before().has_pictures());
         // There were none, and nothing that came is one.
@@ -937,7 +1005,7 @@ impl Doc {
         let mut spelled = vec![];
         let fresh = steady.as_ref().map(|s| &s.fresh).or(carry.as_ref().map(|c| &c.fresh));
         if carry.is_none() && steady.is_none() {
-            self.text_boxes.clear();
+            self.text_boxes = Default::default();
         }
         let mut new_text_boxes: Vec<((u64, u64), (XY, f64, f64, [f64; 4]))> = Vec::new();
         let fresh = fresh.map_or(&whole[..], |f| f);
@@ -1280,14 +1348,16 @@ impl Doc {
             passes[8].extend(drills);
             passes[8].sort_by_key(|(i, _)| rank(8, i));
         }
-        self.text_boxes.extend(new_text_boxes);
+        if !new_text_boxes.is_empty() {
+            self.text_boxes.extend(new_text_boxes);
+        }
         profile.mark("scene_draw");
         if let Some(s) = steady {
             match s.patch(self, passes, &rank) {
                 Ok(patched) => {
                     let mut scene = patched.scene;
                     self.owners = patched.owners;
-                    self.spare = patched.spare.into();
+                    self.spare = patched.spare;
                     if patched.classes {
                         let classes = self.classes();
                         scene.classes = self.owners.iter().map(|&i| classes[i as usize]).collect();
@@ -1317,7 +1387,7 @@ impl Doc {
             Some(c) => c.merge(passes, rank),
             None => recycle::Merged::whole(passes),
         };
-        self.owners = owners;
+        self.owners = owners.into();
         profile.mark("scene_merge");
         let classes = self.classes();
         let mut scene = Scene::boxed(out, boxes);
@@ -1547,6 +1617,8 @@ pub struct Reader {
     base: u64,
     changes: Vec<Change>,
     unsaved: bool,
+    /// It is from a twin, which has all there is to a document and not only what a reading gives.
+    whole: bool,
 }
 impl Reader {
     /// Agents wait while the sheet or board is read; so does a click. They do not wait for the names of nets.
@@ -2471,30 +2543,16 @@ impl Session for Doc {
         doc.drills = self.drills.clone();
         // With names that are known already they need not be looked up for the colours.
         doc.sheet_nets = self.sheet_nets.clone();
-        Reader { base: self.rev, unsaved: false, changes: vec![], doc }
+        Reader { base: self.rev, unsaved: false, whole: false, changes: vec![], doc }
     }
-    fn twin(&self) -> Box<dyn Session + Send> {
-        // All that a move asks for, besides what it reads from the engine. Only this view closes the document.
-        let mut doc = self.reader().doc;
-        doc.kind = self.kind;
-        doc.file = self.file.clone();
-        doc.redo_count = self.redo_count;
-        doc.items = self.items.clone();
-        doc.ids = self.ids.clone();
-        doc.index = self.index.clone();
-        doc.strings = self.strings.clone();
-        doc.groups = self.groups.clone();
-        doc.layers = self.layers.clone();
-        doc.dimensions = self.dimensions.clone();
-        doc.free_wires = self.free_wires;
-        doc.stacks = self.stacks.beside();
-        Box::new(doc)
+    fn twin(&mut self) -> Box<dyn Session + Send> {
+        Box::new(self.doubled())
     }
     fn read_since(&mut self, base: u64) -> R<Reader> {
         let _turn = agents::person();
         let changes = self.since(base)?;
         let unsaved = self.unsaved_known()?;
-        Ok(Reader { base, changes, unsaved, doc: std::mem::take(self) })
+        Ok(Reader { base, changes, unsaved, whole: true, doc: std::mem::take(self) })
     }
     fn no_stacks(&self) -> bool {
         self.stacks.none()
@@ -2504,7 +2562,7 @@ impl Session for Doc {
         self.kind == KB_DOC_BOARD && ids.iter().all(free)
     }
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
-        let Reader { base, unsaved, changes, mut doc } = reader;
+        let Reader { base, unsaved, whole, changes, mut doc } = reader;
         // Item numbers are handed out here too, so a read is only good if nothing was read since.
         if doc.h != self.h
             || base != self.rev
@@ -2514,6 +2572,13 @@ impl Session for Doc {
             || doc.project_gen != self.project_gen
         {
             return None;
+        }
+        if whole {
+            // This view keeps the document open and says how wires are dragged. A twin has neither to say.
+            (doc.open, doc.free_wires) = (self.open.take(), self.free_wires);
+            let was = std::mem::replace(self, doc);
+            was.let_go();
+            return Some((changes, unsaved));
         }
         self.placed.set(doc.placed.get());
         std::mem::swap(&mut self.remote_keys, &mut doc.remote_keys);
@@ -2550,10 +2615,7 @@ impl Session for Doc {
             std::mem::swap(&mut self.airwires, &mut doc.airwires);
         }
         std::mem::swap(&mut self.net_names, &mut doc.net_names);
-        // To let go of hundreds of thousands of shapes takes longer than a frame has.
-        if self.items.len() >= crate::canvas::LARGE || self.owners.len() >= crate::canvas::LARGE {
-            _ = std::thread::Builder::new().name("old scene".into()).spawn(move || drop(doc));
-        }
+        doc.let_go();
         Some((changes, unsaved))
     }
     fn take_over(&mut self) -> R<String> {

@@ -1,5 +1,6 @@
 //! Cut, copy and paste between sheets, boards, windows and KiCad.
 use super::*;
+use crate::editors::sexpr;
 use std::borrow::Cow;
 
 fn count(n: usize) -> String {
@@ -17,6 +18,23 @@ pub(super) struct Rules {
     pub(super) next_suffix: bool,
 }
 impl Rules {
+    /// As the project of this root sheet has them.
+    fn read(root: Option<&Path>) -> Self {
+        let file = root.map(|f| f.with_extension("kicad_pro"));
+        let project: serde_json::Value = file.and_then(|f| std::fs::read(f).ok()).and_then(|b| crate::engine::jsonc::parse(&b).ok()).unwrap_or_default();
+        let how = &project["schematic"];
+        Self {
+            start: how["annotate_start_num"].as_u64().unwrap_or(0),
+            by: match how["annotation"]["method"].as_u64() {
+                Some(1) => Some(100),
+                Some(2) => Some(1000),
+                _ => None,
+            },
+            shared: how["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true),
+            sort_by_y: how["annotation"]["sort_order"].as_u64() == Some(1),
+            next_suffix: how["annotation"]["increment_pasted_suffix"].as_bool() != Some(false),
+        }
+    }
     /// On the sheet in this place of the page order, numbers by the page come after this.
     pub(super) fn after(&self, place: usize) -> Option<u64> {
         self.by.map(|n| (place as u64 + 1) * n)
@@ -270,76 +288,83 @@ impl KicadBloodPane {
     }
     /// Pasted and new symbols on a sheet with the references that the whole project has.
     pub(super) fn numbered<'a>(&mut self, edits: &'a [Edit]) -> Result<Cow<'a, [Edit]>, String> {
+        let Some(numbering) = self.numbering(edits)? else { return Ok(edits.into()) };
+        let mut edits = edits.to_vec();
+        numbering.fill(&mut edits)?;
+        Ok(edits.into())
+    }
+    /// What these edits are to be numbered by, if they are.
+    pub(super) fn numbering(&mut self, edits: &[Edit]) -> Result<Option<Numbering>, String> {
         let open = |e: &Edit| matches!(e, Edit::Paste { numbers: None, .. } | Edit::Duplicate { numbers: None, .. } | Edit::PlaceSymbol { numbers: None, .. } | Edit::Sheet { .. } | Edit::SheetFromDesignBlock { .. });
         if self.mode() != EditorMode::Schematic || !edits.iter().any(open) {
-            return Ok(edits.into());
+            return Ok(None);
         }
-        let sheets = self.sheets_now()?;
+        self.take_in_sheets()?;
+        let (file, pages) = (self.sheet()?.doc.path().to_owned(), self.pages());
+        let tree = self.hierarchy.tree.clone().ok_or("Open a schematic first")?;
+        Ok(Some(Numbering { tree, file, pages, power_only: !self.auto_annotate }))
+    }
+    /// How the project numbers new symbols on this sheet, as Annotate was last set for it.
+    pub(super) fn numbers_with_parts(&mut self, taken: Vec<String>, parts: Vec<(String, String, String, u32)>) -> Option<crate::editors::tools::Numbers> {
+        let (file, tree) = (self.sheet().ok()?.doc.path().to_owned(), self.hierarchy.tree.as_ref()?);
+        Some(numbers(tree, &file, &self.numbering_rules(), taken, parts, !self.auto_annotate))
+    }
+    pub(super) fn numbering_rules(&self) -> Rules {
+        Rules::read(self.hierarchy.tree.as_ref().map(|t| t.root_file.as_path()))
+    }
+}
+
+/// How what is new on a sheet fits in with the numbers of the project. Any thread can find that out.
+pub(super) struct Numbering {
+    tree: HierarchyTree,
+    file: PathBuf,
+    pages: Vec<String>,
+    power_only: bool,
+}
+impl Numbering {
+    /// Gives the edits the numbers that the sheets leave, as these are now.
+    pub(super) fn fill(&self, edits: &mut [Edit]) -> Result<(), String> {
+        let mut sheets = vec![];
+        for file in self.tree.unique_files() {
+            let sheet = sexpr::parse(&crate::engine::text_of(&file)?).map_err(|e| format!("{}: {e:?}", file.display()))?;
+            sheets.push((file, sheet));
+        }
         let all: Vec<String> = sheets.iter().flat_map(|(_, sheet)| crate::engine::references(sheet)).collect();
         let parts: Vec<(String, String, String, u32)> = sheets.iter().flat_map(|(_, sheet)| crate::engine::part_units(sheet)).collect();
-        let rules = self.numbering_rules();
-        let file = self.sheet()?.doc.path().to_owned();
-        let suffixes = self.hierarchy.tree.as_ref().filter(|_| rules.next_suffix).map(|tree| crate::engine::Suffixes::read(&sheets, tree, &file, rules.shared));
-        let mut edits = edits.to_vec();
-        for e in &mut edits {
+        let rules = Rules::read(Some(&self.tree.root_file));
+        let suffixes = rules.next_suffix.then(|| crate::engine::Suffixes::read(&sheets, &self.tree, &self.file, rules.shared));
+        let of = |power_only| numbers(&self.tree, &self.file, &rules, all.clone(), parts.clone(), power_only);
+        for e in edits {
             match e {
                 // Paste clips already encode Keep/Clear via `(references_as_written yes)`, so explicit
                 // Paste Special `Unique` must still number even when `auto_annotate` is off.
-                Edit::Paste { numbers: numbers @ None, .. } => {
-                    *numbers = self.numbers_with_parts_mode(all.clone(), parts.clone(), false);
-                }
+                Edit::Paste { numbers: numbers @ None, .. } => *numbers = Some(of(false)),
                 // Duplicate and PlaceSymbol honor `auto_annotate` via `power_only`: when off,
                 // ordinary symbols clear to `R?` while power / `#`-prefixed symbols still number.
                 Edit::Duplicate { numbers: numbers @ None, .. }
-                | Edit::PlaceSymbol { numbers: numbers @ None, .. } => {
-                    *numbers = self.numbers_with_parts(all.clone(), parts.clone());
-                }
-                Edit::Sheet { pages, .. } | Edit::SheetFromDesignBlock { pages, .. } if pages.is_empty() => *pages = self.pages(),
+                | Edit::PlaceSymbol { numbers: numbers @ None, .. } => *numbers = Some(of(self.power_only)),
+                Edit::Sheet { pages, .. } | Edit::SheetFromDesignBlock { pages, .. } if pages.is_empty() => pages.clone_from(&self.pages),
                 _ => {}
             }
             if let Edit::Paste { numbers: Some(n), .. } | Edit::Duplicate { numbers: Some(n), .. } = e {
                 n.suffixes.clone_from(&suffixes);
             }
         }
-        Ok(edits.into())
+        Ok(())
     }
-    /// How the project numbers new symbols on this sheet, as Annotate was last set for it.
-    pub(super) fn numbers_with_parts(&mut self, taken: Vec<String>, parts: Vec<(String, String, String, u32)>) -> Option<crate::editors::tools::Numbers> {
-        let power_only = !self.auto_annotate;
-        self.numbers_with_parts_mode(taken, parts, power_only)
-    }
-    fn numbers_with_parts_mode(&mut self, taken: Vec<String>, parts: Vec<(String, String, String, u32)>, power_only: bool) -> Option<crate::editors::tools::Numbers> {
-        let file = self.sheet().ok()?.doc.path().to_owned();
-        let rules = self.numbering_rules();
-        let tree = self.hierarchy.tree.as_ref()?;
-        let copies = tree.in_page_order().into_iter().enumerate().filter(|(_, n)| is_file(&n.file, &file));
-        let copies = copies.map(|(i, n)| (tree.kicad_instance_path(n), rules.after(i).unwrap_or(rules.start))).collect();
-        Some(crate::editors::tools::Numbers {
-            taken,
-            parts,
-            copies,
-            by_page: rules.by.is_some(),
-            shared: rules.shared,
-            power_only,
-            sort_by_y: rules.sort_by_y,
-            suffixes: None,
-        })
-    }
-    pub(super) fn numbering_rules(&self) -> Rules {
-        let file = self.hierarchy.tree.as_ref().map(|t| t.root_file.with_extension("kicad_pro"));
-        let project: serde_json::Value = file.and_then(|f| std::fs::read(f).ok()).and_then(|b| crate::engine::jsonc::parse(&b).ok()).unwrap_or_default();
-        let how = &project["schematic"];
-        Rules {
-            start: how["annotate_start_num"].as_u64().unwrap_or(0),
-            by: match how["annotation"]["method"].as_u64() {
-                Some(1) => Some(100),
-                Some(2) => Some(1000),
-                _ => None,
-            },
-            shared: how["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true),
-            sort_by_y: how["annotation"]["sort_order"].as_u64() == Some(1),
-            next_suffix: how["annotation"]["increment_pasted_suffix"].as_bool() != Some(false),
-        }
+}
+fn numbers(tree: &HierarchyTree, file: &Path, rules: &Rules, taken: Vec<String>, parts: Vec<(String, String, String, u32)>, power_only: bool) -> crate::editors::tools::Numbers {
+    let copies = tree.in_page_order().into_iter().enumerate().filter(|(_, n)| is_file(&n.file, file));
+    let copies = copies.map(|(i, n)| (tree.kicad_instance_path(n), rules.after(i).unwrap_or(rules.start))).collect();
+    crate::editors::tools::Numbers {
+        taken,
+        parts,
+        copies,
+        by_page: rules.by.is_some(),
+        shared: rules.shared,
+        power_only,
+        sort_by_y: rules.sort_by_y,
+        suffixes: None,
     }
 }
 
