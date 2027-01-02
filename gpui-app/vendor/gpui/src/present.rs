@@ -17,8 +17,16 @@ pub enum Repeats {
 }
 
 impl Repeats {
-    /// Whether to repeat now, less than a second after an input. `fast`: whether inputs came fast (`InputRate::is_fast`).
-    pub fn now(self, fast: impl FnOnce() -> bool) -> bool {
+    /// A picture with this many path vertices is never repeated: each repeat draws all of it again, and the GPU is then busy when the next
+    /// real frame needs it. While input comes, those frames keep the screen fast by themselves.
+    pub const HEAVY: usize = 250_000;
+
+    /// Whether to repeat now, less than a second after an input. `path_vertices`: those of the picture on the screen.
+    /// `fast`: whether inputs came fast (`InputRate::is_fast`).
+    pub fn now(self, path_vertices: usize, fast: impl FnOnce() -> bool) -> bool {
+        if path_vertices >= Self::HEAVY {
+            return false;
+        }
         match self {
             Repeats::Never => false,
             Repeats::AfterFastInput => fast(),
@@ -67,15 +75,15 @@ pub fn screen_rate_is_fixed(max_fps: i64, shortest: f64, longest: f64) -> bool {
 }
 
 /// When to repeat on a screen with these values (as `screen_rate_is_fixed`). A fixed screen cannot slow down, so a fast one (its pictures come
-/// closer together, which costs more) gets the repeats only after fast input. One that varies gets upstream's, or the same as a fast one with
-/// `varying_too`; one that does not say gets upstream's.
-pub fn screen_repeats(max_fps: i64, shortest: f64, longest: f64, varying_too: bool) -> Repeats {
+/// closer together, which costs more) gets the repeats only after fast input, and so does one that varies, unless `varying_always` gives it
+/// upstream's. One that does not say gets upstream's.
+pub fn screen_repeats(max_fps: i64, shortest: f64, longest: f64, varying_always: bool) -> Repeats {
     if screen_rate_is_fixed(max_fps, shortest, longest) {
         return Repeats::Never;
     }
     let known = max_fps > 0 && shortest > 0. && longest >= shortest && longest.is_finite();
     let fixed = known && longest - shortest < 1e-5;
-    if fixed || (known && varying_too) {
+    if fixed || (known && !varying_always) {
         Repeats::AfterFastInput
     } else {
         Repeats::AfterEveryInput

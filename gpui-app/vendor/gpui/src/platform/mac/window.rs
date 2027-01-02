@@ -508,7 +508,7 @@ impl MacWindowState {
                 let max_fps: NSInteger = msg_send![screen, maximumFramesPerSecond];
                 let shortest: f64 = msg_send![screen, minimumRefreshInterval];
                 let longest: f64 = msg_send![screen, maximumRefreshInterval];
-                crate::screen_repeats(max_fps as i64, shortest, longest, repeat_switch() == "2")
+                crate::screen_repeats(max_fps as i64, shortest, longest, repeat_switch() == "1")
             }
         };
     }
@@ -1595,6 +1595,10 @@ impl PlatformWindow for MacWindow {
         self.0.lock().renderer.take_lost_picture() && skip_repeats()
     }
 
+    fn tile_queue(&self) -> Option<Arc<crate::retained_tile::TileQueue>> {
+        Some(self.0.lock().renderer.tile_queue())
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }
@@ -2116,7 +2120,8 @@ extern "C" fn screens_changed(this: &Object, _: Sel, _: id) {
 }
 
 /// Backplane: `BACKPLANE_GPUI_SKIP_REPEATS`. `0`: present as upstream does, the same picture again for a second after every input on every
-/// screen, a lost one not again. `2`: a screen whose rate varies gets the repeats only after fast input too. Anything else: as shipped.
+/// screen, a lost one not again. `1`: that on a screen whose rate varies (ProMotion). Anything else: only after fast input on every screen.
+/// Whatever it is, a picture of very many path vertices is not repeated (`Repeats::HEAVY`).
 fn repeat_switch() -> &'static str {
     static SWITCH: OnceLock<String> = OnceLock::new();
     SWITCH.get_or_init(|| std::env::var("BACKPLANE_GPUI_SKIP_REPEATS").unwrap_or_default())

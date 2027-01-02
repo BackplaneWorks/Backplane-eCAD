@@ -1766,7 +1766,7 @@ impl Doc {
             let mut n = self.expression(t)?;
             if autoplace::labels::turn(&mut n, *center, (degrees / 90.) as i64, &self.ratios()) {
                 let text = sections::as_filed(&n);
-                return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
+                return status("turn", waited(|| unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }));
             }
         }
         if let Edit::Rotate { center, degrees, .. } = edit && t.kind == KB_ITEM_IMAGE {
@@ -1776,7 +1776,7 @@ impl Doc {
                 .flatten();
             pictures::turn_for(&mut n, *center, *degrees, board_version)?;
             let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&n) } else { n.compact() };
-            return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
+            return status("turn", waited(|| unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }));
         }
         if let Edit::Rotate { center, degrees, .. } = edit
             && self.kind == KB_DOC_BOARD
@@ -1787,7 +1787,7 @@ impl Doc {
             if n.all("image").next().is_some() {
                 board_edits::rotate_footprint_with(&mut n, *center, *degrees, self.file_version().ok())?;
                 let text = n.compact();
-                return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
+                return status("turn", waited(|| unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }));
             }
         }
         if t.kind == KB_ITEM_GRAPHIC && t.prim_count == 0 && matches!(edit, Edit::Move { .. } | Edit::Rotate { .. }) {
@@ -1798,19 +1798,23 @@ impl Doc {
                     drills::shift(&mut n, *delta);
                 }
                 let text = n.compact();
-                return status("move", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
+                return status("move", waited(|| unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }));
             }
         }
         let code = match edit {
-            Edit::Move { delta: [x, y], .. } => unsafe {
-                a.kb_tx_move(h, tx, hi, lo, units(*x)?, units(*y)?)
-            },
+            Edit::Move { delta: [x, y], .. } => {
+                let (x, y) = (units(*x)?, units(*y)?);
+                waited(|| unsafe { a.kb_tx_move(h, tx, hi, lo, x, y) })
+            }
             Edit::Rotate {
                 center: [x, y],
                 degrees,
                 ..
-            } => unsafe { a.kb_tx_rotate(h, tx, hi, lo, units(*degrees)?, units(*x)?, units(*y)?) },
-            Edit::Delete { .. } => unsafe { a.kb_tx_delete(h, tx, hi, lo) },
+            } => {
+                let (by, x, y) = (units(*degrees)?, units(*x)?, units(*y)?);
+                waited(|| unsafe { a.kb_tx_rotate(h, tx, hi, lo, by, x, y) })
+            }
+            Edit::Delete { .. } => waited(|| unsafe { a.kb_tx_delete(h, tx, hi, lo) }),
             _ => return Err("Unsupported edit".into()),
         };
         status("stage", code)
@@ -2105,6 +2109,9 @@ impl Session for Doc {
     fn part_lines(&mut self, scene: &Scene) -> R<Vec<part_names::PartLine>> {
         Doc::part_lines(self, scene)
     }
+    fn part_sides(&self, ids: &[u64]) -> HashMap<u64, Option<bool>> {
+        Doc::part_sides(self, ids)
+    }
     fn word_of(&self, id: u64) -> R<&'static str> {
         Doc::word_of(self, id)
     }
@@ -2189,6 +2196,15 @@ impl Session for Doc {
             return Ok(uuid_text(hi, lo));
         }
         Err(format!("Item {id} has no UUID"))
+    }
+    fn has_uuid(&self, id: u64) -> bool {
+        if let Some(c) = self.table_cell(id) {
+            return !c.uuid_str.is_empty();
+        }
+        match self.raw(id) {
+            Ok(t) => (t.uuid_hi, t.uuid_lo) != (0, 0),
+            Err(_) => self.groups.sch_uuid(id).is_some(),
+        }
     }
     fn show_copy(&mut self, project: &str, path: &str) -> R<bool> {
         if self.kind != KB_DOC_SCHEMATIC || self.copy() == (project, Some(path)) {
@@ -2367,7 +2383,7 @@ impl Session for Doc {
         }
         let mut token = 0;
         let name = actor.blood_id();
-        status("claim", unsafe {
+        status("claim", waited(|| unsafe {
             api().kb_claim(
                 self.h,
                 name.as_ptr(),
@@ -2380,18 +2396,18 @@ impl Session for Doc {
                 ttl_ms,
                 &mut token,
             )
-        })?;
+        }))?;
         Ok(token)
     }
     fn heartbeat(&mut self, actor: &str, token: u64, ttl_ms: u64) -> R<()> {
-        status("renew claim", unsafe {
+        status("renew claim", waited(|| unsafe {
             api().kb_claim_heartbeat(self.h, actor.as_ptr(), actor.len(), token, ttl_ms)
-        })
+        }))
     }
     fn release(&mut self, actor: &str, token: u64) -> R<()> {
-        status("release claim", unsafe {
+        status("release claim", waited(|| unsafe {
             api().kb_claim_release(self.h, actor.as_ptr(), actor.len(), token)
-        })
+        }))
     }
     fn changes(&mut self, since: u64, limit: u32) -> R<Value> {
         json_result(|p, n, r| unsafe { api().kb_changes(self.h, since, limit, p, n, r) })
@@ -2605,9 +2621,9 @@ impl Session for Doc {
             })
             .collect();
         let mut token = 0;
-        status("take over", unsafe {
+        status("take over", waited(|| unsafe {
             api().kb_claim(self.h, "".as_ptr(), 0, 1, items.as_ptr(), items.len(), areas.as_ptr(), areas.len(), 1000, &mut token)
-        })?;
+        }))?;
         self.release("", token)?;
         agents::forget(self.h, &[c["token"].as_u64().unwrap_or_default()]);
         Ok(c["actor"].as_str().unwrap_or_default().into())
@@ -2617,11 +2633,23 @@ impl Session for Doc {
         status("mark saved", waited(|| unsafe { api().kb_doc_mark_saved(self.h) }))
     }
     fn mark_saved_at(&mut self, revision: u64) -> R<()> {
-        status("mark saved", unsafe { api().doc_mark_saved_at(self.h, revision) }.ok_or("The engine is older than this app")?)
+        let mut known = true;
+        let code = waited(|| unsafe { api().doc_mark_saved_at(self.h, revision) }.unwrap_or_else(|| {
+            known = false;
+            KB_OK as i32
+        }));
+        if known { status("mark saved", code) } else { Err("The engine is older than this app".into()) }
     }
     fn saved_revision(&self) -> R<Option<u64>> {
         let mut revision = 0;
-        let Some(code) = (unsafe { api().doc_saved_revision(self.h, &mut revision) }) else { return Ok(None) };
+        let mut known = true;
+        let code = waited(|| unsafe { api().doc_saved_revision(self.h, &mut revision) }.unwrap_or_else(|| {
+            known = false;
+            KB_OK as i32
+        }));
+        if !known {
+            return Ok(None);
+        }
         status("saved revision", code).map(|()| Some(revision))
     }
     fn saves_behind(&self) -> bool {
@@ -3449,7 +3477,7 @@ impl Session for Doc {
             )
         }))?;
         if let Err(e) = self.stage_joints(tx, &dots, &spare) {
-            status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+            status("rollback", waited(|| unsafe { a.kb_tx_rollback(self.h, tx) }))?;
             return Err(e);
         }
         let prof_move = std::env::var_os("KB_PROFILE_GPU").is_some();
@@ -3535,7 +3563,7 @@ impl Session for Doc {
                         Ok(out)
                     };
                     for (hi, lo, text) in shifted? {
-                        status("move", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
+                        status("move", waited(|| unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) }))?;
                     }
                 }
                 Ok(())
@@ -3554,7 +3582,7 @@ impl Session for Doc {
             ok
         };
         if let Err(e) = stage_res {
-            status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+            status("rollback", waited(|| unsafe { a.kb_tx_rollback(self.h, tx) }))?;
             return Err(e);
         }
         let t_staged = t_apply0.elapsed();
@@ -3614,7 +3642,7 @@ impl Session for Doc {
             Ok(())
         });
         if let Err(e) = held.and_then(|()| self.stage_drops(tx)) {
-            status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+            status("rollback", waited(|| unsafe { a.kb_tx_rollback(self.h, tx) }))?;
             return Err(e);
         }
         let t_drops = t_apply0.elapsed();

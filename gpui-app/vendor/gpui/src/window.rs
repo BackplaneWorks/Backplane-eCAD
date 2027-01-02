@@ -1072,7 +1072,7 @@ impl Window {
                     handle
                         .update(&mut cx, |_, window, cx| {
                             let fast = || window.input_rate.borrow().is_fast(Instant::now());
-                            if must_present || window.platform_window.repeats_presents().now(fast) {
+                            if must_present || window.platform_window.repeats_presents().now(window.rendered_frame.scene.path_vertices, fast) {
                                 // The initial draw during open_window may already be
                                 // current, with callbacks waiting for its first present.
                                 window.present();
@@ -2171,6 +2171,8 @@ impl Window {
     #[profiling::function]
     fn present(&self) {
         let t0 = std::time::Instant::now();
+        // (nothing was drawn since the last present: what the graphics card does for this one is no frame's)
+        crate::gpu_timing::set_repeat(!self.needs_present.get());
         self.platform_window.draw(&self.rendered_frame.scene);
         frame_time("present", t0);
         self.needs_present.set(false);
@@ -3176,6 +3178,67 @@ impl Window {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let _ = path;
+    }
+
+    /// Backplane (PATCH.md): whether this window can keep tiles (`rasterize_tile`). Metal and Blade do; Windows does not yet, nor do the
+    /// windows of tests. Where not, paint the paths themselves.
+    pub fn supports_retained_tiles(&self) -> bool {
+        self.platform_window.tile_queue().is_some()
+    }
+
+    /// Backplane (PATCH.md): draw `paths` into a picture that stays on the GPU for as long as the handle or a clone of it lives.
+    /// None where tiles are not supported, or for a size outside `1..=RetainedTile::MAX_SIDE`.
+    ///
+    /// The drawing is done at the start of the next frame presented, before anything of that frame, so a tile made while painting can be
+    /// painted right away. The paths' vertices are shared, not copied, and go to the GPU as `paint_path_zoomed`'s do: once for
+    /// any number of tiles, as long as the caller keeps the path.
+    ///
+    /// A vertex `v` lands on the pixel `v * scale + offset` of the tile, in the tile's own pixels: `scale` has the display's scale factor in
+    /// it, if that is wanted, and `offset` is not scaled. Paths are blended in the order given, over transparent. What is outside the tile is cut.
+    /// `msaa` smooths the edges with 4 samples a pixel (as many as paths have in this window).
+    pub fn rasterize_tile(
+        &mut self,
+        size_px: Size<DevicePixels>,
+        paths: &[(&Path<Pixels>, Hsla)],
+        scale: f32,
+        offset: Point<Pixels>,
+        msaa: bool,
+    ) -> Option<crate::RetainedTile> {
+        self.platform_window.tile_queue()?.rasterize(size_px, paths, scale, offset, msaa)
+    }
+
+    /// Backplane (PATCH.md): paint a tile of this window at the current z-index, stretched over `bounds` and smoothed between its pixels.
+    /// `uv_bounds` is the part of it to show, where `(0, 0)` to `(1, 1)` is all. `opacity` is held to 0..=1 and multiplies the element's.
+    /// The content mask cuts it. In a `paint_layer` tiles go over quads and under paths, whatever the order they are painted in.
+    ///
+    /// The picture is sharp when its pixels meet the screen's: `bounds` of `size_px / scale_factor`, from a whole device pixel. Otherwise give
+    /// neighbouring tiles a border of a pixel or more that `uv_bounds` leaves out, or their edges show.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_retained_tile(
+        &mut self,
+        tile: &crate::RetainedTile,
+        bounds: Bounds<Pixels>,
+        uv_bounds: Bounds<f32>,
+        opacity: f32,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let opacity = opacity.min(1.) * self.element_opacity();
+        let here = self.platform_window.tile_queue().is_some_and(|queue| tile.is_of(&queue));
+        debug_assert!(here, "a tile of another window");
+        if !here || opacity.is_nan() || opacity <= 0. {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        let content_mask = self.content_mask().scale(scale_factor);
+        self.next_frame.scene.insert_primitive(crate::scene::PaintTile {
+            order: 0,
+            bounds: bounds.scale(scale_factor),
+            content_mask,
+            uv_bounds,
+            opacity,
+            tile: tile.clone(),
+        });
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.

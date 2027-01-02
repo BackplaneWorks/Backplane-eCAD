@@ -624,6 +624,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn take_lost_picture(&self) -> bool {
         false
     }
+    /// Backplane (PATCH.md): where this window's renderer takes tiles from (`Window::rasterize_tile`). None when it draws none.
+    fn tile_queue(&self) -> Option<Arc<crate::retained_tile::TileQueue>> {
+        None
+    }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 

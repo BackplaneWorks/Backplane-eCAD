@@ -1,12 +1,18 @@
-use super::{kept_vertices::KeptVertices, metal_atlas::MetalAtlas};
+use super::{
+    kept_vertices::{FreshVertices, KeptVertices},
+    metal_atlas::MetalAtlas,
+    retained_tiles::{Memoryless, MetalTiles, SampleTarget, path_texture},
+};
 use crate::{
-    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintSurface,
+    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintSurface, PaintTile,
     Path, Point, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size,
     Surface, Underline,
     gpu_timing::{self, GpuStep},
-    point, size,
+    point,
+    retained_tile::TileJob,
+    size,
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use block::ConcreteBlock;
 use cocoa::{
     base::{NO, YES},
@@ -157,6 +163,8 @@ pub(crate) struct MetalRenderer {
     underlines_pipeline_state: metal::RenderPipelineState,
     monochrome_sprites_pipeline_state: metal::RenderPipelineState,
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
+    /// Backplane (PATCH.md): retained tiles, premultiplied as the paths' picture is.
+    tile_sprites_pipeline_state: metal::RenderPipelineState,
     surfaces_pipeline_state: metal::RenderPipelineState,
     unit_vertices: metal::Buffer,
     #[allow(clippy::arc_with_non_send_sync)]
@@ -164,12 +172,17 @@ pub(crate) struct MetalRenderer {
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: core_video::metal_texture_cache::CVMetalTextureCache,
     path_intermediate_texture: Option<metal::Texture>,
-    path_intermediate_msaa_texture: Option<metal::Texture>,
+    path_samples: SampleTarget,
     path_sample_count: u32,
     // Backplane: a picture did not reach the screen (set here or, for a failed command buffer, on Metal's thread)
     lost_picture: Arc<AtomicBool>,
     /// Backplane (PATCH.md): path vertices that stay on the GPU between frames.
     kept_vertices: KeptVertices,
+    /// Backplane (PATCH.md): pictures of paths that stay on the GPU (`Window::rasterize_tile`).
+    tiles: MetalTiles,
+    memoryless: Memoryless,
+    /// The vertices of the largest pass without memory in the command buffer being made.
+    memoryless_pass: Option<usize>,
 }
 
 /// The shader's name for a `PathVertex` (build.rs exports it).
@@ -328,6 +341,14 @@ impl MetalRenderer {
             "polychrome_sprite_fragment",
             MTLPixelFormat::BGRA8Unorm,
         );
+        let tile_sprites_pipeline_state = build_path_sprite_pipeline_state(
+            &device,
+            &library,
+            "tile_sprites",
+            "tile_sprite_vertex",
+            "tile_sprite_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        );
         let surfaces_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -343,6 +364,9 @@ impl MetalRenderer {
             CVMetalTextureCache::new(None, device.clone(), None).unwrap();
 
         Self {
+            memoryless: Memoryless::new(&device),
+            memoryless_pass: None,
+            tiles: MetalTiles::new(library),
             device,
             layer,
             presents_with_transaction: false,
@@ -356,13 +380,14 @@ impl MetalRenderer {
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
+            tile_sprites_pipeline_state,
             surfaces_pipeline_state,
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
             path_intermediate_texture: None,
-            path_intermediate_msaa_texture: None,
+            path_samples: SampleTarget::default(),
             path_sample_count: PATH_SAMPLE_COUNT,
             lost_picture: Arc::default(),
             kept_vertices: KeptVertices::default(),
@@ -379,6 +404,11 @@ impl MetalRenderer {
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
+    }
+
+    /// Backplane (PATCH.md): where this renderer takes tiles from.
+    pub fn tile_queue(&self) -> Arc<crate::retained_tile::TileQueue> {
+        self.tiles.queue.clone()
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
@@ -409,29 +439,8 @@ impl MetalRenderer {
         // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
         // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
         // https://github.com/zed-industries/zed/issues/36229
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            self.path_intermediate_texture = None;
-            self.path_intermediate_msaa_texture = None;
-            return;
-        }
-
-        let texture_descriptor = metal::TextureDescriptor::new();
-        texture_descriptor.set_width(size.width.0 as u64);
-        texture_descriptor.set_height(size.height.0 as u64);
-        texture_descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
-        texture_descriptor
-            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
-        self.path_intermediate_texture = Some(self.device.new_texture(&texture_descriptor));
-
-        if self.path_sample_count > 1 {
-            let mut msaa_descriptor = texture_descriptor;
-            msaa_descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
-            msaa_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-            msaa_descriptor.set_sample_count(self.path_sample_count as _);
-            self.path_intermediate_msaa_texture = Some(self.device.new_texture(&msaa_descriptor));
-        } else {
-            self.path_intermediate_msaa_texture = None;
-        }
+        self.path_intermediate_texture = path_texture(&self.device, size);
+        self.path_samples = SampleTarget::default();
     }
 
     pub fn update_transparency(&self, _transparent: bool) {
@@ -454,39 +463,75 @@ impl MetalRenderer {
             (viewport_size.width.ceil() as i32).into(),
             (viewport_size.height.ceil() as i32).into(),
         );
-        let waited = gpu_timing::begin();
-        let drawable = layer.next_drawable();
-        gpu_timing::ended(GpuStep::DrawableWait, waited);
-        let drawable = if let Some(drawable) = drawable {
-            drawable
-        } else {
-            log::error!(
-                "failed to retrieve next drawable, drawable size: {:?}",
-                viewport_size
-            );
-            self.lost_picture.store(true, Ordering::Relaxed);
-            return;
-        };
         static PROFILE_METAL: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var_os("KB_PROFILE_GPU").is_some());
         let prof = *PROFILE_METAL;
+        let repeat = gpu_timing::is_repeat();
         let t_draw0 = std::time::Instant::now();
-        self.kept_vertices.prepare(&self.device, &scene.paths, &scene.ahead);
+
+        // Backplane (PATCH.md): all that needs no drawable comes before the wait for one: the vertices, and the tiles.
+        let (retired, mut jobs) = self.tiles.queue.take();
+        self.tiles.retire(retired);
+        let fresh = {
+            let paths = jobs.iter().flat_map(|job| &job.paths).chain(&scene.paths);
+            self.kept_vertices.prepare(&self.device, paths.clone(), &scene.ahead);
+            self.kept_vertices.fresh(&self.device, paths)
+        };
         let t_kept = std::time::Instant::now();
+        let command_queue = self.command_queue.clone();
+        let mut drawable = None;
 
         loop {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
-
-            let command_buffer =
-                self.draw_primitives(scene, &mut instance_buffer, drawable, viewport_size);
+            let command_buffer = command_queue.new_command_buffer();
+            let mut instance_offset = 0;
+            self.memoryless_pass = None;
+            let tiles = self.draw_tiles(
+                &jobs,
+                &fresh,
+                &mut instance_buffer,
+                &mut instance_offset,
+                command_buffer,
+            );
+            if tiles.is_ok() && drawable.is_none() {
+                let waited = gpu_timing::begin();
+                drawable = layer.next_drawable();
+                gpu_timing::ended(GpuStep::DrawableWait.of(repeat), waited);
+            }
+            let command_buffer = match (tiles, drawable) {
+                (Ok(first), Some(drawable)) => self.draw_primitives(
+                    scene,
+                    first,
+                    &fresh,
+                    &mut instance_buffer,
+                    instance_offset,
+                    drawable,
+                    viewport_size,
+                    command_buffer,
+                ).map(|command_buffer| (command_buffer, drawable)),
+                (Ok(_), None) => {
+                    log::error!(
+                        "failed to retrieve next drawable, drawable size: {:?}",
+                        viewport_size
+                    );
+                    self.instance_buffer_pool.lock().release(instance_buffer);
+                    self.tiles.queue.again(jobs);
+                    self.lost_picture.store(true, Ordering::Relaxed);
+                    return;
+                }
+                (Err(err), _) => Err(err),
+            };
 
             match command_buffer {
-                Ok(command_buffer) => {
+                Ok((command_buffer, drawable)) => {
                     let t_encoded = std::time::Instant::now();
                     let path_count = scene.paths.len();
                     let instance_buffer_pool = self.instance_buffer_pool.clone();
                     let instance_buffer = Cell::new(Some(instance_buffer));
                     let lost_picture = self.lost_picture.clone();
+                    let jobs = Cell::new(mem::take(&mut jobs));
+                    let tile_queue = self.tiles.queue.clone();
+                    let (memoryless, memoryless_pass) = (self.memoryless.clone(), self.memoryless_pass);
                     // a drawable made before the layer got its present size shows a stretched picture: draw it again
                     let texture = drawable.texture();
                     if texture.width() != viewport_size.width.0 as u64
@@ -504,12 +549,17 @@ impl MetalRenderer {
                             );
                         }
                         if gpu_timing::on() {
-                            tell_gpu_time(buffer);
+                            tell_gpu_time(buffer, repeat);
                         }
                         if matches!(buffer.status(), metal::MTLCommandBufferStatus::Error) {
                             log::error!("the graphics card did not finish a picture");
+                            if let Some(vertices) = memoryless_pass {
+                                memoryless.failed(vertices);
+                            }
+                            tile_queue.failed(jobs.take());
                             lost_picture.store(true, Ordering::Relaxed);
                         }
+                        drop(jobs.take());
                         if let Some(instance_buffer) = instance_buffer.take() {
                             instance_buffer_pool.lock().release(instance_buffer);
                         }
@@ -538,6 +588,7 @@ impl MetalRenderer {
                         MAX_INSTANCE_BUFFER_SIZE.min(self.device.max_buffer_length() as usize);
                     if buffer_size >= limit {
                         log::error!("instance buffer size grew too large: {}", buffer_size);
+                        self.tiles.queue.again(jobs);
                         self.lost_picture.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -551,18 +602,83 @@ impl MetalRenderer {
         }
     }
 
+    /// Backplane (PATCH.md): draws each tile that waits into a texture of its own. How many paths that took: the scene's come after them
+    /// in `fresh` and in `kept_vertices`.
+    fn draw_tiles(
+        &mut self,
+        jobs: &[TileJob],
+        fresh: &FreshVertices,
+        instance_buffer: &mut InstanceBuffer,
+        instance_offset: &mut usize,
+        command_buffer: &metal::CommandBufferRef,
+    ) -> Result<usize> {
+        let mut first = 0;
+        for job in jobs {
+            let texture = self
+                .tiles
+                .target(&self.device, job.id, job.size_px)
+                .context("a tile without a size")?;
+            let samples = job.msaa.then(|| {
+                let memoryless = self.fits_memoryless(&job.paths);
+                self.tiles
+                    .samples
+                    .texture(&self.device, &texture, self.path_sample_count, memoryless)
+                    .to_owned()
+            });
+            let pipelines = if job.msaa {
+                self.path_pipelines()
+            } else {
+                self.tiles.plain_paths(&self.device)
+            };
+            let drawn = self.draw_paths_into(
+                &texture,
+                samples.as_deref(),
+                pipelines,
+                &job.paths,
+                first,
+                fresh,
+                instance_buffer,
+                instance_offset,
+                job.size_px,
+                command_buffer,
+            );
+            anyhow::ensure!(drawn, "a tile of {} paths does not fit", job.paths.len());
+            first += job.paths.len();
+        }
+        Ok(first)
+    }
+
+    /// Whether a pass that draws `paths` needs no memory for its samples. Asked once for each pass that is drawn.
+    fn fits_memoryless(&mut self, paths: &[Path<ScaledPixels>]) -> bool {
+        let vertices = paths.iter().map(|path| path.vertices.len()).sum();
+        let fits = self.memoryless.fits(vertices);
+        if fits {
+            self.memoryless_pass = self.memoryless_pass.max(Some(vertices));
+        }
+        fits
+    }
+
+    /// For flat paths and for the others.
+    fn path_pipelines(&self) -> [metal::RenderPipelineState; 2] {
+        [
+            self.flat_paths_pipeline_state.clone(),
+            self.paths_rasterization_pipeline_state.clone(),
+        ]
+    }
+
+    /// `first`: the place of the scene's first path in `fresh` and in `kept_vertices`.
     fn draw_primitives(
         &mut self,
         scene: &Scene,
+        mut first: usize,
+        fresh: &FreshVertices,
         instance_buffer: &mut InstanceBuffer,
+        mut instance_offset: usize,
         drawable: &metal::MetalDrawableRef,
         viewport_size: Size<DevicePixels>,
+        command_buffer: &metal::CommandBufferRef,
     ) -> Result<metal::CommandBuffer> {
-        let command_queue = self.command_queue.clone();
-        let command_buffer = command_queue.new_command_buffer();
         let alpha = if self.layer.is_opaque() { 1. } else { 0. };
-        let mut instance_offset = 0;
-        let mut first = 0; // of a batch's paths, in `scene.paths`
 
         let mut command_encoder = new_command_encoder(
             command_buffer,
@@ -597,6 +713,7 @@ impl MetalRenderer {
                     let did_draw = self.draw_paths_to_intermediate(
                         paths,
                         first,
+                        fresh,
                         instance_buffer,
                         &mut instance_offset,
                         viewport_size,
@@ -655,6 +772,13 @@ impl MetalRenderer {
                     viewport_size,
                     command_encoder,
                 ),
+                PrimitiveBatch::RetainedTiles(tiles) => self.draw_retained_tiles(
+                    tiles,
+                    instance_buffer,
+                    &mut instance_offset,
+                    viewport_size,
+                    command_encoder,
+                ),
                 PrimitiveBatch::Clears(quads) => self.draw_quads(
                     &self.clears_pipeline_state,
                     quads,
@@ -697,9 +821,10 @@ impl MetalRenderer {
     }
 
     fn draw_paths_to_intermediate(
-        &self,
+        &mut self,
         paths: &[Path<ScaledPixels>],
         first: usize,
+        fresh: &FreshVertices,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport_size: Size<DevicePixels>,
@@ -708,10 +833,44 @@ impl MetalRenderer {
         if paths.is_empty() {
             return true;
         }
-        let Some(intermediate_texture) = &self.path_intermediate_texture else {
+        let Some(intermediate_texture) = self.path_intermediate_texture.clone() else {
             return false;
         };
+        let samples = (self.path_sample_count > 1).then(|| {
+            let memoryless = self.fits_memoryless(paths);
+            self.path_samples
+                .texture(&self.device, &intermediate_texture, self.path_sample_count, memoryless)
+                .to_owned()
+        });
+        self.draw_paths_into(
+            &intermediate_texture,
+            samples.as_deref(),
+            self.path_pipelines(),
+            paths,
+            first,
+            fresh,
+            instance_buffer,
+            instance_offset,
+            viewport_size,
+            command_buffer,
+        )
+    }
 
+    /// A pass that clears `texture` and draws `paths` into it, by way of `samples` when there are several a pixel. `first`: the place of
+    /// `paths` in `fresh` and in `kept_vertices`. False when the instance buffer is too small.
+    fn draw_paths_into(
+        &self,
+        texture: &metal::TextureRef,
+        samples: Option<&metal::TextureRef>,
+        [flat_paths, other_paths]: [metal::RenderPipelineState; 2],
+        paths: &[Path<ScaledPixels>],
+        first: usize,
+        fresh: &FreshVertices,
+        instance_buffer: &mut InstanceBuffer,
+        instance_offset: &mut usize,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &metal::CommandBufferRef,
+    ) -> bool {
         let render_pass_descriptor = metal::RenderPassDescriptor::new();
         let color_attachment = render_pass_descriptor
             .color_attachments()
@@ -720,16 +879,20 @@ impl MetalRenderer {
         color_attachment.set_load_action(metal::MTLLoadAction::Clear);
         color_attachment.set_clear_color(metal::MTLClearColor::new(0., 0., 0., 0.));
 
-        if let Some(msaa_texture) = &self.path_intermediate_msaa_texture {
-            color_attachment.set_texture(Some(msaa_texture));
-            color_attachment.set_resolve_texture(Some(intermediate_texture));
+        if let Some(samples) = samples {
+            color_attachment.set_texture(Some(samples));
+            color_attachment.set_resolve_texture(Some(texture));
             color_attachment.set_store_action(metal::MTLStoreAction::MultisampleResolve);
         } else {
-            color_attachment.set_texture(Some(intermediate_texture));
+            color_attachment.set_texture(Some(texture));
             color_attachment.set_store_action(metal::MTLStoreAction::Store);
         }
 
         let command_encoder = command_buffer.new_render_command_encoder(render_pass_descriptor);
+        if paths.is_empty() {
+            command_encoder.end_encoding(); // (a blank tile)
+            return true;
+        }
 
         // Backplane (PATCH.md): only what a path's vertices share goes into the instance buffer, which is limited to
         // 256 MB a frame. The vertices are on the GPU already (`KeptVertices`), or go in a buffer of their own.
@@ -770,7 +933,6 @@ impl MetalRenderer {
             &viewport_size as *const Size<DevicePixels> as *const _,
         );
 
-        let (fresh, places) = self.kept_vertices.fresh(&self.device, paths, first);
         // (the buffer bound now, and whether it is a page of kept vertices)
         let mut bound = None;
         let mut flat = None;
@@ -780,7 +942,7 @@ impl MetalRenderer {
                 continue;
             }
             let kept = self.kept_vertices.place(first + i);
-            let Some((buffer, start)) = kept.or(places[i]) else {
+            let Some((buffer, start)) = kept.or(fresh.places[first + i]) else {
                 continue;
             };
             if bound != Some((kept.is_some(), buffer)) {
@@ -788,7 +950,7 @@ impl MetalRenderer {
                 let buffer = if kept.is_some() {
                     self.kept_vertices.page(buffer)
                 } else {
-                    Some(&*fresh[buffer])
+                    Some(&*fresh.buffers[buffer])
                 };
                 command_encoder.set_vertex_buffer(
                     PathRasterizationInputIndex::Vertices as u64,
@@ -799,9 +961,9 @@ impl MetalRenderer {
             if flat != Some(path.is_flat()) {
                 flat = Some(path.is_flat());
                 command_encoder.set_render_pipeline_state(if flat == Some(true) {
-                    &self.flat_paths_pipeline_state
+                    &flat_paths
                 } else {
-                    &self.paths_rasterization_pipeline_state
+                    &other_paths
                 });
             }
             // Its own draw, in order. The instance names the path.
@@ -1243,6 +1405,67 @@ impl MetalRenderer {
         true
     }
 
+    /// Backplane (PATCH.md): each tile as one quad with its own texture.
+    fn draw_retained_tiles(
+        &self,
+        tiles: &[PaintTile],
+        instance_buffer: &mut InstanceBuffer,
+        instance_offset: &mut usize,
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &metal::RenderCommandEncoderRef,
+    ) -> bool {
+        align_offset(instance_offset);
+        let next_offset = *instance_offset + mem::size_of::<TileSprite>() * tiles.len();
+        if next_offset > instance_buffer.size {
+            return false;
+        }
+        // `next_offset` is inside the buffer, and `align_offset` aligned the start for any of these.
+        let data = unsafe {
+            (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset)
+                as *mut TileSprite
+        };
+        command_encoder.set_render_pipeline_state(&self.tile_sprites_pipeline_state);
+        command_encoder.set_vertex_buffer(
+            SpriteInputIndex::Vertices as u64,
+            Some(&self.unit_vertices),
+            0,
+        );
+        command_encoder.set_vertex_buffer(
+            SpriteInputIndex::Sprites as u64,
+            Some(&instance_buffer.metal_buffer),
+            *instance_offset as u64,
+        );
+        command_encoder.set_vertex_bytes(
+            SpriteInputIndex::ViewportSize as u64,
+            mem::size_of_val(&viewport_size) as u64,
+            &viewport_size as *const Size<DevicePixels> as *const _,
+        );
+        for (i, tile) in tiles.iter().enumerate() {
+            let uv = &tile.uv_bounds;
+            let sprite = TileSprite {
+                bounds: tile.bounds,
+                content_mask: tile.content_mask.clone(),
+                uv_origin: uv.origin,
+                uv_size: point(uv.size.width, uv.size.height),
+                opacity: tile.opacity,
+            };
+            unsafe { data.add(i).write(sprite) };
+            let Some(texture) = self.tiles.texture(tile.tile.id()) else {
+                continue;
+            };
+            command_encoder.set_fragment_texture(SpriteInputIndex::AtlasTexture as u64, Some(texture));
+            command_encoder.draw_primitives_instanced_base_instance(
+                metal::MTLPrimitiveType::Triangle,
+                0,
+                6,
+                1,
+                i as u64,
+            );
+        }
+        *instance_offset = next_offset;
+        true
+    }
+
     fn draw_surfaces(
         &mut self,
         surfaces: &[PaintSurface],
@@ -1475,7 +1698,7 @@ fn build_path_sprite_pipeline_state(
         .expect("could not create render pipeline state")
 }
 
-fn build_path_rasterization_pipeline_state(
+pub(super) fn build_path_rasterization_pipeline_state(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,
     label: &str,
@@ -1515,7 +1738,7 @@ fn build_path_rasterization_pipeline_state(
 }
 
 /// Backplane (PATCH.md): when the GPU worked on a command buffer that is done.
-fn tell_gpu_time(buffer: &metal::CommandBufferRef) {
+fn tell_gpu_time(buffer: &metal::CommandBufferRef, repeat: bool) {
     // SAFETY: both are `CFTimeInterval` properties of every MTLCommandBuffer since macOS 10.15, set once it is done. They
     // are seconds of the clock that `CACurrentMediaTime` reads.
     let (start, end, now): (f64, f64, f64) = unsafe {
@@ -1532,7 +1755,7 @@ fn tell_gpu_time(buffer: &metal::CommandBufferRef) {
         && start <= end
         && let (Some(start), Some(end)) = (ago(start), ago(end))
     {
-        gpu_timing::tell(GpuStep::Execution, start, end);
+        gpu_timing::tell(GpuStep::Execution.of(repeat), start, end);
     }
 }
 
@@ -1592,6 +1815,17 @@ enum PathRasterizationInputIndex {
 #[repr(C)]
 pub struct PathSprite {
     pub bounds: Bounds<ScaledPixels>,
+}
+
+/// Backplane (PATCH.md): a retained tile where it is painted. Every field is made of 4-byte numbers.
+#[derive(Clone, Debug, PartialEq)]
+#[repr(C)]
+pub struct TileSprite {
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub uv_origin: Point<f32>,
+    pub uv_size: Point<f32>,
+    pub opacity: f32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

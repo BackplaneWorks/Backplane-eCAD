@@ -15,6 +15,8 @@ mod kept_vertices;
 mod metal_atlas;
 #[cfg(not(feature = "macos-blade"))]
 pub mod metal_renderer;
+#[cfg(not(feature = "macos-blade"))]
+mod retained_tiles;
 
 use core_video::image_buffer::CVImageBuffer;
 #[cfg(not(feature = "macos-blade"))]

@@ -896,6 +896,52 @@ fragment float4 path_sprite_fragment(
   return intermediate_texture.sample(intermediate_texture_sampler, input.texture_coords);
 }
 
+// Backplane (PATCH.md): a picture kept on the GPU, premultiplied, stretched over `bounds`.
+struct TileSpriteVertexOutput {
+  float4 position [[position]];
+  float2 texture_coords;
+  float opacity [[flat]];
+  float clip_distance [[clip_distance]][4];
+};
+
+struct TileSpriteFragmentInput {
+  float4 position [[position]];
+  float2 texture_coords;
+  float opacity [[flat]];
+};
+
+vertex TileSpriteVertexOutput tile_sprite_vertex(
+  uint unit_vertex_id [[vertex_id]],
+  uint sprite_id [[instance_id]],
+  constant float2 *unit_vertices [[buffer(SpriteInputIndex_Vertices)]],
+  constant TileSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+  constant Size_DevicePixels *viewport_size [[buffer(SpriteInputIndex_ViewportSize)]]
+) {
+  float2 unit_vertex = unit_vertices[unit_vertex_id];
+  TileSprite sprite = sprites[sprite_id];
+  float4 device_position =
+      to_device_position(unit_vertex, sprite.bounds, viewport_size);
+  float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
+                                                 sprite.content_mask.bounds);
+  float2 texture_coords = float2(sprite.uv_origin.x, sprite.uv_origin.y) +
+                          unit_vertex * float2(sprite.uv_size.x, sprite.uv_size.y);
+
+  return TileSpriteVertexOutput{
+    device_position,
+    texture_coords,
+    sprite.opacity,
+    {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}
+  };
+}
+
+fragment float4 tile_sprite_fragment(
+  TileSpriteFragmentInput input [[stage_in]],
+  texture2d<float> tile_texture [[texture(SpriteInputIndex_AtlasTexture)]]
+) {
+  constexpr sampler tile_sampler(mag_filter::linear, min_filter::linear);
+  return tile_texture.sample(tile_sampler, input.texture_coords) * input.opacity;
+}
+
 struct SurfaceVertexOutput {
   float4 position [[position]];
   float2 texture_position;

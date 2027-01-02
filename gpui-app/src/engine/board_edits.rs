@@ -1593,7 +1593,7 @@ impl Doc {
     pub(super) fn stage_node(&self, tx: u64, n: &Sexpr) -> R<()> {
         let (hi, lo) = uuid_words(&identity(n).ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
         let text = sections::board_item(n);
-        status("write", unsafe { api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })
+        status("write", waited(|| unsafe { api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) }))
     }
     /// `keys` are the ids of what is put, in the same order.
     pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, mut batch: Batch, mut keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
@@ -1665,27 +1665,27 @@ impl Doc {
             }
         }
         let mut tx = 0;
-        status("begin", unsafe {
+        status("begin", waited(|| unsafe {
             a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx)
-        })?;
+        }))?;
         let staged = (|| {
             self.stage_joints(tx, &dots, &spare)?;
             for t in &batch.gone {
-                status("delete", unsafe { a.kb_tx_delete(self.h, tx, t.uuid_hi, t.uuid_lo) })?;
+                status("delete", waited(|| unsafe { a.kb_tx_delete(self.h, tx, t.uuid_hi, t.uuid_lo) }))?;
             }
             for (n, &(hi, lo)) in batch.put.iter().zip(&keys) {
                 let text = text(n);
-                status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
+                status("write", waited(|| unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) }))?;
             }
             for ((hi, lo), by, x, y) in turns {
-                status("turn", unsafe { a.kb_tx_rotate(self.h, tx, hi, lo, by, x, y) })?;
+                status("turn", waited(|| unsafe { a.kb_tx_rotate(self.h, tx, hi, lo, by, x, y) }))?;
             }
             self.stage_drops(tx)?;
-            status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })
+            status("commit", waited(|| unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) }))
         })();
         if let Err(e) = staged {
             // A refused commit leaves the transaction open; one that failed may already have closed it.
-            unsafe { a.kb_tx_rollback(self.h, tx) };
+            waited(|| unsafe { a.kb_tx_rollback(self.h, tx) });
             return Err(e);
         }
         batch.put.iter().for_each(|n| self.stacks.wrote(n));

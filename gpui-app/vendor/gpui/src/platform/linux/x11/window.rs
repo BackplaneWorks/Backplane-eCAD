@@ -1605,6 +1605,10 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow_mut().renderer.take_lost_picture()
     }
 
+    fn tile_queue(&self) -> Option<Arc<crate::retained_tile::TileQueue>> {
+        Some(self.0.state.borrow().renderer.tile_queue())
+    }
+
     fn flush_present(&self) {
         let mut inner = self.0.state.borrow_mut();
         inner.renderer.wait_for_gpu();

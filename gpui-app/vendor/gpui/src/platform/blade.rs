@@ -5,6 +5,7 @@ mod blade_context;
 mod blade_renderer;
 #[cfg(target_os = "linux")]
 mod kept_vertices;
+mod retained_tiles;
 
 #[cfg(target_os = "macos")]
 pub(crate) use apple_compat::*;

@@ -15,6 +15,35 @@ pub enum GpuStep {
     DrawableWait,
     /// The GPU worked on the frame (Metal only). Told from another thread, once the frame is done.
     Execution,
+    /// `DrawableWait` of a picture presented again with nothing new in it, which no frame was drawn for (`Repeats`).
+    RepeatDrawableWait,
+    /// `Execution` of such a picture.
+    RepeatExecution,
+}
+
+impl GpuStep {
+    /// This step of a repeat, or of a frame.
+    #[allow(dead_code)]
+    pub(crate) fn of(self, repeat: bool) -> Self {
+        match self {
+            Self::DrawableWait if repeat => Self::RepeatDrawableWait,
+            Self::Execution if repeat => Self::RepeatExecution,
+            step => step,
+        }
+    }
+}
+
+thread_local! { static REPEAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// Whether the picture this thread gives to a renderer next is the one it gave last.
+pub(crate) fn set_repeat(repeat: bool) {
+    REPEAT.set(repeat);
+}
+
+/// Whether the picture being drawn on this thread is a repeat.
+#[allow(dead_code)]
+pub(crate) fn is_repeat() -> bool {
+    REPEAT.get()
 }
 
 type Listener = fn(GpuStep, Instant, Instant);
@@ -73,6 +102,16 @@ pub(crate) fn ca_current_media_time() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeat_has_steps_of_its_own() {
+        assert!(!is_repeat());
+        set_repeat(true);
+        assert_eq!(GpuStep::DrawableWait.of(is_repeat()), GpuStep::RepeatDrawableWait);
+        assert_eq!(GpuStep::Execution.of(is_repeat()), GpuStep::RepeatExecution);
+        set_repeat(false);
+        assert_eq!(GpuStep::Execution.of(is_repeat()), GpuStep::Execution);
+    }
 
     #[test]
     fn steps_are_told_only_while_somebody_listens() {

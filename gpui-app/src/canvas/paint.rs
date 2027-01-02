@@ -630,6 +630,9 @@ pub(super) struct SelectionCache {
     sel_batch: Batch,
 }
 type Ids = crate::tracked::Tracked<IdSet>;
+fn within(some: &Ids, all: &Ids) -> bool {
+    some == all || some.len() < all.len() && some.iter().all(|id| all.contains(id))
+}
 
 /// Above this many items what is carried is drawn with as little as tells what it is.
 pub(crate) const BULK: usize = 256;
@@ -647,7 +650,8 @@ fn is_pour(scene: &Scene, i: usize) -> bool {
 }
 /// The shapes that stand out and are shown.
 fn standing(scene: &Scene) -> Vec<(usize, bool, bool)> {
-    let (held, lit_held) = (scene.held(&scene.selected), scene.held(&scene.highlighted));
+    let chosen = scene.apart();
+    let (held, lit_held) = (scene.held(chosen), scene.held(&scene.highlighted));
     let among = |places: &mut dyn Iterator<Item = usize>| {
         let mut out = vec![];
         // The shapes of an item follow each other, and most are of none of these.
@@ -670,9 +674,9 @@ fn standing(scene: &Scene) -> Vec<(usize, bool, bool)> {
         return among(&mut (0..count));
     }
     // A few items are found by their number. Their shapes are in the order of the picture again once sorted.
-    if scene.lit_nets.is_empty() && scene.selected.len() + scene.highlighted.len() < super::LARGE / 10 {
+    if scene.lit_nets.is_empty() && chosen.len() + scene.highlighted.len() < super::LARGE / 10 {
         let places = scene.places();
-        let mut all: Vec<usize> = scene.selected.iter().chain(scene.highlighted.iter()).flat_map(|id| places.of(*id)).collect();
+        let mut all: Vec<usize> = chosen.iter().chain(scene.highlighted.iter()).flat_map(|id| places.of(*id)).collect();
         all.extend(held.places.iter().chain(&lit_held.places).map(|i| *i as usize));
         all.sort_unstable();
         all.dedup();
@@ -769,6 +773,20 @@ impl SelectionCache {
             Some(g) => Put { offset: [rest[0] + g.by[0], rest[1] + g.by[1]], zoom, turn: g.turn, pivot: std::array::from_fn(|i| (g.pivot[i] - rest[i]) / zoom) },
         }
     }
+    /// What was drawn of items that were moved since is still good, only that they are seen from elsewhere.
+    fn bring(&mut self, scene: &Scene) {
+        let Some(moved) = scene.brought.as_deref().filter(|b| std::sync::Arc::ptr_eq(&b.now, &scene.revisions)) else { return };
+        if self.revisions_ptr != moved.was.as_ptr() as usize
+            || self.document_ptr != std::sync::Arc::as_ptr(&scene.document) as usize
+            || !self.lit_nets.is_empty()
+            || !within(&self.selected, &moved.ids)
+            || !within(&self.highlighted, &moved.ids)
+        {
+            return;
+        }
+        self.revisions_ptr = scene.revisions.as_ptr() as usize;
+        self.transform = self.transform.moved([-moved.by[0], -moved.by[1]]);
+    }
     fn matches(
         &self,
         scene: &Scene,
@@ -778,7 +796,7 @@ impl SelectionCache {
     ) -> bool {
         if self.document_ptr != std::sync::Arc::as_ptr(&scene.document) as usize
             || self.revisions_ptr != scene.revisions.as_ptr() as usize
-            || self.selected != scene.selected
+            || self.selected != *scene.apart()
             || self.highlighted != scene.highlighted
             || self.lit_nets != scene.lit_nets
             || self.light != light
@@ -876,7 +894,7 @@ fn build_parallel_overlay_batch(
 
 /// Makes what `paint_selection_and_carry` draws, if it is not there. It is when something selected is picked up.
 fn ensure_selection_cache(view: &Viewport, scene: &Scene, t: Transform, frame: Rect, light: bool) -> bool {
-    let any = !scene.selected.is_empty()
+    let any = !scene.apart().is_empty()
         || !scene.highlighted.is_empty()
         || !scene.lit_nets.is_empty();
     if !any {
@@ -885,22 +903,23 @@ fn ensure_selection_cache(view: &Viewport, scene: &Scene, t: Transform, frame: R
     }
     let [x, y, width, height] = frame;
     // What is carried into the frame may come from outside of it.
-    let need = scene.carry.as_ref().or(scene.dropped.as_ref()).map_or(frame, |carry| {
-        let [l, u, w, h] = Going::new(carry, t).back(frame);
+    let need = scene.goes().map_or(frame, |goes| {
+        let [l, u, w, h] = Going::new(&goes, t).back(frame);
         let (x0, y0) = (l.min(x), u.min(y));
         [x0, y0, (l + w).max(x + width) - x0, (u + h).max(y + height) - y0]
     });
     let mut slot = view.selection.borrow_mut();
     if let Some(c) = slot.as_mut() {
         follow(&mut c.travel, scene, [&mut c.transform]);
+        c.bring(scene);
     }
     if let Some(cache) = slot.as_mut().filter(|c| c.matches(scene, t, need, light)) {
         // The same ids in another set need not be compared again.
-        (cache.selected, cache.highlighted, cache.lit_nets) = (scene.selected.clone(), scene.highlighted.clone(), scene.lit_nets.clone());
+        (cache.selected, cache.highlighted, cache.lit_nets) = (scene.apart().clone(), scene.highlighted.clone(), scene.lit_nets.clone());
         return true;
     }
     let mut span = crate::profiler::scope("paint", "sel_cache_build");
-    span.arg("selected", scene.selected.len());
+    span.arg("selected", scene.apart().len());
     let transform = Transform { offset: [t.offset[0] - x, t.offset[1] - y], ..t };
     let m = choose_margin(scene, t, [width, height]);
     let (l, u) = (need[0] - x, need[1] - y);
@@ -908,7 +927,7 @@ fn ensure_selection_cache(view: &Viewport, scene: &Scene, t: Transform, frame: R
     *slot = Some(SelectionCache {
         document_ptr: std::sync::Arc::as_ptr(&scene.document) as usize,
         revisions_ptr: scene.revisions.as_ptr() as usize,
-        selected: scene.selected.clone(),
+        selected: scene.apart().clone(),
         highlighted: scene.highlighted.clone(),
         lit_nets: scene.lit_nets.clone(),
         hidden: scene.hidden.clone(),
@@ -956,8 +975,17 @@ fn paint_selection_and_carry(
     let (mut paths, mut verts) = (0, 0);
     let mut span = crate::profiler::scope("paint", "sel_paint");
     if let Some(dropped) = &scene.dropped {
-        let going = Going::new(dropped, t);
-        let (stays, went) = (draw(w, &mut cache.let_go(false), frame, rest, 1.), draw(w, &mut cache.let_go(true), going.back(frame), cache.put(t, Some(&going)), 1.));
+        let going = Going::new(&super::GpuCarryTransform::shift(dropped.by), t);
+        let stays = draw(w, &mut cache.let_go(false), frame, rest, 1.);
+        let (sight, put) = (going.back(frame), cache.put(t, Some(&going)));
+        let went = if bulk_carry(scene) {
+            Seen::default()
+        } else if scene.selected == dropped.chosen {
+            draw(w, &mut cache.let_go(true), sight, put, 1.)
+        } else {
+            // Nobody has it selected any more, and the board does not have it there yet.
+            draw(w, &mut cache.in_hand(false), sight, put, 1.)
+        };
         (paths, verts) = (stays.paths + went.paths, stays.vertices + went.vertices);
     } else if shows_standing(scene) {
         let mut all = cache.sel_batch.paths.iter().map(|(path, color)| (path, *color));
@@ -966,9 +994,9 @@ fn paint_selection_and_carry(
     span.arg("calls", paths);
     span.arg("verts", verts);
     drop(span);
-    if let Some(carry) = &scene.carry {
+    if let Some(goes) = scene.goes().filter(|_| scene.carry.is_some()) {
         let mut span = crate::profiler::scope("paint", "carry_paint");
-        let going = Going::new(carry, t);
+        let going = Going::new(&goes, t);
         let seen = draw(w, &mut cache.in_hand(bulk_carry(scene)), going.back(frame), cache.put(t, Some(&going)), GHOST);
         span.arg("calls", seen.paths);
         paths += seen.paths;
@@ -2762,15 +2790,7 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
     let mut backdrops: Vec<(u32, XY, &str, f64, f64, f64)> = Vec::new();
     let mut foregrounds: Vec<(u32, XY, &str, f64, f64, f64)> = Vec::new();
     for label in scene.net_labels.iter() {
-        let cls = match label.kind {
-            super::NetLabelKind::Pad => super::class::PADS,
-            super::NetLabelKind::Track => super::class::TRACKS,
-            super::NetLabelKind::Via => super::class::VIAS,
-        };
-        if scene.veiled & cls != 0 {
-            continue;
-        }
-        if label.layer >= 0 && scene.hidden.contains(&label.layer) {
+        if scene.hides_label(label) {
             continue;
         }
         // Fast size + viewport cull before selection/highlight HashSet lookups.
@@ -5221,6 +5241,145 @@ fn a_board_that_was_moved_is_drawn_with_what_there_is() {
     assert!(!scene.land(ready));
     assert!(scene.items() == next.items());
     assert!(now(&scene).0 != chunks);
+}
+
+/// The lines and areas of `ids` this much further on.
+#[cfg(test)]
+fn moved_part(scene: &Scene, ids: std::ops::Range<u64>, [dx, dy]: XY) -> Scene {
+    let go = |p: &XY| [p[0] + dx, p[1] + dy];
+    let items = scene.items.iter().map(|i| super::Item { shape: match &i.shape {
+        _ if !ids.contains(&i.id) => i.shape.clone(),
+        Shape::Line(a, b, w) => Shape::Line(go(a), go(b), *w),
+        Shape::Polygon(v, w) => Shape::Polygon(v.iter().map(go).collect(), *w),
+        other => other.clone(),
+    }, ..i.clone() }).collect();
+    let mut next = Scene::new(items);
+    next.classes = scene.classes.clone();
+    next
+}
+#[test]
+fn a_part_that_was_moved_stays_selected_with_what_was_drawn() {
+    let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
+    view.measure(frame);
+    let t = view.transform();
+    let show = |scene: &Scene| {
+        ensure_mesh(None, &view, &view.cache, scene, frame);
+        assert!(ensure_selection_cache(&view, scene, t, frame, false));
+        kept(&view)
+    };
+    // Where the first track that is selected is drawn.
+    let seat = |by: XY| view.selection.borrow().as_ref().unwrap().transform.project([10. + by[0], 4. + by[1]]);
+    let close = |a: XY, b: XY| assert!((a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6, "{a:?} {b:?}");
+    let mut scene = carried_board(300);
+    scene.selected = (20..300).collect();
+    let (first, stood) = (show(&scene), seat([0.; 2]));
+    let mut gone = [0.; 2];
+    for by in [[12.5, -3.25], [1., 2.]] {
+        scene.drop_at((20..300).collect(), by);
+        assert_eq!(show(&scene), first);
+        let ready = scene.ready_part(moved_part(&scene, 20..300, by), scene.dropped.as_ref().unwrap().ids.clone(), by);
+        scene.put_back();
+        assert!(!scene.land(ready), "not all of it moved");
+        gone = [gone[0] + by[0], gone[1] + by[1]];
+        assert_eq!(show(&scene), first, "drawn again after {by:?}");
+        assert_eq!(show(&scene), first);
+        close(seat(gone), stood);
+    }
+    // All of it after that, and the part once more.
+    let ready = scene.ready(moved_part(&scene, 0..1000, [3., 0.]), Some([3., 0.]));
+    assert!(scene.land(ready));
+    assert_eq!(show(&scene), first);
+    close(seat([gone[0] + 3., gone[1]]), stood);
+    let part = |scene: &mut Scene, next: Scene, ids: std::ops::Range<u64>, by: XY| {
+        let ready = scene.ready_part(next, ids.collect(), by);
+        assert!(!scene.land(ready));
+    };
+    // Only some of what moved are selected.
+    let next = moved_part(&scene, 15..310, [1., 1.]);
+    part(&mut scene, next, 15..310, [1., 1.]);
+    assert_eq!(show(&scene), first);
+    // Changed again before it was drawn: what was last drawn is two steps behind.
+    let next = moved_part(&scene, 15..310, [1., 1.]);
+    part(&mut scene, next, 15..310, [1., 1.]);
+    scene.refresh_from(moved_part(&scene, 20..40, [1., 1.]));
+    let first = {
+        let now = show(&scene);
+        assert!(now != first);
+        now
+    };
+    // Some that are did not move, something else stands out, or one of them came out otherwise.
+    let next = moved_part(&scene, 30..310, [1., 1.]);
+    part(&mut scene, next, 30..310, [1., 1.]);
+    let second = show(&scene);
+    assert!(second != first);
+    scene.highlighted.insert(12);
+    let third = show(&scene);
+    let next = moved_part(&scene, 20..300, [1., 1.]);
+    part(&mut scene, next, 20..300, [1., 1.]);
+    let fourth = show(&scene);
+    assert!(fourth != third);
+    scene.highlighted.clear();
+    let fifth = show(&scene);
+    let mut next = moved_part(&scene, 20..300, [1., 1.]);
+    let mut items = next.items.to_vec();
+    items[40].color ^= 0x0000ff00;
+    let classes = next.classes.clone();
+    next = Scene::new(items);
+    next.classes = classes;
+    part(&mut scene, next, 20..300, [1., 1.]);
+    assert!(show(&scene) != fifth);
+}
+#[test]
+fn what_was_dropped_and_let_go_is_drawn_with_what_there_is() {
+    use super::GpuCarryTransform;
+    let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
+    view.measure(frame);
+    let t = view.transform();
+    let mut scene = carried_board(300);
+    scene.selected = (10..310).collect();
+    let show = |scene: &Scene| { assert!(ensure_selection_cache(&view, scene, t, frame, false)); kept(&view) };
+    let first = show(&scene);
+    scene.drop_at((10..310).collect(), [5., 0.]);
+    assert_eq!(show(&scene), first);
+    // Taken up again and turned: that goes by where it is seen.
+    let carry = GpuCarryTransform { delta: [1., -2.], angle_deg: 90., pivot_world: [9., 4.] };
+    scene.carry = Some(carry);
+    let goes = scene.goes().unwrap();
+    for p in [[3., 7.], [-4., 0.5]] {
+        let (a, b) = (goes.point(p), carry.point([p[0] + 5., p[1]]));
+        assert!((a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9, "{a:?} {b:?}");
+    }
+    assert_eq!(show(&scene), first);
+    scene.carry = None;
+    scene.drop_at((10..310).collect(), [1., 1.]);
+    assert_eq!(scene.dropped.as_ref().unwrap().by, [6., 1.]);
+    // Nothing is selected any more, and it is still there.
+    scene.selected.clear();
+    assert_eq!(show(&scene), first);
+    scene.put_back();
+    assert!(!ensure_selection_cache(&view, &scene, t, frame, false));
+}
+#[test]
+fn a_board_moves_as_a_whole_without_what_is_hidden() {
+    let mut items = carried_board(300).items.to_vec();
+    items[0].layer = 7;
+    let scene = |hidden: bool| {
+        let mut scene = Scene::new(items.clone());
+        scene.hidden.extend(hidden.then_some(7));
+        scene
+    };
+    let next = moved_part(&moved_part(&scene(false), 11..1000, [2., 0.]), 1..3, [2., 0.]);
+    assert!(!scene(false).ready(next.clone(), Some([2., 0.])).moved(), "it is seen where it was");
+    let mut shown = scene(true);
+    let ready = shown.ready(next.clone(), Some([2., 0.]));
+    assert!(ready.moved());
+    assert!(shown.land(ready));
+    // Somebody looks at it before the move is taken in.
+    let mut shown = scene(true);
+    let ready = shown.ready(next.clone(), Some([2., 0.]));
+    shown.hidden.clear();
+    assert!(!shown.land(ready));
+    assert!(shown.items() == next.items());
 }
 
 #[test]

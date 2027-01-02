@@ -1131,6 +1131,48 @@ fn fs_path(input: PathVarying) -> @location(0) vec4<f32> {
     return sample;
 }
 
+// --- retained tiles --- //
+
+// Backplane (PATCH.md): a picture kept on the GPU, premultiplied, stretched over `bounds`.
+struct TileSprite {
+    bounds: Bounds,
+    content_mask: Bounds,
+    uv_bounds: Bounds,
+    opacity: f32,
+    pad: u32,
+}
+var<storage, read> b_tile_sprites: array<TileSprite>;
+
+struct TileVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) texture_coords: vec2<f32>,
+    @location(1) @interpolate(flat) opacity: f32,
+    @location(3) clip_distances: vec4<f32>,
+}
+
+@vertex
+fn vs_tile(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> TileVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let sprite = b_tile_sprites[instance_id];
+
+    var out = TileVarying();
+    out.position = to_device_position(unit_vertex, sprite.bounds);
+    out.texture_coords = sprite.uv_bounds.origin + unit_vertex * sprite.uv_bounds.size;
+    out.opacity = sprite.opacity;
+    out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
+    return out;
+}
+
+@fragment
+fn fs_tile(input: TileVarying) -> @location(0) vec4<f32> {
+    let sample = textureSample(t_sprite, s_sprite, input.texture_coords);
+    // Alpha clip after using the derivatives.
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+    return sample * input.opacity;
+}
+
 // --- underlines --- //
 
 struct Underline {

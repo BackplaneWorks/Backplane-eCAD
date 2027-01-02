@@ -39,6 +39,10 @@ pub(crate) struct Scene {
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
     pub(crate) surfaces: Vec<PaintSurface>,
+    /// Backplane (PATCH.md): tiles painted (`Window::paint_retained_tile`).
+    pub(crate) retained_tiles: Vec<PaintTile>,
+    /// Backplane (PATCH.md): vertices of all of `paths`, counted when the scene is finished.
+    pub(crate) path_vertices: usize,
     /// Backplane (PATCH.md): rectangles made transparent again (`Window::paint_clear`), Metal only.
     #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
     pub(crate) clears: Vec<Quad>,
@@ -60,6 +64,8 @@ impl Scene {
         self.monochrome_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.retained_tiles.clear();
+        self.path_vertices = 0;
         #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
         self.clears.clear();
     }
@@ -128,6 +134,10 @@ impl Scene {
             Primitive::Surface(surface) => {
                 surface.order = order;
                 self.surfaces.push(surface.clone());
+            }
+            Primitive::RetainedTile(tile) => {
+                tile.order = order;
+                self.retained_tiles.push(tile.clone());
             }
             #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
             Primitive::Clear(quad) => {
@@ -278,6 +288,8 @@ impl Scene {
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.retained_tiles.sort_by_key(|tile| tile.order);
+        self.path_vertices = self.paths.iter().map(|path| path.vertices.len()).sum();
         #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
         self.clears.sort_by_key(|quad| quad.order);
     }
@@ -312,6 +324,9 @@ impl Scene {
             surfaces: &self.surfaces,
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            tiles: &self.retained_tiles,
+            tiles_start: 0,
+            tiles_iter: self.retained_tiles.iter().peekable(),
             #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
             clears: &self.clears,
             #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
@@ -334,6 +349,8 @@ pub(crate) enum PrimitiveKind {
     Shadow,
     #[default]
     Quad,
+    /// (before the paths: in one layer, what is drawn live goes over what is kept)
+    RetainedTile,
     Path,
     Underline,
     MonochromeSprite,
@@ -360,6 +377,8 @@ pub(crate) enum Primitive {
     MonochromeSprite(MonochromeSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    /// Backplane (PATCH.md): a picture kept on the GPU.
+    RetainedTile(PaintTile),
     /// Backplane (PATCH.md): only its bounds and content mask count.
     #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
     Clear(Quad),
@@ -375,6 +394,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::RetainedTile(tile) => &tile.bounds,
             #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
             Primitive::Clear(quad) => &quad.bounds,
         }
@@ -389,6 +409,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => sprite.order,
             Primitive::PolychromeSprite(sprite) => sprite.order,
             Primitive::Surface(surface) => surface.order,
+            Primitive::RetainedTile(tile) => tile.order,
             #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
             Primitive::Clear(quad) => quad.order,
         }
@@ -403,6 +424,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::RetainedTile(tile) => &tile.content_mask,
             #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
             Primitive::Clear(quad) => &quad.content_mask,
         }
@@ -438,6 +460,9 @@ struct BatchIterator<'a> {
     surfaces: &'a [PaintSurface],
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    tiles: &'a [PaintTile],
+    tiles_start: usize,
+    tiles_iter: Peekable<slice::Iter<'a, PaintTile>>,
     #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
     clears: &'a [Quad],
     #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
@@ -472,6 +497,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            (
+                self.tiles_iter.peek().map(|t| t.order),
+                PrimitiveKind::RetainedTile,
             ),
             #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
             (
@@ -608,6 +637,22 @@ impl<'a> Iterator for BatchIterator<'a> {
                     &self.surfaces[surfaces_start..surfaces_end],
                 ))
             }
+            PrimitiveKind::RetainedTile => {
+                let tiles_start = self.tiles_start;
+                let mut tiles_end = tiles_start + 1;
+                self.tiles_iter.next();
+                while self
+                    .tiles_iter
+                    .next_if(|tile| (tile.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    tiles_end += 1;
+                }
+                self.tiles_start = tiles_end;
+                Some(PrimitiveBatch::RetainedTiles(
+                    &self.tiles[tiles_start..tiles_end],
+                ))
+            }
             #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
             PrimitiveKind::Clear => {
                 let clears_start = self.clears_start;
@@ -651,6 +696,9 @@ pub(crate) enum PrimitiveBatch<'a> {
         sprites: &'a [PolychromeSprite],
     },
     Surfaces(&'a [PaintSurface]),
+    /// Backplane (PATCH.md): each has a texture of its own.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    RetainedTiles(&'a [PaintTile]),
     /// Backplane (PATCH.md): made transparent, at this place in the order.
     #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
     Clears(&'a [Quad]),
@@ -873,6 +921,24 @@ pub(crate) struct PaintSurface {
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {
         Primitive::Surface(surface)
+    }
+}
+
+/// Backplane (PATCH.md): a tile where it is painted. It holds the tile, so what a scene shows stays on the GPU.
+#[derive(Clone, Debug)]
+pub(crate) struct PaintTile {
+    pub order: DrawOrder,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// The part of the picture that fills `bounds`, where 0 to 1 is all of it.
+    pub uv_bounds: Bounds<f32>,
+    pub opacity: f32,
+    pub tile: crate::RetainedTile,
+}
+
+impl From<PaintTile> for Primitive {
+    fn from(tile: PaintTile) -> Self {
+        Primitive::RetainedTile(tile)
     }
 }
 
@@ -1380,6 +1446,71 @@ mod tests {
                 assert!(holds.contains(&p.map(ScaledPixels)), "{p:?} is outside {holds:?}");
             }
         }
+    }
+
+    fn tile(bounds: Bounds<ScaledPixels>) -> PaintTile {
+        let queue = std::sync::Arc::new(crate::retained_tile::TileQueue::default());
+        let side = crate::DevicePixels(64);
+        PaintTile {
+            order: 0,
+            bounds,
+            content_mask: window(),
+            uv_bounds: Bounds { origin: point(0., 0.), size: size(1., 1.) },
+            opacity: 1.,
+            tile: queue.rasterize(size(side, side), &[], 1., Point::default(), true).unwrap(),
+        }
+    }
+    fn kinds(scene: &Scene) -> Vec<(&'static str, usize)> {
+        scene
+            .batches()
+            .map(|batch| match batch {
+                PrimitiveBatch::Quads(quads) => ("quads", quads.len()),
+                PrimitiveBatch::Paths(paths) => ("paths", paths.len()),
+                PrimitiveBatch::RetainedTiles(tiles) => ("tiles", tiles.len()),
+                _ => ("other", 0),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tiles_are_painted_between_what_is_under_and_over_them() {
+        let all = area(0., 0., 200., 100.);
+        let quad = || Quad { bounds: all, content_mask: window(), ..Default::default() };
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad());
+        scene.insert_primitive(tile(area(0., 0., 100., 100.)));
+        scene.insert_primitive(tile(area(100., 0., 100., 100.)));
+        scene.insert_path(path(all));
+        scene.insert_primitive(tile(all)); // another layer, over the path
+        scene.insert_primitive(tile(area(900., 0., 50., 50.))); // outside the window
+        scene.insert_primitive(quad());
+        scene.finish();
+        let painted = [("quads", 1), ("tiles", 2), ("paths", 1), ("tiles", 1), ("quads", 1)];
+        assert_eq!(kinds(&scene), painted);
+        assert_eq!(scene.path_vertices, scene.paths[0].vertices.len());
+
+        // a cached view painted again shows the same tiles, and holds them once the first scene is gone
+        let ids: Vec<_> = scene.retained_tiles.iter().map(|tile| tile.tile.id()).collect();
+        let mut next = Scene::default();
+        next.replay(0..scene.len(), &scene);
+        next.finish();
+        scene.clear();
+        assert!(scene.retained_tiles.is_empty());
+        assert_eq!(kinds(&next), painted);
+        assert_eq!(next.retained_tiles.iter().map(|tile| tile.tile.id()).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn in_one_layer_tiles_go_over_quads_and_under_paths() {
+        let all = area(0., 0., 100., 100.);
+        let mut scene = Scene::default();
+        scene.push_layer(all);
+        scene.insert_path(path(all));
+        scene.insert_primitive(tile(all));
+        scene.insert_primitive(Quad { bounds: all, content_mask: window(), ..Default::default() });
+        scene.pop_layer();
+        scene.finish();
+        assert_eq!(kinds(&scene), [("quads", 1), ("tiles", 1), ("paths", 1)]);
     }
 
     #[test]

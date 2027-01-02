@@ -481,9 +481,13 @@ pub struct Scene {
     /// Where `selected` is carried to, when the GPU can show it there with the vertices it has: nothing is cloned or
     /// tessellated for a move of the mouse or a turn.
     pub carry: Option<GpuCarryTransform>,
-    /// Where `selected` was dropped, while the document is still being changed: it is shown there, and the board keeps
+    /// What was dropped and where, while the document is still being changed: it is shown there, and the board keeps
     /// what it had until it has the new shapes.
-    pub(crate) dropped: Option<GpuCarryTransform>,
+    pub(crate) dropped: Option<Dropped>,
+    /// How this was looked at when all that could be seen was moved and something hidden was not.
+    pub(crate) left: Option<Sight>,
+    /// What was only moved when this was last brought up to date: what was drawn of it is good further on.
+    brought: Option<Arc<Brought>>,
     /// How far from where its items are the document is shown. All of it was moved, which the items do not know yet.
     pub(crate) shift: XY,
     /// How far all of it was moved since `revisions` began, which are still good for it elsewhere.
@@ -577,6 +581,31 @@ impl Probe {
         }
     }
 }
+/// Items that were dropped while the document is still being changed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Dropped {
+    pub ids: Tracked<IdSet>,
+    /// What was selected then, which is all of them or only what they came along with.
+    pub chosen: Tracked<IdSet>,
+    pub by: XY,
+}
+/// What decides which shapes are seen.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Sight {
+    hidden: HashSet<i32>,
+    veiled: u16,
+    /// The layer that is seen alone.
+    only: Option<i32>,
+}
+/// Items that are `by` further on in the revisions of `now` than in those before, and otherwise as they were.
+#[derive(Debug)]
+struct Brought {
+    /// Held, so that no other list gets its place in memory.
+    was: Arc<[Run]>,
+    now: Arc<[Run]>,
+    ids: Tracked<IdSet>,
+    by: XY,
+}
 /// What another thread made ready for `Scene::land`.
 #[derive(Debug)]
 pub(crate) struct Ready {
@@ -584,6 +613,10 @@ pub(crate) struct Ready {
     of: (Arc<()>, Arc<[Run]>, u64),
     next: Scene,
     moved: Option<XY>,
+    /// Something hidden stayed, so this is only good for who still does not see it.
+    left: Option<Sight>,
+    /// What only moved, when that is not all.
+    part: Option<(Tracked<IdSet>, XY)>,
     revisions: Arc<[Run]>,
 }
 impl Ready {
@@ -753,6 +786,55 @@ impl Scene {
                         || self.active_layer.is_none_or(|a| item.layer == a))
             })
     }
+    pub(crate) fn sight(&self) -> Sight {
+        let only = self.active_layer.filter(|_| self.high_contrast == HighContrastMode::Hidden);
+        Sight { hidden: self.hidden.clone(), veiled: self.veiled, only }
+    }
+    /// Whether what is seen now is something else than when the hidden rest was left where it is.
+    pub(crate) fn sees_what_was_left(&self) -> bool {
+        self.left.as_ref().is_some_and(|left| *left != self.sight())
+    }
+    /// Shows the items where they are.
+    pub(crate) fn put_back(&mut self) {
+        (self.shift, self.dropped, self.left) = ([0.; 2], None, None);
+    }
+    /// Shows these, which were moved by this in the document that is still to come, where they will be.
+    pub(crate) fn drop_at(&mut self, ids: IdSet, by: XY) {
+        let by = match &self.dropped {
+            Some(before) => [before.by[0] + by[0], before.by[1] + by[1]],
+            None => by,
+        };
+        let chosen = self.selected.clone();
+        let ids = if *chosen == ids { chosen.clone() } else { ids.into() };
+        self.dropped = Some(Dropped { ids, chosen, by });
+    }
+    /// Where a box of an item is, as the document will have it once what was dropped is there.
+    pub(crate) fn dropped_box(&self, id: u64, [l, u, r, b]: Rect) -> Rect {
+        let [x, y] = self.dropped.as_ref().filter(|d| d.ids.contains(&id)).map_or([0.; 2], |d| d.by);
+        [l + x, u + y, r + x, b + y]
+    }
+    /// What is drawn apart from the board: what was dropped there, and otherwise what is selected.
+    fn apart(&self) -> &Tracked<IdSet> {
+        self.dropped.as_ref().map_or(&self.selected, |d| &d.ids)
+    }
+    /// How far from its shapes that is shown: where it was dropped, and from there where it is carried.
+    fn goes(&self) -> Option<GpuCarryTransform> {
+        let Some(Dropped { by, .. }) = self.dropped else { return self.carry };
+        Some(self.carry.map_or(GpuCarryTransform::shift(by), |c| GpuCarryTransform {
+            delta: [c.delta[0] + by[0], c.delta[1] + by[1]],
+            pivot_world: [c.pivot_world[0] - by[0], c.pivot_world[1] - by[1]],
+            ..c
+        }))
+    }
+    /// Whether the net label is out of sight, whatever is selected.
+    fn hides_label(&self, label: &NetLabel) -> bool {
+        let class = match label.kind {
+            NetLabelKind::Pad => class::PADS,
+            NetLabelKind::Track => class::TRACKS,
+            NetLabelKind::Via => class::VIAS,
+        };
+        self.veiled & class != 0 || label.layer >= 0 && self.hidden.contains(&label.layer)
+    }
     /// Merge the confirmed display list for this same document, preserving
     /// camera-independent state. Do not pass a router's speculative world.
     /// Matching full slices guards against stale or incomplete dirty bounds.
@@ -770,25 +852,32 @@ impl Scene {
     /// What `refresh_from` needs the time for, done on another thread: `next` is this scene, as it was there, once the
     /// document was changed. `by` is how far what was asked for moves all of it.
     pub(crate) fn ready(&self, next: Scene, by: Option<XY>) -> Ready {
-        let moved = by.filter(|by| next.is_moved(self, *by));
-        let revisions = match moved {
-            Some(_) => self.revisions.clone(),
-            None => {
-                let mut all = self.clone();
-                all.refresh_from(next.clone());
-                all.revisions
-            }
-        };
-        Ready { of: (self.document.clone(), self.revisions.clone(), self.state), next, moved, revisions }
+        let found = by.and_then(|by| Some((by, next.is_moved(self, by)?)));
+        let (moved, left) = (found.map(|f| f.0), found.filter(|f| f.1).map(|_| self.sight()));
+        let revisions = if moved.is_some() { self.revisions.clone() } else { self.revised(&next) };
+        Ready { of: (self.document.clone(), self.revisions.clone(), self.state), next, moved, left, part: None, revisions }
+    }
+    /// The same for moves of `ids` alone.
+    pub(crate) fn ready_part(&self, next: Scene, ids: Tracked<IdSet>, by: XY) -> Ready {
+        let part = next.has_moved(self, &ids, by).then_some((ids, by));
+        let revisions = self.revised(&next);
+        Ready { of: (self.document.clone(), self.revisions.clone(), self.state), next, moved: None, left: None, part, revisions }
+    }
+    fn revised(&self, next: &Scene) -> Arc<[Run]> {
+        let mut all = self.clone();
+        all.refresh_from(next.clone());
+        all.revisions
     }
     /// Takes in what another thread made ready. Says whether all of the document only moved, so that what was drawn of
     /// it is still good.
     pub(crate) fn land(&mut self, ready: Ready) -> bool {
-        let Ready { of: (document, revisions, state), next, moved, revisions: now } = ready;
-        if !Arc::ptr_eq(&document, &self.document) || !Arc::ptr_eq(&revisions, &self.revisions) || state != self.state {
+        let Ready { of: (document, revisions, state), next, moved, left, part, revisions: now } = ready;
+        let seen = left.is_some_and(|left| left != self.sight());
+        if !Arc::ptr_eq(&document, &self.document) || !Arc::ptr_eq(&revisions, &self.revisions) || state != self.state || seen {
             self.refresh_from(next);
             return false;
         }
+        self.brought = part.map(|(ids, by)| Arc::new(Brought { was: revisions, now: now.clone(), ids, by }));
         let labels = self.net_labels.clone();
         self.refresh_with(next, Some((now, moved.is_some())));
         let Some(by) = moved else { return false };
@@ -802,30 +891,59 @@ impl Scene {
         let labels = self.labels_moved.as_ref().filter(|m| Arc::ptr_eq(&m[0], &self.net_labels)).map_or(&self.net_labels, |m| &m[1]);
         labels.as_ptr() as usize
     }
-    /// Whether this is what `old` is, only further on by this.
-    fn is_moved(&self, old: &Scene, by: XY) -> bool {
+    /// Whether all shapes of `ids` are what they are in `old`, only further on by this, and in the same order.
+    fn has_moved(&self, old: &Scene, ids: &IdSet, by: XY) -> bool {
+        // Of what is no whole item it would take more to know.
+        if self.items.len() != old.items.len() || self.classes.len() != old.classes.len() || self.nets.len() != old.nets.len() || ids.iter().any(|id| crate::engine::is_piece(*id)) {
+            return false;
+        }
+        let mut last = (0, ids.contains(&0));
+        self.items.iter().zip(old.items.iter()).enumerate().all(|(i, (a, b))| {
+            if a.id != b.id {
+                return !ids.contains(&a.id) && !ids.contains(&b.id);
+            }
+            if last.0 != a.id {
+                last = (a.id, ids.contains(&a.id));
+            }
+            !last.1 || (a.layer, a.color, self.classes.get(i), self.nets.get(i)) == (b.layer, b.color, old.classes.get(i), old.nets.get(i)) && a.shape.is_moved(&b.shape, by)
+        })
+    }
+    /// Whether this is what `old` is, only further on by this; if so, whether something that `old` hides stayed.
+    fn is_moved(&self, old: &Scene, by: XY) -> Option<bool> {
         if (self.items.len(), self.pictures.len(), self.net_labels.len(), self.cell_boxes.len()) != (old.items.len(), old.pictures.len(), old.net_labels.len(), old.cell_boxes.len())
             || self.classes != old.classes
             || self.nets != old.nets
             || !self.pictures.is_empty()
         {
-            return false;
+            return None;
         }
+        let left = std::sync::atomic::AtomicBool::new(false);
+        let stays = |hidden: bool| {
+            if hidden {
+                left.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            hidden
+        };
         let labels = self.net_labels.iter().zip(old.net_labels.iter()).all(|(a, b)| {
-            (a.kind, a.layer, a.item_id, &a.text) == (b.kind, b.layer, b.item_id, &b.text) && near(a.size, b.size) && is_past(a.pos, b.pos, by) && (a.angle - b.angle).abs() < 1e-6
+            (a.kind, a.layer, a.item_id, &a.text) == (b.kind, b.layer, b.item_id, &b.text) && near(a.size, b.size) && (a.angle - b.angle).abs() < 1e-6
+                && (is_past(a.pos, b.pos, by) || near(a.pos, b.pos) && stays(old.hides_label(b)))
         });
         let same = |at: usize, end: usize| {
-            self.items[at..end].iter().zip(&old.items[at..end]).all(|(a, b)| (a.id, a.layer, a.color) == (b.id, b.layer, b.color) && a.shape.is_moved(&b.shape, by))
+            self.items[at..end].iter().zip(&old.items[at..end]).enumerate().all(|(i, (a, b))| {
+                (a.id, a.layer, a.color) == (b.id, b.layer, b.color)
+                    && (a.shape.is_moved(&b.shape, by) || a.shape.is_moved(&b.shape, [0.; 2]) && stays(!old.shows(at + i)))
+            })
         };
         let count = self.items.len();
         if count < LARGE {
-            return labels && same(0, count);
+            return (labels && same(0, count)).then(|| left.into_inner());
         }
         let share = count.div_ceil(std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8));
-        labels && std::thread::scope(|scope| {
+        let all = labels && std::thread::scope(|scope| {
             let parts: Vec<_> = (0..count).step_by(share).map(|at| { let same = &same; scope.spawn(move || same(at, (at + share).min(count))) }).collect();
             parts.into_iter().all(|part| part.join().unwrap_or(false))
-        })
+        });
+        all.then(|| left.into_inner())
     }
     /// `known` are the revisions and whether nothing but the places of the items is another.
     fn refresh_with(&mut self, next: Scene, known: Option<(Arc<[Run]>, bool)>) {
@@ -1104,7 +1222,7 @@ impl Scene {
     }
     pub fn bounds_of(&self, ids: &[u64]) -> Option<Rect> {
         let set: IdSet = ids.iter().copied().collect();
-        let whole = set.iter().filter_map(|&id| self.places().around(id));
+        let whole = set.iter().filter_map(|&id| self.places().around(id).map(|b| self.dropped_box(id, b)));
         let apart = if set.iter().any(|id| crate::engine::is_piece(*id)) { &self.pieces[..] } else { &[] };
         let pieces = apart.iter().filter(|p| set.contains(&p.1)).filter_map(|p| self.boxes.get(p.0 as usize).copied());
         let shapes = whole.chain(pieces);

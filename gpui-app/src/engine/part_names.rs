@@ -80,10 +80,10 @@ impl Doc {
     }
     /// The footprints of a board that something is drawn of.
     pub(super) fn part_lines(&mut self, scene: &Scene) -> R<Vec<PartLine>> {
-        let back = self.layers.iter().find(|l| l.name == "B.Cu").map(|l| l.id);
+        let back = self.back();
         let mut sides: HashMap<u64, Option<bool>> = HashMap::new();
         for (t, &id) in self.items.iter().zip(&self.ids).filter(|(t, _)| t.kind == KB_ITEM_FOOTPRINT) {
-            sides.insert(id, ((t.uuid_hi, t.uuid_lo) != (0, 0)).then_some(Some(t.layer) == back));
+            sides.insert(id, side(t, back));
         }
         let mut out = vec![];
         let mut last = None;
@@ -98,6 +98,14 @@ impl Doc {
         }
         Ok(out)
     }
+    fn back(&self) -> Option<i32> {
+        self.layers.iter().find(|l| l.name == "B.Cu").map(|l| l.id)
+    }
+    /// The side of those among these that are parts, as `part_lines` has it.
+    pub(super) fn part_sides(&self, ids: &[u64]) -> HashMap<u64, Option<bool>> {
+        let back = self.back();
+        ids.iter().filter_map(|&id| self.get(id).ok().filter(|t| t.kind == KB_ITEM_FOOTPRINT).map(|t| (id, side(&t, back)))).collect()
+    }
     /// What `kind` calls an item, without looking up whether it is locked.
     pub(super) fn word_of(&self, id: u64) -> R<&'static str> {
         if pieces::is_table_cell(id) {
@@ -108,6 +116,11 @@ impl Doc {
         }
         Ok(kind_name(self.raw(id)?))
     }
+}
+
+/// Whether a part is on the back, when it is one with a name of its own.
+fn side(t: &Raw, back: Option<i32>) -> Option<bool> {
+    ((t.uuid_hi, t.uuid_lo) != (0, 0)).then_some(Some(t.layer) == back)
 }
 
 #[cfg(test)]

@@ -40,6 +40,13 @@ impl Page {
     }
 }
 
+/// The vertices that only this frame has on the GPU.
+pub(super) struct FreshVertices {
+    pub(super) buffers: Vec<metal::Buffer>,
+    /// The buffer and first vertex of each path of the frame, None for one that is kept.
+    pub(super) places: Vec<Option<(usize, u64)>>,
+}
+
 #[derive(Default)]
 pub(super) struct KeptVertices {
     kept: FxHashMap<usize, Kept>,
@@ -60,17 +67,21 @@ impl KeptVertices {
         Some(&self.pages.get(page)?.as_ref()?.buffer)
     }
 
-    /// Buffers with the vertices of those of `paths` that are not kept, and where each of these has its own. `first` is
-    /// their place in the scene. A buffer ends between two paths, before it is larger than the device allows.
-    pub(super) fn fresh(&self, device: &metal::Device, paths: &[Path<ScaledPixels>], first: usize) -> (Vec<metal::Buffer>, Vec<Option<(usize, u64)>>) {
+    /// Buffers with the vertices of those of `paths` that are not kept, and where each of these has its own. `paths` are
+    /// those that `prepare` was given. A buffer ends between two paths, before it is larger than the device allows.
+    pub(super) fn fresh<'a>(
+        &self,
+        device: &metal::Device,
+        paths: impl Iterator<Item = &'a Path<ScaledPixels>> + Clone,
+    ) -> FreshVertices {
         let most = (device.max_buffer_length() / VERTEX).min(SENT);
         let mut sizes: Vec<u64> = Vec::new();
         let places: Vec<_> = paths
-            .iter()
+            .clone()
             .enumerate()
             .map(|(i, path)| {
                 let count = path.vertices.len() as u64;
-                if count == 0 || self.place(first + i).is_some() {
+                if count == 0 || self.place(i).is_some() {
                     return None;
                 }
                 if count * VERTEX > device.max_buffer_length() {
@@ -89,7 +100,7 @@ impl KeptVertices {
             .iter()
             .map(|size| device.new_buffer(size * VERTEX, MTLResourceOptions::StorageModeShared))
             .collect();
-        for (path, place) in paths.iter().zip(&places) {
+        for (path, place) in paths.clone().zip(&places) {
             if let Some((buffer, start)) = *place {
                 write(&buffers[buffer], start, &path.vertices);
             }
@@ -98,27 +109,33 @@ impl KeptVertices {
             std::sync::LazyLock::new(|| std::env::var_os("KB_PROFILE_GPU").is_some());
         if *PROFILE {
             let kept: u64 = self.pages.iter().flatten().map(|page| page.live).sum();
-            let largest = paths.iter().map(|path| path.vertices.len()).max();
+            let largest = paths.clone().map(|path| path.vertices.len()).max();
             eprintln!(
-                "path vertices: {} sent for this batch in {} buffers, {kept} kept, {} paths, largest {largest:?}; a buffer holds {}",
+                "path vertices: {} sent for this frame in {} buffers, {kept} kept, {} paths, largest {largest:?}; a buffer holds {}",
                 sizes.iter().sum::<u64>(),
                 sizes.len(),
-                paths.len(),
+                places.len(),
                 device.max_buffer_length() / VERTEX,
             );
         }
-        (buffers, places)
+        FreshVertices { buffers, places }
     }
 
     /// Once a frame, before its passes.
-    pub(super) fn prepare(&mut self, device: &metal::Device, paths: &[Path<ScaledPixels>], ahead: &[Arc<Vertices>]) {
+    /// `paths`: those of the tiles to draw, then the scene's.
+    pub(super) fn prepare<'a>(
+        &mut self,
+        device: &metal::Device,
+        paths: impl Iterator<Item = &'a Path<ScaledPixels>> + Clone,
+        ahead: &'a [Arc<Vertices>],
+    ) {
         const { assert!(size_of::<PathVertex<Pixels>>() as u64 == VERTEX) };
         self.forget();
         self.places.clear();
-        if ahead.is_empty() && paths.iter().map(|path| path.vertices.len()).sum::<usize>() < FEW {
+        if ahead.is_empty() && paths.clone().map(|path| path.vertices.len()).sum::<usize>() < FEW {
             return;
         }
-        for (vertices, drawn) in ahead.iter().map(|v| (v, false)).chain(paths.iter().map(|p| (&p.vertices, true))) {
+        for (vertices, drawn) in ahead.iter().map(|v| (v, false)).chain(paths.map(|p| (&p.vertices, true))) {
             let count = vertices.len() as u64;
             let mut at = None;
             if count > 0 {

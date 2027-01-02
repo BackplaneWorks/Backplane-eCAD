@@ -253,12 +253,12 @@ impl Doc {
     }
     pub(super) fn stage_joints(&self, tx: u64, dots: &[Sexpr], spare: &[(u64, u64)]) -> R<()> {
         for &(hi, lo) in spare {
-            status("delete", unsafe { api().kb_tx_delete(self.h, tx, hi, lo) })?;
+            status("delete", waited(|| unsafe { api().kb_tx_delete(self.h, tx, hi, lo) }))?;
         }
         for n in dots {
             let (hi, lo) = n.get("uuid").and_then(|u| uuid_words(&u.arg(0))).ok_or("The junction has no UUID")?;
             let text = sections::as_filed(n);
-            status("write", unsafe { api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
+            status("write", waited(|| unsafe { api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) }))?;
         }
         Ok(())
     }

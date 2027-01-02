@@ -79,12 +79,13 @@ impl KeptVertices {
     }
 
     /// Once a frame, before its passes.
-    pub(super) fn prepare(
+    /// `paths`: those of the tiles to draw, then the scene's.
+    pub(super) fn prepare<'a>(
         &mut self,
         gpu: &gpu::Context,
         encoder: &mut gpu::CommandEncoder,
-        paths: &[Path<ScaledPixels>],
-        ahead: &[Arc<Vertices>],
+        paths: impl Iterator<Item = &'a Path<ScaledPixels>> + Clone,
+        ahead: &'a [Arc<Vertices>],
     ) {
         const { assert!(size_of::<PathVertex<Pixels>>() as u64 == VERTEX) };
         let start = std::time::Instant::now();
@@ -92,13 +93,13 @@ impl KeptVertices {
         self.forget();
         self.trim(gpu);
         self.places.clear();
-        if ahead.is_empty() && paths.iter().map(|path| path.vertices.len()).sum::<usize>() < FEW {
+        if ahead.is_empty() && paths.clone().map(|path| path.vertices.len()).sum::<usize>() < FEW {
             return;
         }
         let mut sent: Vec<(usize, u32, &Arc<Vertices>)> = Vec::new();
         let mut total = 0;
         // Those sent ahead come first: once their turn is over they are not offered again before they are drawn.
-        for (vertices, drawn) in ahead.iter().map(|v| (v, false)).chain(paths.iter().map(|p| (&p.vertices, true))) {
+        for (vertices, drawn) in ahead.iter().map(|v| (v, false)).chain(paths.map(|p| (&p.vertices, true))) {
             let count = vertices.len() as u32;
             let mut at = None;
             if count > 0 {
@@ -166,7 +167,7 @@ impl KeptVertices {
             std::sync::LazyLock::new(|| std::env::var_os("KB_PROFILE_GPU").is_some());
         if *PROFILE {
             let live: u64 = self.pages.iter().flatten().map(|page| page.live as u64).sum();
-            eprintln!("kept vertices: {total} sent, {live} on the GPU in {} slots, {} paths, places {placed:?}, all {:?}", self.pages.len(), paths.len(), start.elapsed());
+            eprintln!("kept vertices: {total} sent, {live} on the GPU in {} slots, {} paths, places {placed:?}, all {:?}", self.pages.len(), self.places.len(), start.elapsed());
         }
         self.old.push(Old { buffer: staging, size, staging: true, done: self.frame + 2 });
     }

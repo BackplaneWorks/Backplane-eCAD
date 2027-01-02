@@ -1022,6 +1022,10 @@ impl PlatformWindow for WaylandWindow {
         state.renderer.draw(scene);
     }
 
+    fn tile_queue(&self) -> Option<Arc<crate::retained_tile::TileQueue>> {
+        Some(self.borrow().renderer.tile_queue())
+    }
+
     fn completed_frame(&self) {
         let state = self.borrow();
         state.surface.commit();

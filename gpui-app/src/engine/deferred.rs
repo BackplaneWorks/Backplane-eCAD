@@ -6,6 +6,8 @@
 //! (`settle`), so nothing can come before a move that was made before it.
 use super::*;
 use crate::canvas::Ready;
+use crate::id_hash::IdSet;
+use crate::tracked::Tracked;
 use std::collections::VecDeque;
 use std::sync::mpsc;
 
@@ -26,7 +28,8 @@ struct Queue {
 }
 struct Outcome {
     done: Vec<(Edit, Result<Vec<u64>, String>)>,
-    read: Result<Reader, String>,
+    /// `None` when none of them was made: the document is as it was.
+    read: Option<Result<Reader, String>>,
     displaced: Vec<String>,
     kept: Vec<String>,
     ready: Option<Ready>,
@@ -36,8 +39,8 @@ pub(super) struct Pending {
     queue: Arc<Mutex<Queue>>,
     outcome: mpsc::Receiver<Outcome>,
     thread: std::thread::JoinHandle<()>,
-    /// The moves are of all there is on the board.
-    whole: bool,
+    /// What they move, when that is not all there is on the board.
+    part: Option<Tracked<IdSet>>,
 }
 impl Pending {
     fn wait(self) -> Option<Outcome> {
@@ -58,28 +61,34 @@ impl Document {
     }
     /// Whether those are of the whole board, which looks the same wherever it is.
     pub fn pending_whole(&self) -> bool {
-        self.pending.as_ref().is_some_and(|p| p.whole)
+        self.pending.as_ref().is_some_and(|p| p.part.is_none())
     }
     /// Whether `begin_deferred_move` can be asked to do this: nothing it is about is locked or gone.
     pub fn can_defer(&self, ids: &[u64]) -> bool {
         !steps::joining() && self.engine.movable(ids)
     }
     /// Has the person's move made on another thread. `shown` is the scene that the result is made ready for, `whole`
-    /// that all of it moves. Moves of the whole board can follow each other before the first is made. Gives the edit
+    /// that all of it moves. Moves of the same items can follow each other before the first is made. Gives the edit
     /// back when it has to be made otherwise, or when what is done is to be taken in first.
     pub(crate) fn begin_deferred_move(&mut self, edit: Edit, shown: &Scene, whole: bool, wake: impl Fn() + Send + 'static) -> Result<(), Edit> {
-        if !matches!(edit, Edit::Move { .. }) || self.landed.is_some() {
+        let Edit::Move { ids, .. } = &edit else { return Err(edit) };
+        if self.landed.is_some() {
             return Err(edit);
         }
         if let Some(pending) = &self.pending {
             let mut queue = pending.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if queue.closed || !whole || !pending.whole {
+            let same = match &pending.part {
+                None => whole,
+                Some(part) => !whole && part.len() == ids.len() && ids.iter().all(|id| part.contains(id)),
+            };
+            if queue.closed || !same {
                 return Err(edit);
             }
             queue.edits.push_back(edit);
             return Ok(());
         }
         let _span = crate::profiler::scope("engine", "twin");
+        let part: Option<Tracked<IdSet>> = (!whole).then(|| ids.iter().copied().collect());
         let queue = Arc::new(Mutex::new(Queue { edits: [edit.clone()].into(), closed: false }));
         let (send, outcome) = mpsc::channel();
         let twin = Document {
@@ -99,9 +108,9 @@ impl Document {
             #[cfg(test)]
             waits: 0,
         };
-        let (todo, shown, wake) = (queue.clone(), shown.clone(), Box::new(wake) as Wake);
+        let (todo, shown, moves, wake) = (queue.clone(), shown.clone(), part.clone(), Box::new(wake) as Wake);
         let work = move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| twin.make_moves(&todo, &shown, whole)));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| twin.make_moves(&todo, &shown, moves)));
             todo.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
             // Without one the document is read anew.
             if let Ok(outcome) = outcome {
@@ -112,13 +121,13 @@ impl Document {
         };
         match std::thread::Builder::new().name("moves".into()).spawn(work) {
             Ok(thread) => {
-                self.pending = Some(Pending { queue, outcome, thread, whole });
+                self.pending = Some(Pending { queue, outcome, thread, part });
                 Ok(())
             }
             Err(_) => Err(edit),
         }
     }
-    fn make_moves(mut self, queue: &Mutex<Queue>, shown: &Scene, whole: bool) -> Outcome {
+    fn make_moves(mut self, queue: &Mutex<Queue>, shown: &Scene, part: Option<Tracked<IdSet>>) -> Outcome {
         let before = self.engine.revision();
         let (mut done, mut gone) = (vec![], [0.; 2]);
         let mut failed = false;
@@ -132,7 +141,10 @@ impl Document {
                 let _turn = agents::background();
                 // One may just have had it, and the engine refuses an edit of what it is no more.
                 let made = self.turn().and_then(|_turn| self.apply(&edit));
-                failed = made.is_err();
+                if let Err(why) = &made {
+                    failed = true;
+                    log::warn!("A move was refused: {why}");
+                }
                 if let (Ok(_), Edit::Move { delta, .. }) = (&made, &edit) {
                     gone = [gone[0] + delta[0], gone[1] + delta[1]];
                 }
@@ -143,7 +155,11 @@ impl Document {
                 let _turn = agents::background();
                 (self.engine.scene().ok().filter(|_| changed), changed.then(|| self.engine.unrouted().ok()).flatten())
             };
-            let ready = next.map(|next| shown.ready(next, whole.then_some(gone)));
+            let there = next.is_some();
+            let ready = next.map(|next| match &part {
+                None => shown.ready(next, Some(gone)),
+                Some(part) => shown.ready_part(next, part.clone(), gone),
+            });
             let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
             if !queue.edits.is_empty() {
                 // Another was made meanwhile.
@@ -152,7 +168,10 @@ impl Document {
             queue.closed = true;
             drop(queue);
             let (displaced, kept) = (std::mem::take(&mut self.displaced), std::mem::take(&mut self.kept));
-            return Outcome { done, read: self.engine.read_since(before), displaced, kept, ready, unrouted };
+            // A twin that read nothing anew has no scene to give, and the document would be without one. Nor has one
+            // whose reading failed.
+            let read = changed.then(|| if there { self.engine.read_since(before) } else { Err("The board could not be read".into()) });
+            return Outcome { done, read, displaced, kept, ready, unrouted };
         }
     }
     /// The moves that were made, if they are. Never waits.
@@ -195,19 +214,20 @@ impl Document {
     fn take_in(&mut self, outcome: Option<Outcome>) {
         let mut landed = Landed { done: vec![], ready: None, unrouted: None };
         let was = self.engine.revision();
-        let mut read = Err("The move was not finished".to_string());
+        let mut read = Some(Err("The move was not finished".to_string()));
         if let Some(outcome) = outcome {
             self.displaced.extend(outcome.displaced);
             self.kept.extend(outcome.kept);
             (landed.done, landed.ready, landed.unrouted) = (outcome.done, outcome.ready, outcome.unrouted);
             read = outcome.read;
         } else {
-            landed.done.push((Edit::Move { ids: vec![], delta: [0.; 2] }, read.as_ref().map(|_| vec![]).map_err(Clone::clone)));
+            landed.done.push((Edit::Move { ids: vec![], delta: [0.; 2] }, Err("The move was not finished".into())));
         }
-        let installed = read.ok().and_then(|reader| self.engine.install(reader));
-        match installed {
-            Some((changes, unsaved)) => self.took(changes, unsaved),
-            None => {
+        match read.map(|read| read.ok().and_then(|reader| self.engine.install(reader))) {
+            // All were refused.
+            None => {}
+            Some(Some((changes, unsaved))) => self.took(changes, unsaved),
+            Some(None) => {
                 (landed.ready, landed.unrouted) = (None, None);
                 if let Err(e) = self.read_anew(was) {
                     log::error!("After a move: {e}");

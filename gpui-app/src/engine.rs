@@ -853,6 +853,7 @@ trait Session {
     fn with_number(&self, part: u64, number: &str) -> Result<Vec<u64>, String>;
     fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
+    fn has_uuid(&self, id: u64) -> bool;
     fn filed(&self, id: u64) -> Result<Filed, String>;
     fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
     fn special_clip(&mut self, clip: &str, how: References, no_nets: bool) -> Result<String, String>;
@@ -867,6 +868,8 @@ trait Session {
     fn owner(&self, id: u64) -> Result<u64, String>;
     fn reference_of(&mut self, id: u64) -> Result<Option<String>, String>;
     fn part_lines(&mut self, scene: &Scene) -> Result<Vec<PartLine>, String>;
+    /// Whether these are on the back, for those that are parts.
+    fn part_sides(&self, ids: &[u64]) -> HashMap<u64, Option<bool>>;
     fn word_of(&self, id: u64) -> Result<&'static str, String>;
     fn table_cells_for_uuids(&self, uuids: &std::collections::HashSet<String>) -> Vec<u64>;
     fn table_cell_grid_pos(&self, id: u64) -> Option<(u64, usize, usize)>;
@@ -1878,6 +1881,13 @@ impl Document {
     }
     pub fn uuid(&self, id: u64) -> Result<String, String> {
         self.engine.uuid(id)
+    }
+    /// Whether `uuid` has one, without writing it out.
+    pub fn has_uuid(&self, id: u64) -> bool {
+        self.engine.has_uuid(id)
+    }
+    pub fn part_sides(&self, ids: &[u64]) -> HashMap<u64, Option<bool>> {
+        self.engine.part_sides(ids)
     }
     /// The document for this thread alone, up to date with what agents did. Hold it for as long as
     /// the answer to one call matters to the next.

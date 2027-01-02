@@ -145,6 +145,7 @@ mod macos {
             "MonochromeSprite".into(),
             "PolychromeSprite".into(),
             "PathSprite".into(),
+            "TileSprite".into(),
             "SurfaceInputIndex".into(),
             "SurfaceBounds".into(),
             "TransformationMatrix".into(),
