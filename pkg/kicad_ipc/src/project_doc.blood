@@ -1272,6 +1272,15 @@ priv fn handle_get_embedded_files(mut s: Server, body: [u8]) -> Reply needs { st
     good("kiapi.common.types.EmbeddedFiles", move o)
 }
 
+/// Boards hold files since this format, and no KiCad opens an older one that does.
+priv const BOARD_FILES: i64 = 20240706
+
+priv fn holds_files(d: Open) -> bool { d.version <= 0 || d.version >= BOARD_FILES }
+
+priv fn no_files_here(d: Open) -> str {
+    "the board has format ${d.version}, which cannot hold files. KiCad would not open it any more. Save it in the format of KiCad 9 or newer first"
+}
+
 priv fn handle_add_embedded_files(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
     let idx = match pdoc_find_doc_idx(mut s, part(body, 1), true) {
         .Ok(i) => i,
@@ -1293,6 +1302,7 @@ priv fn handle_add_embedded_files(mut s: Server, body: [u8]) -> Reply needs { st
         }
         if !replaced { cur.push((f.0.clone(), f.1, f.2.clone(), f.3.clone())) }
     }
+    if !incoming.is_empty() && !holds_files(s.docs[idx]) { return refuse(BAD, no_files_here(s.docs[idx])) }
     let updated = pdoc_splice_top_section(rendered, "embedded_files", pdoc_render_embedded_files(cur))
     if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
     good("google.protobuf.Empty", std.bytes.Bytes.new())
@@ -1308,6 +1318,8 @@ priv fn handle_set_embedded_files(mut s: Server, body: [u8]) -> Reply needs { st
         .Err(r) => return r,
     }
     let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    // Files that an earlier version put into an older board can still be taken out.
+    if !incoming.is_empty() && !holds_files(s.docs[idx]) { return refuse(BAD, no_files_here(s.docs[idx])) }
     let updated = pdoc_splice_top_section(rendered, "embedded_files", pdoc_render_embedded_files(incoming))
     if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
     good("google.protobuf.Empty", std.bytes.Bytes.new())

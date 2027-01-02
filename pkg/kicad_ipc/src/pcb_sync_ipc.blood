@@ -263,6 +263,7 @@ pub fn embed_board_3d_models_ipc(mut d: Open, body: [u8]) -> Reply needs { std.s
         dry_run,
     }
     let res = pcbnew.pcb_sync.embed_board_3d_models(req)
+    if !dry_run && res.embedded_count > 0 && !holds_files(d) { return refuse(BAD, no_files_here(d)) }
     if !dry_run && res.embedded_count > 0 && !res.pcb.is_empty() {
         if replace_board_text(mut d, move res.pcb) is .Some(err) { return err }
     }
