@@ -372,7 +372,8 @@ pub fn c_save(doc: u64, path: [u8]) -> i32 {
     let (lease, s) = move held
     let code = {
         match text_of(s) {
-            .Some(t) => {
+            .Some(whole) => {
+                let t = kicad_ipc.without_table_ids(whole) ?? whole
                 let done = provide { std.sys.SystemFs } {
                     try {
                         std.sys.Fs.write_atomic(p, t)?

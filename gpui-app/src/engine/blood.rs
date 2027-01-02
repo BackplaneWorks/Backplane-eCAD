@@ -113,6 +113,8 @@ mod convert;
 mod mend;
 #[path = "late_places.rs"]
 mod late_places;
+#[path = "table_ids.rs"]
+pub(super) mod table_ids;
 #[path = "via_stacks.rs"]
 pub mod via_stacks;
 #[path = "stitching.rs"]
@@ -2327,6 +2329,9 @@ impl Session for Doc {
     }
     fn mend_lines(&mut self, actor: &str, path: &Path) -> R<bool> {
         Doc::mend_lines(self, actor, path)
+    }
+    fn mend_tables(&mut self, actor: &str, path: &Path) -> R<bool> {
+        Doc::mend_tables(self, actor, path)
     }
     fn board_version(&self) -> R<i64> {
         self.file_version()

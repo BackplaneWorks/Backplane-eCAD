@@ -514,6 +514,54 @@ priv fn with_ids(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
     (try o.to_str()).ok()
 }
 
+/// A board or a sheet as it is written to a file: without the ids of tables where its format has none. Boards have them since
+/// 20250907 and sheets since 20250425, and KiCad 9 opens no file with an older format and such an id. In memory every table keeps
+/// its own, as it goes by that. The editor leaves out the same, byte for byte. None when there is nothing to leave out.
+pub fn without_table_ids(text: str) -> Option<str> {
+    if !text.contains("(table") { return .None }
+    let nodes = kicad_sexpr.parse(text) catch { _ => return .None }
+    if nodes.len() < 2 { return .None }
+    let root = head(text, nodes, 0)
+    let since: i64 = if root == "kicad_pcb" { 20250907 } else if root == "kicad_sch" { 20250425 } else { 0 }
+    let version: i64 = 0
+    if kicad_sexpr.child(text, nodes, 0, "version") is .Some(v) { version = std.num.parse_i64(atom(text, nodes, v + 2)) ?? 0 }
+    if version < 1 || version >= since { return .None }
+    let tables: Vec<u64> = []
+    let i: u64 = 2
+    while i < nodes.len() {
+        let after = nodes[i].after
+        let h = head(text, nodes, i)
+        if h == "table" { tables.push(i) }
+        if h == "footprint" || h == "module" {
+            let j = i + 2
+            while j < after {
+                if head(text, nodes, j) == "table" { tables.push(j) }
+                j = nodes[j].after
+            }
+        }
+        i = after
+    }
+    let bytes = std.bytes.of_str(text)
+    let o = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for t in tables {
+        let j = t + 2
+        while j < nodes[t].after {
+            let w = head(text, nodes, j)
+            if w == "uuid" || w == "tstamp" {
+                let to = nodes[j].start
+                while to > done && (bytes[to - 1] == 32 || bytes[to - 1] == 9 || bytes[to - 1] == 10 || bytes[to - 1] == 13) { to -= 1 }
+                o.push_str(text[done..to])
+                done = nodes[j].end
+            }
+            j = nodes[j].after
+        }
+    }
+    if done == 0 { return .None }
+    o.push_str(text[done..text.len()])
+    (try o.to_str()).ok()
+}
+
 /// The board with the place of every footprint in front of its parts. KiCad moves and turns the pads, dimensions, barcodes and
 /// pictures that it has read before the place along with it, and our versions 18.3 to 18.7 wrote the place of footprints from a
 /// library last. None when all of them are right.
@@ -616,12 +664,17 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
         body = move whole
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
     }
+    // What versions up to 18.7 wrote wrongly is put right, and a save is not passed over then. Without the ids of tables it is
+    // written in any case.
+    let put_right = without_table_ids(body).is_some()
     if kind == DOC_PCB && with_places_first(body, nodes) is .Some(whole) {
         body = move whole
+        put_right = true
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
     }
     if kind == DOC_PCB && without_late_units(body, nodes) is .Some(whole) {
         body = move whole
+        put_right = true
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
     }
     if kind == DOC_PCB && with_ids(body, nodes) is .Some(whole) {
@@ -716,7 +769,7 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
     Open {
         may_have_drops, kind, path: path.clone(), project: stem(file), file, dir, id: fresh_id(), version, src: move src, saved: 0, synced: 0,
         stamp: mark, order: move order, known: move known, nets: move nets, net_seen: move seen, numbered: move numbered,
-        rules_base: Map.new(), meta: move meta, sheet, layers: move layers, frame: move measure, scene: [], scene_seq: 0, txs: [], grants: [], people: [], lost: [],
+        markers_dirty: put_right, rules_base: Map.new(), meta: move meta, sheet, layers: move layers, frame: move measure, scene: [], scene_seq: 0, txs: [], grants: [], people: [], lost: [],
     }
 }
 
@@ -741,6 +794,7 @@ priv fn save_text(mut d: Open) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks
     ensure_settled_nets(mut d)
     let out = kicad_doc.render(d.src) catch { kicad_sexpr.Bad { at } => fail Failed { why: "an edit left the document malformed at byte $at; nothing was saved" } }
     out = with_settled_nets(d, move out)
+    if without_table_ids(out) is .Some(filed) { out = move filed }
     (move out, "")
 }
 

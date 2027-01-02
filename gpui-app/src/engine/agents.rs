@@ -863,6 +863,8 @@ fn remember_api_saves(a: Api) {
         let Ok(bytes) = read(0, |p, n, r| unsafe {
             a.kb_doc_serialize(entry.doc, p, n, r)
         }) else { continue };
+        // As the server writes it.
+        let bytes = String::from_utf8(bytes).map_or_else(|e| e.into_bytes(), |text| super::table_ids::filed(text).into_bytes());
         if std::fs::read(&entry.path).is_ok_and(|disk| disk == bytes)
             && Stamp::of(&entry.path) == Some(stamp)
         {

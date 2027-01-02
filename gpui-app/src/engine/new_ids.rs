@@ -12,16 +12,16 @@ const SHEET: [&str; 21] = [
 ];
 
 /// A list: where it is, its first word, and how deep.
-struct List<'a> {
-    at: Range<usize>,
-    head: &'a str,
+pub(super) struct List<'a> {
+    pub(super) at: Range<usize>,
+    pub(super) head: &'a str,
     /// The number of the list it is in.
-    of: usize,
-    deep: usize,
+    pub(super) of: usize,
+    pub(super) deep: usize,
 }
 
 /// The lists down to the third level, and inside those only the first words. `None` when a bracket is missing.
-fn lists(text: &str) -> Option<Vec<List<'_>>> {
+pub(super) fn lists(text: &str) -> Option<Vec<List<'_>>> {
     let b = text.as_bytes();
     let (mut all, mut open): (Vec<List>, Vec<Option<usize>>) = (vec![], vec![]);
     let mut i = 0;
@@ -62,7 +62,7 @@ fn lists(text: &str) -> Option<Vec<List<'_>>> {
 }
 
 /// The value of an id list, `(uuid "...")` or `(tstamp ...)`.
-fn value<'a>(text: &'a str, l: &List) -> &'a str {
+pub(super) fn value<'a>(text: &'a str, l: &List) -> &'a str {
     let inner = &text[l.at.start + 1..l.at.end - 1];
     inner.trim_start().trim_start_matches(l.head).trim().trim_matches('"')
 }

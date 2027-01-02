@@ -64,3 +64,17 @@ test "units that a board's format does not know are taken out on opening" {
     let new = bad.replace("20241229", "20250909")
     assert without_late_units(new, kicad_sexpr.parse(new) ?? []).is_none()
 }
+
+test "a table has no id of its own in a file of KiCad 9" {
+    let table = "(table\n\t\t(column_count 1)\n\t\t(uuid \"t\")\n\t\t(cells (table_cell \"(table (uuid x))\" (uuid \"c\")))\n\t)"
+    let clean = table.replace("\n\t\t(uuid \"t\")", "")
+    for (root, old, new) in [("kicad_pcb", 20241229u64, 20250907u64), ("kicad_sch", 20250114, 20250425)] {
+        let bad = "($root (version $old) (uuid \"b\")\n\t$table\n\t$table\n)"
+        assert (without_table_ids(bad) ?? "") == "($root (version $old) (uuid \"b\")\n\t$clean\n\t$clean\n)"
+        assert without_table_ids("($root (version $old) (uuid \"b\") $clean)").is_none()
+        assert without_table_ids("($root (version $new) $table)").is_none()
+        assert without_table_ids("($root (version $old) (group \"g\" (uuid \"t\")))").is_none()
+    }
+    let part = "(kicad_pcb (version 20241229) (footprint \"L:A\" (uuid \"f\") $table))"
+    assert (without_table_ids(part) ?? "") == "(kicad_pcb (version 20241229) (footprint \"L:A\" (uuid \"f\") $clean))"
+}
