@@ -1527,7 +1527,7 @@ mod tests {
         use crate::engine::{Document, Edit};
         use std::fs;
         // A board of KiCad 9 with a table is written without the id that the table has here.
-        let filed = |doc: &mut Document| crate::engine::table_ids::filed(doc.text().unwrap());
+        let filed = |doc: &mut Document| crate::engine::older_words::filed(doc.text().unwrap()).unwrap().0;
         let tmp = tempfile::tempdir().unwrap();
         let source = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
         let path = tmp.path().join(source.file_name().unwrap());
