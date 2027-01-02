@@ -92,7 +92,7 @@ def run_hierarchy(server):
         try:
             exercise(client)
         finally:
-            client.send("kiapi.backplane.Shutdown")
+            client.send("kiapi.backplane.Shutdown", b"\x08\x01")
             assert proc.wait(20) == 0
         assert child.read_bytes() == original
         print("QPP: 12 sheets, 1888 symbols, 783 nets, four selectors and shared unsaved edit passed")

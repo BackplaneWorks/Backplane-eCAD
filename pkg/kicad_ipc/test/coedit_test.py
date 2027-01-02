@@ -52,7 +52,7 @@ def segment(like, n, y):
 
 def stop(p, c):
     try:
-        c.send("kiapi.backplane.Shutdown")
+        c.send("kiapi.backplane.Shutdown", b"\x08\x01")
     except (EOFError, OSError):
         pass
     ok("clean exit", p.wait(20) == 0, p.stderr.read())

@@ -32,7 +32,7 @@ def check(server, cli, board):
                 print(path.name, kind, len(files), "files matched")
             assert path.read_bytes() == Path(board).read_bytes()
         finally:
-            agent.send("kiapi.backplane.Shutdown")
+            agent.send("kiapi.backplane.Shutdown", b"\x08\x01")
             assert proc.wait(timeout=10) == 0
 
 

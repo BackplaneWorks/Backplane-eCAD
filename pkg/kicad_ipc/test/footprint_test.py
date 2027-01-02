@@ -83,7 +83,7 @@ def flip_on_server(argv, board, fp_id, direction):
             return one(saved, 2).decode()
         finally:
             try:
-                c.send("kiapi.backplane.Shutdown")
+                c.send("kiapi.backplane.Shutdown", b"\x08\x01")
             except Exception:
                 pass
             try:
@@ -183,7 +183,7 @@ def main(server, board):
             print(f"PASS footprint_test: {len(fps)} footprints, updated {fp_id} (+1mm,+2mm, locked, Value=BLOOD_UPDATED)")
         finally:
             try:
-                c.send("kiapi.backplane.Shutdown")
+                c.send("kiapi.backplane.Shutdown", b"\x08\x01")
             except Exception:
                 pass
             proc.wait(timeout=10)
@@ -216,7 +216,7 @@ def main(server, board):
                 print(f"PASS schematic_test: {len(all_items)} items ({len(lines)} wires) over live IPC")
             finally:
                 try:
-                    c.send("kiapi.backplane.Shutdown")
+                    c.send("kiapi.backplane.Shutdown", b"\x08\x01")
                 except Exception:
                     pass
                 proc.wait(timeout=10)

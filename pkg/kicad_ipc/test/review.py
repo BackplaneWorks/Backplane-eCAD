@@ -103,7 +103,7 @@ def run(server, board):
             assert path.read_bytes() == Path(board).read_bytes()
             print("Review focus delivery, isolation, stale revisions and unchanged documents passed")
         finally:
-            agent.send("kiapi.backplane.Shutdown")
+            agent.send("kiapi.backplane.Shutdown", b"\x08\x01")
             assert proc.wait(timeout=10) == 0
 
 

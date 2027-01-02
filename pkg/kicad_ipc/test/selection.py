@@ -39,7 +39,7 @@ class Running:
         return lambda name: Actor(self.socket, name)
 
     def __exit__(self, *_):
-        Actor(self.socket, "end").send("kiapi.backplane.Shutdown")
+        Actor(self.socket, "end").send("kiapi.backplane.Shutdown", b"\x08\x01")
         assert self.proc.wait(timeout=20) == 0
         self.dir.cleanup()
 

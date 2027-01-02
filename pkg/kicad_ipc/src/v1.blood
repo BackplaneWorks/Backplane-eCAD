@@ -225,6 +225,12 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         "kiapi.backplane.GetCapabilities" => return capabilities(s),
         "kiapi.backplane.DescribeApi" | "kiapi.backplane.SearchApi" | "kiapi.backplane.DescribeTypes" => return discover(mut s, c.kind, body),
         "kiapi.backplane.Shutdown" => {
+            // A hub stops the server that was used least to make room for another, and keeps one that refuses. What is edited and
+            // not written would be lost, and a save right after it would find nothing to write in the next server.
+            if uint(body, 1) == 0 {
+                let held = held_back(s)
+                if !held.is_empty() { return refuse(BUSY, "$held has changes that are not saved; nothing was stopped") }
+            }
             s.stop = true
             return good("kiapi.backplane.ShutdownResponse", std.bytes.Bytes.new())
         }
@@ -433,6 +439,12 @@ priv fn find_doc_spec(s: Server, spec: [u8]) -> Option<u64> {
         return .None
     }
     find_doc(s, kind, file)
+}
+
+/// The file of a document with edits that are not written, or that is being edited. A repair on opening is none: it comes again.
+priv fn held_back(s: Server) -> str {
+    for d in s.docs { if !d.txs.is_empty() || kicad_doc.sequence(d.src.doc) != d.saved { return d.file.clone() } }
+    ""
 }
 
 priv fn modified(d: Open) -> bool { d.markers_dirty || kicad_doc.sequence(d.src.doc) != d.saved }

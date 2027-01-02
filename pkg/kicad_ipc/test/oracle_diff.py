@@ -52,7 +52,7 @@ class Side:
 
     def close(self):
         try:
-            self.c.send("kiapi.backplane.Shutdown")
+            self.c.send("kiapi.backplane.Shutdown", b"\x08\x01")
         except (EOFError, OSError):
             pass
         assert self.p.wait(20) == 0, self.tag

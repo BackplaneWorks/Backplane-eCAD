@@ -97,7 +97,7 @@ def check(server, oracle, board, decline, selected, blood_cli, substitute):
                 assert client.ask("Export", format="gerbers", layers=["F.Cu"])["files"]
             print(board.name, len(files), "plots matched and job paths verified")
         finally:
-            client.send("kiapi.backplane.Shutdown")
+            client.send("kiapi.backplane.Shutdown", b"\x08\x01")
             assert proc.wait(timeout=10) == 0
             assert path.read_bytes() == board.read_bytes()
 
