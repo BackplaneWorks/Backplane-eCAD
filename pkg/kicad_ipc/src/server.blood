@@ -214,7 +214,8 @@ priv fn envelope(s: Server, r: Reply) -> std.bytes.Bytes {
     put_message(mut o, 1, head)
     let status = std.bytes.Bytes.new()
     put_uint(mut status, 1, r.code)
-    put_text(mut status, 2, r.words)
+    // A save that leaves something out says so beside AS_OK, as KiCad does when there was nothing to save.
+    put_text(mut status, 2, if r.code == OK && r.words.is_empty() { r.warning } else { r.words })
     put_message(mut o, 2, status)
     if !r.kind.is_empty() { put_any(mut o, 3, r.kind, r.body.view_of()) }
     o

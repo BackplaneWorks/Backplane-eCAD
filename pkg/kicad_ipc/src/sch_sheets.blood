@@ -202,6 +202,14 @@ pub fn resolve_target_doc(mut s: Server, root_idx: u64, doc_spec: [u8]) -> u64 n
     sheet_document(mut s, root_idx, target_path)?
 }
 
+/// The format of a new sheet: that of KiCad 9, or an older one when the sheet above it has that, as its KiCad opens no newer one.
+priv fn child_format(d: Open) -> u64 {
+    let text = kicad_doc.render(d.src) catch { _ => return 20250114 }
+    let nodes = kicad_sexpr.parse(text) catch { _ => return 20250114 }
+    let v = sheet_target(text, nodes)
+    if v == 0 { 20250114 } else { v }
+}
+
 /// Prepare empty screens only for explicit sheet creations. A dropped or
 /// rejected transaction never publishes these documents or writes a file.
 priv fn prepare_children(d: Open, root_path: str, edits: [kicad_doc.Edit], mut pending: Vec<Open>) needs { std.sys.Fs, std.sys.Random } fails { Failed } {
@@ -226,7 +234,7 @@ priv fn prepare_children(d: Open, root_path: str, edits: [kicad_doc.Edit], mut p
         if !target.ends_with(".kicad_sch") || !target.starts_with("$folder/") {
             fail Failed { why: "new Sheetfile must be a .kicad_sch below $folder" }
         }
-        let body = "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"${fresh_id()}\") (paper \"A4\") (lib_symbols))\n"
+        let body = "(kicad_sch (version ${child_format(d)}) (generator \"eeschema\") (uuid \"${fresh_id()}\") (paper \"A4\") (lib_symbols))\n"
         let child = open_text(DOC_SCH, target, (0, 0), move body)?
         child.saved = 18446744073709551615
         pending.push(move child)

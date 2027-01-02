@@ -529,7 +529,7 @@ test "discard_sheet drops orphaned shared sheet when B closes after A without qu
     }
 }
 
-priv fn child_creation(file: str, expected: str, staged: bool, shared: bool = false, no_project: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+priv fn child_creation(file: str, expected: str, staged: bool, shared: bool = false, no_project: bool = false, format: u64 = 20250114) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let dir = "/mem/create"
     let parent = "$dir/sub/child.kicad_sch"
     let top = "$dir/top.kicad_sch"
@@ -540,7 +540,7 @@ priv fn child_creation(file: str, expected: str, staged: bool, shared: bool = fa
     std.sys.Fs.make_dir_all("$dir/sub") catch { _ => assert false }
     if !no_project { std.sys.write_text("$dir/top.kicad_pro", r#"{"text_variables":{"BLOCKS":"../blocks"}}"#) catch { _ => assert false } }
     std.sys.write_text(top, root) catch { _ => assert false }
-    std.sys.write_text(parent, r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "33333333-3333-3333-3333-333333333333"))"#) catch { _ => assert false }
+    std.sys.write_text(parent, r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "33333333-3333-3333-3333-333333333333"))"#.replace("20250114", "$format")) catch { _ => assert false }
     let s = embedded("human")
     let rd = open_doc(DOC_SCH, top) catch { _ => { assert(false); return } }
     s.docs.push(move rd)
@@ -601,6 +601,7 @@ priv fn child_creation(file: str, expected: str, staged: bool, shared: bool = fa
         assert(s.docs[before].path == "$dir/blocks/top.kicad_sch")
     } else { assert(s.docs.len() == before + 1) }
     assert(s.docs[s.docs.len() - 1].path == "$dir/$expected")
+    assert((kicad_doc.render(s.docs[s.docs.len() - 1].src) ?? "").contains("(version ${if format < 20250114 { format } else { 20250114 }})"))
     assert(s.docs[s.docs.len() - 1].lazy_owners.contains(s.docs[owner].path))
 }
 
@@ -608,6 +609,11 @@ test "direct child creation uses root BLOCKS" { provide { std.sys.MemFs(), std.s
 test "direct child creation uses root PROJECTNAME" { provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } { child_creation(r"${PROJECTNAME}.kicad_sch", "sub/top.kicad_sch", false) } }
 test "committed child creation uses root BLOCKS" { provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } { child_creation(r"${BLOCKS}/new.kicad_sch", "blocks/new.kicad_sch", true) } }
 test "committed child creation uses root PROJECTNAME" { provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } { child_creation(r"${PROJECTNAME}.kicad_sch", "sub/top.kicad_sch", true) } }
+test "a new sheet has the older format of the one above it" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        for format in [20230121u64, 20231120, 20260306] { child_creation(r"${BLOCKS}/new.kicad_sch", "blocks/new.kicad_sch", false, false, false, format) }
+    }
+}
 test "a shared child uses the requested second project" { provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } { child_creation(r"${BLOCKS}/new.kicad_sch", "other_blocks/new.kicad_sch", false, true) } }
 test "a commit remembers the owner of each staged sheet" { provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } { child_creation(r"${BLOCKS}/new.kicad_sch", "other_blocks/new.kicad_sch", true, true) } }
 test "a variable without an owning project cannot create a sheet" { provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } { child_creation(r"${BLOCKS}/new.kicad_sch", "", false, false, true) } }
@@ -635,6 +641,9 @@ test "a blocked root leaves the changed child unsaved and warnings name each she
         s.docs[0] = open_doc(DOC_SCH, root)?
         let saved = save_schematic_target(mut s, 0, sw_test_project(DOC_SCH).view_of())
         assert saved.code == OK && saved.warning.contains(root) && saved.warning.contains(child)
+        // The client is told as well, beside AS_OK.
+        let status = envelope(s, saved)
+        assert uint(part(status.view_of(), 2), 1) == OK && text(part(status.view_of(), 2), 2) == saved.warning
         assert !modified(s.docs[0]) && !modified(s.docs[1])
     }
 }
