@@ -45,9 +45,7 @@ priv fn overlaps_any(groups: [Group], ids: Set<str>) -> bool {
 
 // Scan toward the top once. A group touching A and B extends the dependency
 // chain from A to later edits of B. Unrelated groups stay in place.
-priv fn replay(mut doc: Document, actor: str, forward: bool) -> Outcome {
-    let stack = if forward { doc.future.view_of() } else { doc.history.view_of() }
-    let .Some(first) = index(stack, actor) else { return outcome(doc, "EMPTY", 0) }
+priv fn chain(doc: Document, stack: [Group], first: u64) -> Vec<u64> {
     let selected: Vec<u64> = [first]
     if doc.coedit_undo && first+1 < stack.len() {
         let ids: Set<str> = Set.new()
@@ -59,6 +57,28 @@ priv fn replay(mut doc: Document, actor: str, forward: bool) -> Outcome {
             for e in stack[i].edits { let _ = ids.insert(e.id.clone()) }
         }
     }
+    selected
+}
+
+/// What `undo_actor` would take back with the actor's newest change, oldest first: later changes of others to the same
+/// items, and to items that those touch.
+pub fn undo_reach(doc: Document, actor: str) -> Vec<Summary> {
+    let out: Vec<Summary> = []
+    let .Some(first) = index(doc.history, actor) else { return out }
+    for i in chain(doc, doc.history, first) {
+        if i == first { continue }
+        let g = doc.history[i]
+        let ids: Vec<str> = []
+        for e in g.edits { ids.push(e.id.clone()) }
+        out.push(Summary { seq: g.seq, actor: g.actor.clone(), description: g.description.clone(), ids: move ids })
+    }
+    out
+}
+
+priv fn replay(mut doc: Document, actor: str, forward: bool) -> Outcome {
+    let stack = if forward { doc.future.view_of() } else { doc.history.view_of() }
+    let .Some(first) = index(stack, actor) else { return outcome(doc, "EMPTY", 0) }
+    let selected = chain(doc, stack, first)
 
     // Simulate the version chain newest first. Validate leases as the caller,
     // and check the final symbol graph before changing either stack or log.

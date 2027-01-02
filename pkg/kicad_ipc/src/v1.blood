@@ -398,7 +398,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             put_uint(mut o, 6, kicad_doc.pending_count(s.docs[i].src.doc))
             good("kiapi.backplane.coedit.GetHoldsResponse", move o)
         }
-        "kiapi.backplane.coedit.UndoAgentChange" => undo_change(mut s, i, uint(body, 2)),
+        "kiapi.backplane.coedit.UndoAgentChange" => undo_change(mut s, i, uint(body, 2), uint(body, 100) != 0, uints(body, 101)),
         _ => settings_reply(s.docs[i], c.kind, body),
     }
 }
@@ -476,7 +476,7 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 58] = [
+pub const CAPABILITIES: [str; 59] = [
     "api-server", "api-descriptor", "api-introspection", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
     "api-field-fixes", "api-handler-order", "task-gate-reads", "drc-zone-guard", "export-v10", "global-tables-seeded",
     "symbol-from-libid", "schematic-sheets", "schematic-sheets-live", "schematic-instance-refs", "save-one-sheet", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
@@ -484,7 +484,7 @@ pub const CAPABILITIES: [str; 58] = [
     "routing-plan", "plan-keys", "plan-view-api", "replicate-layout",
     "footprint-library", "library-authoring", "library-copy-symbols", "library-save-board-footprint", "library-save-board-drawings", "library-save-definition", "footprint-place-from-library", "footprint-update-from-library", "sch-workflow", "pcb-sync-3d",
     "board-structure", "rigid-flex", "assembly", "multiboard", "openems",
-    "v2-drc", "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export", "v2-selection",
+    "v2-drc", "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export", "v2-selection", "undo-agent-only-this",
 ]
 
 priv const SOLVER_CAPS: [str; 4] = ["sim-safe-deck", "sim-run", "sim-run-points-cap", "sim-thin-minmax"]
@@ -1756,10 +1756,28 @@ priv fn notices_for(mut s: Server, c: Call, body: [u8]) -> Reply {
     good("kiapi.backplane.coedit.GetNoticesResponse", move o)
 }
 
+/// The open documents that one commit of `actor` in `i` may have changed: `i`, and the sheets whose newest change of
+/// the actor has the same commit tag.
+priv fn commit_docs(s: Server, i: u64, actor: str, tag: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = [i]
+    if s.docs[i].kind != DOC_SCH || tag.is_empty() { return out }
+    for k in hierarchy_doc_indices(s, i) {
+        if k == i { continue }
+        if newest_actor_desc(s.docs[k].src.doc, actor, false) is .Some(other) {
+            if commit_tag(other) == tag { out.push(k) }
+        }
+    }
+    out
+}
+
 /// Undo one agent's change by its journal number. An actor's changes come
-/// back newest first, so an older one waits for those after it.
-priv fn undo_change(mut s: Server, i: u64, seq: u64) -> Reply needs { std.sys.Fs } {
+/// back newest first, so an older one waits for those after it. Later changes
+/// of others to the same items go along and are listed in the reply. With
+/// `only_this` nothing is undone unless all of those are among `and_these`, which the
+/// person saw: one that came since is not taken back unasked.
+priv fn undo_change(mut s: Server, i: u64, seq: u64, only_this: bool, and_these: [u64]) -> Reply needs { std.sys.Fs } {
     let o = std.bytes.Bytes.new()
+    for k in 0..s.docs.len() { journal(mut s, k) }
     let first = s.total - s.journal.len()
     let problem = ""
     let want_path = normalize_path(s.docs[i].path)
@@ -1776,25 +1794,41 @@ priv fn undo_change(mut s: Server, i: u64, seq: u64) -> Reply needs { std.sys.Fs
         if actor.is_empty() { problem = "change $seq is the person's own" }
         else if newest != at { problem = "$actor made later changes, or this one is already undone" }
         else {
-            let tag = commit_tag(newest_desc)
-            let r = kicad_doc.undo_actor(mut s.docs[i].src.doc, actor)
-            if r.status != "OK" { problem = why(r) }
-            else if s.docs[i].kind == DOC_SCH && !tag.is_empty() {
-                let scope = hierarchy_doc_indices(s, i)
-                for k in scope {
-                    if k == i { continue }
-                    if newest_actor_desc(s.docs[k].src.doc, actor, false) is .Some(d2) {
-                        if commit_tag(d2) == tag {
-                            let _ = kicad_doc.undo_actor(mut s.docs[k].src.doc, actor)
-                        }
+            let scope = commit_docs(s, i, actor, commit_tag(newest_desc))
+            let also = std.bytes.Bytes.new()
+            let unseen: u64 = 0
+            for k in scope {
+                let path = normalize_path(s.docs[k].path)
+                for g in kicad_doc.undo_reach(s.docs[k].src.doc, actor) {
+                    let number: u64 = 0
+                    for n in 0..s.journal.len() {
+                        if s.journal[n].seq == g.seq && s.journal[n].kind == s.docs[k].kind && s.journal[n].path == path { number = first + n + 1 }
                     }
+                    if number == 0 || !and_these.any({ x => x == number }) { unseen += 1 }
+                    let row = std.bytes.Bytes.new()
+                    put_uint(mut row, 1, number)
+                    put_text(mut row, 2, g.actor)
+                    put_text(mut row, 3, g.description)
+                    put_message(mut also, 100, row)
                 }
+            }
+            if only_this && unseen > 0 {
+                problem = "others changed the same items since; undoing this takes back their changes too"
+                o.push_bytes(also.view_of())
+            } else {
+                for k in scope {
+                    let r = kicad_doc.undo_actor(mut s.docs[k].src.doc, actor)
+                    if k == i && r.status != "OK" { problem = why(r); break }
+                }
+                if problem.is_empty() { o.push_bytes(also.view_of()) }
             }
         }
     }
-    put_bool(mut o, 1, problem.is_empty())
-    put_text(mut o, 2, problem)
-    good("kiapi.backplane.coedit.UndoAgentChangeResponse", move o)
+    let out = std.bytes.Bytes.new()
+    put_bool(mut out, 1, problem.is_empty())
+    put_text(mut out, 2, problem)
+    out.push_bytes(o.view_of())
+    good("kiapi.backplane.coedit.UndoAgentChangeResponse", move out)
 }
 
 test "GetItems and GetItemsById spread touching copper nets as a read overlay preserving staged edits" {
@@ -2031,12 +2065,12 @@ test "GetChanges path filter and UndoAgentChange isolate concurrent open PCBs" {
         assert only_b.code == OK && every(only_b.body.view_of(), 1).len() == 1
         assert uint(part(only_b.body.view_of(), 1), 1) == 2
         // UndoAgentChange on board_b with board_a's journal seq=1 must be refused and leave board_b untouched.
-        let wrong = undo_change(mut s, 1, 1)
+        let wrong = undo_change(mut s, 1, 1, false, [])
         assert wrong.code == OK && uint(wrong.body.view_of(), 1) == 0
         assert text(wrong.body.view_of(), 2).contains("no change 1 in this document")
         assert (kicad_doc.render(s.docs[1].src)?).contains("(end 25 0)")
         // UndoAgentChange on board_a with seq=1 succeeds and leaves board_b untouched.
-        let right = undo_change(mut s, 0, 1)
+        let right = undo_change(mut s, 0, 1, false, [])
         assert right.code == OK && uint(right.body.view_of(), 1) == 1
         assert (kicad_doc.render(s.docs[0].src)?).contains("(end 10 0)")
         assert (kicad_doc.render(s.docs[1].src)?).contains("(end 25 0)")

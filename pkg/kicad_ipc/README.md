@@ -23,6 +23,11 @@ cannot claim to be someone else. Claims, holds and undo in v1 and v2 share one d
 by side. `AtomicCommit` is refused whole when it touches an item the person holds. `UpdateItems` and `DeleteItems`
 wait instead (`ISC_DEFERRED`, `IDS_DEFERRED`), with the outcome in `GetNotices`.
 
+`UndoAgentChange` also takes back what others, the person too, changed on the same items since. The reply lists those
+changes in `also`. With `only_this` they are refused instead, except the ones named in `and_these`: show the list, and
+send back the numbers that the person agreed to. A change that came meanwhile is then refused and listed. Capability
+`undo-agent-only-this`; an older server ignores both fields.
+
 ## Open sheets
 
 The sheets of a design can be open at once, each file as one document however often the design uses it. Checks,

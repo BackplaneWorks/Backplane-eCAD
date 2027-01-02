@@ -1,0 +1,74 @@
+namespace kicad_ipc
+
+priv fn undo_track(end: str, net: str, n: str) -> str {
+    "(segment (start 0 0) (end $end 0) (width 0.25) (layer \"F.Cu\") (net $net) (uuid \"e0000000-0000-4000-8000-00000000000$n\"))"
+}
+
+priv fn undo_ask(mut s: Server, seq: u64, also: [u64]) -> (bool, str, Vec<(u64, str, str)>) needs { std.sys.Fs } {
+    let r = undo_change(mut s, 0, seq, true, also)
+    let b = r.body.view_of()
+    let rows: Vec<(u64, str, str)> = []
+    for f in every(b, 100) {
+        let row = b[f.from..f.to]
+        rows.push((uint(row, 1), text(row, 2), text(row, 3)))
+    }
+    (uint(b, 1) != 0, text(b, 2), move rows)
+}
+
+test "undoing an agent's change takes back only what the person agreed to" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let one = "e0000000-0000-4000-8000-000000000001"
+        let two = "e0000000-0000-4000-8000-000000000002"
+        std.sys.Fs.write("/b.kicad_pcb", std.bytes.of_str("(kicad_pcb (version 20240108) (generator \"pcbnew\") (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal)) (net 0 \"\") ${undo_track("10", "0", "1")} ${undo_track("20", "0", "2")})"))?
+        let s = server("")
+        let req = std.bytes.Bytes.new()
+        put_uint(mut req, 1, DOC_PCB)
+        put_text(mut req, 2, "/b.kicad_pcb")
+        assert open_document(mut s, req.view_of()).code == OK
+        kicad_doc.set_coedit_undo(mut s.docs[0].src.doc, true)
+        let bot = Call { kind: "kiapi.common.commands.UpdateItems", client: "bot-client", actor: "bot", arrived: 0, now: 1 }
+        let person = Call { kind: "kiapi.common.commands.UpdateItems", client: "gui", actor: "", arrived: 0, now: 1 }
+        assert apply_edits(mut s.docs[0], bot, "longer", [edit(s.docs[0], one, .Some(undo_track("11", "0", "1")))]).is_none()
+        // Nobody else touched that track: nothing to ask. Done and undone, it can be done again.
+        assert apply_edits(mut s.docs[0], person, "elsewhere", [edit(s.docs[0], two, .Some(undo_track("21", "0", "2")))]).is_none()
+        let (done, _, none) = undo_ask(mut s, 1, [])
+        assert done && none.is_empty()
+        let now = kicad_doc.render(s.docs[0].src)?
+        assert now.contains("(end 10 0)") && now.contains("(end 21 0)")
+
+        // Now the person's own change is on top of the agent's.
+        assert apply_edits(mut s.docs[0], bot, "longer", [edit(s.docs[0], one, .Some(undo_track("12", "0", "1")))]).is_none()
+        assert apply_edits(mut s.docs[0], person, "mine", [edit(s.docs[0], one, .Some(undo_track("13", "0", "1")))]).is_none()
+        for k in 0..1 { journal(mut s, k) }
+        let bots = s.total - 1
+        let (first, why, saw) = undo_ask(mut s, bots, [])
+        assert !first && !why.is_empty() && saw.len() == 1 && saw[0] == (bots + 1, "", "mine")
+        assert (kicad_doc.render(s.docs[0].src)?).contains("(end 13 0)")
+        // While the person reads the question, another agent changes the track too: it is asked again, with both.
+        let other = Call { kind: "kiapi.common.commands.UpdateItems", client: "x", actor: "other", arrived: 0, now: 1 }
+        assert apply_edits(mut s.docs[0], other, "later", [edit(s.docs[0], one, .Some(undo_track("14", "0", "1")))]).is_none()
+        let (second, _, both) = undo_ask(mut s, bots, [bots + 1])
+        assert !second && both.len() == 2 && both[1] == (bots + 2, "other", "later")
+        assert (kicad_doc.render(s.docs[0].src)?).contains("(end 14 0)")
+        // A change elsewhere does not spoil the answer.
+        assert apply_edits(mut s.docs[0], person, "elsewhere", [edit(s.docs[0], two, .Some(undo_track("22", "0", "2")))]).is_none()
+        let (third, _, went) = undo_ask(mut s, bots, [bots + 1, bots + 2])
+        assert third && went.len() == 2
+        let after = kicad_doc.render(s.docs[0].src)?
+        assert after.contains("(end 10 0)") && after.contains("(end 22 0)")
+
+        // A newer change of the same agent stands before the named one, whatever was agreed to.
+        assert apply_edits(mut s.docs[0], bot, "a", [edit(s.docs[0], one, .Some(undo_track("15", "0", "1")))]).is_none()
+        journal(mut s, 0)
+        let old = s.total
+        assert apply_edits(mut s.docs[0], bot, "b", [edit(s.docs[0], one, .Some(undo_track("16", "0", "1")))]).is_none()
+        let (fourth, later, _) = undo_ask(mut s, old, [old + 1])
+        assert !fourth && later.contains("later changes")
+        assert (kicad_doc.render(s.docs[0].src)?).contains("(end 16 0)")
+        // Without the field all goes as before, and the reply says what went along.
+        assert apply_edits(mut s.docs[0], person, "mine", [edit(s.docs[0], one, .Some(undo_track("17", "0", "1")))]).is_none()
+        let plain = undo_change(mut s, 0, old + 1, false, [])
+        assert uint(plain.body.view_of(), 1) == 1 && every(plain.body.view_of(), 100).len() == 1
+        assert (kicad_doc.render(s.docs[0].src)?).contains("(end 15 0)")
+    }
+}

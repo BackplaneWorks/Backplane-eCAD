@@ -1864,9 +1864,16 @@ M SetAgentActivityResponse
 M UndoAgentChange
 1 document m:kiapi.common.types.DocumentSpecifier
 2 seq uint64
+100 only_this bool
+101 and_these uint64 *
+M UndoneAlongside
+1 seq uint64
+2 actor string
+3 description string
 M UndoAgentChangeResponse
 1 undone bool
 2 error string
+100 also m:kiapi.backplane.coedit.UndoneAlongside *
 F backplane/footprint_library.proto kiapi.backplane
 D common/types/base_types.proto
 M SaveFootprintToLibrary

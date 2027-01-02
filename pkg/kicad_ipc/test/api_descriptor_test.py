@@ -1,5 +1,5 @@
-"""The server's own API descriptor: complete for what it serves, the same as
-KiCad's where both describe a type, and enough for a client without api.desc.
+"""The server's own API descriptor: complete for what it serves, with all that
+KiCad's has of a type that both describe, and enough for a client without api.desc.
 
   api_descriptor_test.py SERVER BOARD.kicad_pcb   the board is copied, never written"""
 import json, os, shutil, subprocess, sys, tempfile
@@ -46,8 +46,10 @@ def main(server, board):
     data = subprocess.check_output([server, "--api-descriptor"], env=env)
     mine, files, imports = types(data)
     theirs, _, _ = types(Path(DESC).read_bytes())
-    wrong = [n for n in mine if mine[n] != theirs.get(n)]
-    assert not wrong, (len(wrong), wrong[0], mine[wrong[0]], theirs.get(wrong[0]))
+    # This engine has more types and fields. What KiCad has of a shared type is there, and the same.
+    wrong = [n for n in mine if n in theirs and (mine[n][:2] != theirs[n][:2] or not theirs[n][2] <= mine[n][2])]
+    assert not wrong, (len(wrong), wrong[0], mine[wrong[0]], theirs[wrong[0]])
+    own = sum(1 for n in mine if mine[n] != theirs.get(n))
     for name, (kind, _, rows) in mine.items():
         for row in rows if kind == "message" else ():
             if row[3] in SCALAR_KINDS:
@@ -100,7 +102,7 @@ def main(server, board):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
-    print(f"ok: {len(mine)} types in {len(data)} bytes, as KiCad has them, and every one of {len(named)} commands described")
+    print(f"ok: {len(mine)} types in {len(data)} bytes, {own} of them with additions to KiCad's, and every one of {len(named)} commands described")
 
 
 if __name__ == "__main__":
