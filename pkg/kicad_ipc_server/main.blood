@@ -263,6 +263,9 @@ priv fn retry(mut s: kicad_ipc.Server, mut runner: Simulations, mut c: Conn) -> 
     serve(mut s, mut runner, mut c)
 }
 
+/// How long a server that was asked to stop stays quiet, with everything saved, before it does, in milliseconds.
+priv const LEAVE: u64 = 1000
+
 priv struct Loop { conns: Map<i32, Conn> }
 
 priv fn drop_client(mut l: Loop, mut p: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
@@ -518,6 +521,8 @@ priv fn run_winpipe(mut s: kicad_ipc.Server, o: Options) needs { std.sys.Host, W
             if kicad_ipc.held_back(s).is_empty() { break }
             last = after
         }
+        // A hub that was refused does not ask again when the edits are saved: it would keep the place taken until the idle limit.
+        if o.idle > 0 && s.leaving && waiting.is_empty() && after >= last + LEAVE && kicad_ipc.held_back(s).is_empty() { break }
         if o.parent > 0 && after >= checked + 1000 {
             checked = after
             if !alive(o.parent) { break }
@@ -587,6 +592,7 @@ priv fn run(o: Options) needs { std.os.Libc, std.sys.Host, WinPipe, std.tasks.Ta
         let due = now + if runner.busy() { 10 } else { 3600000 }
         for c in l.conns.values_view() { if !c.parked.is_empty() { due = std.num.min(due, c.again) } }
         if o.idle > 0 { due = std.num.min(due, last + o.idle) }
+        if o.idle > 0 && s.leaving && kicad_ipc.held_back(s).is_empty() { due = std.num.min(due, last + LEAVE) }
         if o.parent > 0 { due = std.num.min(due, checked + 1000) }
         let pause = if due > now { (due - now) * 1000000 } else { 0 }
         ready.clear()
@@ -624,6 +630,8 @@ priv fn run(o: Options) needs { std.os.Libc, std.sys.Host, WinPipe, std.tasks.Ta
             if kicad_ipc.held_back(s).is_empty() { break }
             last = after
         }
+        // A hub that was refused does not ask again when the edits are saved: it would keep the place taken until the idle limit.
+        if o.idle > 0 && s.leaving && waiting.is_empty() && after >= last + LEAVE && kicad_ipc.held_back(s).is_empty() { break }
         if o.parent > 0 && after >= checked + 1000 {
             checked = after
             if !alive(o.parent) { break }

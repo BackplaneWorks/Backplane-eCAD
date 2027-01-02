@@ -117,10 +117,12 @@ pub struct Server {
     pub cpu_cores: i64 = 1
     /// Set by Shutdown.
     pub stop: bool
+    /// It was asked to stop and refused, for edits not saved: it leaves by itself once they are.
+    pub leaving: bool
 }
 
 pub fn server(human: str) -> Server needs { std.sys.Random } {
-    Server { schema: [], token: fresh_id(), human: human.clone(), docs: [], journal: [], total: 0, activity: [], jobs: 0, stop: false }
+    Server { schema: [], token: fresh_id(), human: human.clone(), docs: [], journal: [], total: 0, activity: [], jobs: 0, stop: false, leaving: false }
 }
 
 priv fn fresh_id() -> str needs { std.sys.Random } {

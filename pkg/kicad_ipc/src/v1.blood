@@ -229,7 +229,10 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             // not written would be lost, and a save right after it would find nothing to write in the next server.
             if uint(body, 1) == 0 {
                 let held = held_back(s)
-                if !held.is_empty() { return refuse(BUSY, "$held has changes that are not saved; nothing was stopped") }
+                if !held.is_empty() {
+                    s.leaving = true
+                    return refuse(BUSY, "$held has changes that are not saved; nothing was stopped")
+                }
             }
             s.stop = true
             return good("kiapi.backplane.ShutdownResponse", std.bytes.Bytes.new())

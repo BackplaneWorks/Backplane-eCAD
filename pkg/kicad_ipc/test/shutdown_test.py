@@ -1,15 +1,18 @@
 """A server with edits that are not saved refuses to stop and does not stop by itself, and stops once they are or when it is told to.
 
 usage: python3 shutdown_test.py SERVER_BINARY"""
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from kipc import Client, ld, one, varint
 
 C, B = "kiapi.common.commands.", "kiapi.backplane.Shutdown"
+LINE = "11111111-1111-4111-8111-111111111111"
 BOARD = '(kicad_pcb (version 20241229) (generator "pcbnew") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user)) (gr_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer "F.SilkS") (uuid "11111111-1111-4111-8111-111111111111")))'
 
 
@@ -63,4 +66,69 @@ with tempfile.TemporaryDirectory() as d:
         assert spent < 1, f"{spent} s of processor time while waiting"
     assert c.send(C + "SaveDocument", doc)[0] == "AS_OK" and "gr_line" not in open(path).read()
     assert p.wait(10) is not None
+    # One that refused leaves by itself soon after the save, not only at the idle limit: a hub does not ask again.
+    p, c, doc, path = start("e", "--idle-exit", "600")
+    edit(c, doc)
+    time.sleep(2.5)
+    assert p.poll() is None, "left with edits that are not saved"
+    assert c.send(C + "SaveDocument", doc)[0] == "AS_OK" and "gr_line" not in open(path).read()
+    assert p.wait(5) == 0
+    # One that was never asked stays.
+    p, c, doc, path = start("f", "--idle-exit", "600")
+    time.sleep(2.5)
+    assert p.poll() is None, "left without being asked"
+    assert c.send(B)[0] == "AS_OK" and p.wait(10) is not None
+    # A commit that is open, with no edit in it yet, is not ended by a quiet second; it leaves once the commit is dropped.
+    p, c, doc, path = start("g", "--idle-exit", "600")
+    r = c.send(C + "BeginCommit", ld(1, doc))
+    assert r[0] == "AS_OK" and c.send(B)[0] == "AS_BUSY"
+    time.sleep(2.5)
+    assert p.poll() is None, "left with a commit open"
+    assert c.send(C + "EndCommit", ld(1, one(r[3], 1)) + num(2, 2) + ld(4, doc))[0] == "AS_OK"
+    assert p.wait(5) == 0
+    # Nor is an edit that waits for what the person holds, which the file does not have either.
+    p, c, doc, path = start("h", "--idle-exit", "600", "--human-client", "human")
+    human = Client(f"{d}/h", "human")
+
+    def holds(*ids):
+        r = human.send("kiapi.backplane.v2.SetHolds", ld(1, json.dumps({"uuids": ids})))
+        assert r[0] == "AS_OK", r
+
+    holds(LINE)
+    r = c.send(C + "DeleteItems", ld(1, ld(1, num(1, 3))) + ld(2, ld(1, LINE)))
+    assert r[0] == "AS_OK" and one(one(r[3], 3), 2) == 100, r
+    assert c.send(C + "SaveDocument", doc)[0] == "AS_OK"
+    r = c.send(B)
+    assert r[0] == "AS_BUSY", r
+    time.sleep(2.5)
+    assert p.poll() is None, "left with an edit that waits"
+    holds()
+    assert c.send(C + "SaveDocument", doc)[0] == "AS_OK" and "gr_line" not in open(path).read()
+    assert p.wait(5) == 0
+
+    # A request at the moment it leaves is answered, or the connection ends and the file is as it was: never an answer without the save.
+    def late(k):
+        p, c, doc, path = start(f"late{k}", "--idle-exit", "600")
+        r = c.send(C + "BeginCommit", ld(1, doc))
+        assert c.send(B)[0] == "AS_BUSY"
+        assert c.send(C + "EndCommit", ld(1, one(r[3], 1)) + num(2, 2) + ld(4, doc))[0] == "AS_OK"
+        time.sleep(0.99 + k * 0.0005)
+        try:
+            r = c.send(C + "BeginCommit", ld(1, doc))
+            assert r[0] == "AS_OK", r
+            assert c.send(C + "DeleteItems", ld(1, doc) + ld(2, ld(1, LINE)))[0] == "AS_OK"
+            assert c.send(C + "EndCommit", ld(1, one(r[3], 1)) + num(2, 1) + ld(4, doc))[0] == "AS_OK"
+            time.sleep(0.3)
+            r = c.send(C + "SaveDocument", doc)
+            assert r[0] == "AS_OK", r
+            done = True
+        except (EOFError, OSError):
+            done = False
+        assert ("gr_line" not in open(path).read()) == done, f"late request {k}: answered {done}, and the file says otherwise"
+        assert p.wait(5) == 0
+        return done
+
+    with ThreadPoolExecutor(8) as pool:
+        answered = list(pool.map(late, range(48)))
+    print(f"at the moment it leaves: {sum(answered)} answered and saved, {answered.count(False)} refused with the file unchanged")
 print("shutdown: refused with a commit open and with edits that are not saved; done after a save, when told to, and without edits")
