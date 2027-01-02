@@ -4,6 +4,8 @@ use crate::engine::Document;
 #[test]
 fn a_late_place_is_found() {
     assert_eq!(heads(r#"(footprint "a (b)" (layer "F.Cu") (property "x\")" "(pad" (at 1 2)) (pad "1" (at 0 0)) ( at 5 6))"#), ["layer", "property", "pad", "at"]);
+    // As some versions of KiCad 9 wrote it, with a bracket missing.
+    assert_eq!(heads(r#"(footprint "L" (at 1 2) (pad "1" (teardrops (curved_edges no)filter_ratio 0.9) (enabled yes)) (net 1)) (pad "2"))"#), ["at", "pad", "pad"]);
     for (part, late) in [
         (r#"(footprint "L" (at 1 2) (pad "1" (at 0 0)))"#, false),
         (r#"(footprint "L" (property "R" "1" (at 0 0)) (fp_line (start 0 0)) (at 1 2) (pad "1" (at 0 0)))"#, false),
@@ -89,5 +91,30 @@ fn footprints_of_an_earlier_version_are_put_right_when_opened() {
         let mut doc = Document::open(&file).unwrap();
         assert!(!doc.dirty() && doc.take_notice().is_none() && doc.text().unwrap() == text);
     }
+    // A scaled one is none of those, and is not touched beside one that is put right.
+    let wrong = board(20261031, true, false, r#"(net "GND")"#);
+    let from = wrong.find("(footprint").unwrap();
+    let end = wrong.rfind(')').unwrap();
+    let scaled = wrong[from..end].trim_end().replace("11111111", "22222222").replace(r#""R1""#, r#""R2""#).replace("(at 50 60 90)", "(transform (translate 80 60) (rotate 90) (scale 2 2))");
+    for beside in [false, true] {
+        let text = if beside { format!("{}{scaled}\n)\n", &wrong[..end]) } else { format!("{}{scaled}\n)\n", &wrong[..from]) };
+        fs::write(&file, &text).unwrap();
+        let mut doc = Document::open(&file).unwrap();
+        let notice = doc.take_notice().unwrap();
+        assert!(notice.contains("parts of R2 wrongly"), "{notice}");
+        assert_eq!((doc.dirty(), notice.contains("They are put right")), (beside, beside));
+        let now = doc.text().unwrap();
+        assert!(now.contains(&scaled), "{now}");
+        assert_eq!(now == text, !beside);
+    }
+    // With pads alone it was scaled after an earlier version placed it, and its place belongs in front of them.
+    let (a, b) = (scaled.find("(dimension").unwrap(), scaled.find("(pad \"1\"").unwrap());
+    let plain = format!("{}{}", &scaled[..a], &scaled[b..]);
+    fs::write(&file, format!("{}{plain}\n)\n", &wrong[..from])).unwrap();
+    let mut doc = Document::open(&file).unwrap();
+    let notice = doc.take_notice().unwrap();
+    assert!(doc.dirty() && notice.contains("They are put right") && !notice.contains("not put right"), "{notice}");
+    let now = doc.text().unwrap();
+    assert!(now.find("(scale 2 2)").unwrap() < now.find("(pad ").unwrap() && now.contains("(at -1 0.5 120)"), "{now}");
     fs::remove_file(&file).unwrap();
 }

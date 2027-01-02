@@ -1,6 +1,7 @@
 //! Ids for items that have none. Scripts write such files, and an item is edited by its id. KiCad
 //! gives them ids when it reads the file and keeps them with the next save. Here an id comes from what
 //! the item says, so a file read twice gets the same ones.
+use crate::editors::sexpr::bare_ratio;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -44,6 +45,7 @@ fn lists(text: &str) -> Option<Vec<List<'_>>> {
                     open.push(None);
                 }
             }
+            b'f' if open.last().copied().flatten().is_some_and(|n| bare_ratio(b, i, all[n].head)) => open.push(None),
             b')' => {
                 if let Some(n) = open.pop()? {
                     all[n].at.end = i + 1;
@@ -171,6 +173,15 @@ mod tests {
         assert_eq!(back, text.replace(" (uuid \"11111111-1111-4111-8111-111111111111\")", ""));
     }
 
+    #[test]
+    fn a_missing_bracket_moves_no_id() {
+        let drops = "(teardrops (curved_edges no)filter_ratio 0.9) (enabled yes))";
+        let board = format!("(kicad_pcb (version 20241229) (via (at 0 0) {drops} (net 1) (uuid \"a\")) (via (at 1 0) {drops} (net 1)))");
+        let new = filled(&board).unwrap();
+        assert_eq!(count(&new, "(uuid"), 2, "{new}");
+        assert!(new.starts_with(&board[..board.len() - 2]) && new.contains(&format!("{drops} (net 1) (uuid \"")), "{new}");
+        assert!(filled(&new).is_none());
+    }
     #[test]
     fn old_boards_and_sheets_use_their_own_words() {
         let old = filled("(kicad_pcb (version 20221018) (via (at 0 0)) (module \"m\" (property \"a\" \"b\" (at 0 0)) (fp_line (start 0 0))))").unwrap();

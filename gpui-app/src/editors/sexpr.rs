@@ -26,6 +26,13 @@ impl std::error::Error for ParseError {}
 /// Nested deeper than any KiCad file; stops a hostile file from overflowing the stack when the tree is dropped.
 const MAX_DEPTH: usize = 256;
 
+/// Whether a list starts here without its bracket. Some versions of KiCad 9 wrote `(curved_edges no)filter_ratio 0.9)` into
+/// teardrops, and all of them read it. `list` is the name of the list around it.
+pub fn bare_ratio(text: &[u8], i: usize, list: &str) -> bool {
+    const WORD: &[u8] = b"filter_ratio";
+    list == "teardrops" && i > 0 && text[i - 1] == b')' && text[i..].starts_with(WORD) && text.get(i + WORD.len()).is_some_and(u8::is_ascii_whitespace)
+}
+
 pub fn parse(src: &str) -> Result<Sexpr, ParseError> {
     let b = src.as_bytes();
     let fail = |offset, message| Err(ParseError { offset, message });
@@ -83,6 +90,9 @@ pub fn parse(src: &str) -> Result<Sexpr, ParseError> {
             }
             _ => {
                 let start = i;
+                if c == b'f' && open.last().is_some_and(|list| matches!(list.first(), Some(Sexpr::Atom(k)) if bare_ratio(b, i, k))) {
+                    open.push(Vec::new());
+                }
                 while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'(' | b')' | b'"') {
                     i += 1;
                 }
@@ -376,6 +386,16 @@ fn prettify(src: &str) -> String {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_teardrop_ratio_without_its_bracket_is_a_list() {
+        let via = parse("(via (teardrops (curved_edges no)filter_ratio 0.9)\n(enabled yes)) (uuid \"a\"))").unwrap();
+        assert_eq!(via.compact(), "(via (teardrops (curved_edges no) (filter_ratio 0.9) (enabled yes)) (uuid \"a\"))");
+        // Anywhere else it is a word.
+        for other in ["(custom (x) filter_ratio 1)", "(teardrops filter_ratio 1)"] {
+            assert_eq!(parse(other).unwrap().compact(), other);
+        }
+    }
 
     #[test]
     fn atoms_keep_their_spelling_and_text_unescapes() {

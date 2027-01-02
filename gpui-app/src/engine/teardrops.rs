@@ -404,7 +404,8 @@ impl Doc {
 }
 /// The lists in the one list that a file is.
 pub(super) fn children(text: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let (mut at, mut depth, mut start) = (0, 0, 0);
+    // Where each open list starts.
+    let (mut at, mut open) = (0, vec![]);
     std::iter::from_fn(move || {
         while let Some(&c) = text.get(at) {
             at += 1;
@@ -415,16 +416,13 @@ pub(super) fn children(text: &[u8]) -> impl Iterator<Item = &[u8]> {
                         break;
                     }
                 },
-                b'(' => {
-                    depth += 1;
-                    if depth == 2 {
-                        start = at - 1;
-                    }
-                }
+                b'(' => open.push(at - 1),
+                // Its end counts as well.
+                b'f' if sexpr::bare_ratio(text, at - 1, "teardrops") && open.last().is_some_and(|&from: &usize| named(&text[from + 1..], b"teardrops")) => open.push(at - 1),
                 b')' => {
-                    depth -= 1;
-                    if depth == 1 {
-                        return Some(&text[start..at]);
+                    let start = open.pop();
+                    if open.len() == 1 {
+                        return start.map(|start| &text[start..at]);
                     }
                 }
                 _ => {}
@@ -432,6 +430,10 @@ pub(super) fn children(text: &[u8]) -> impl Iterator<Item = &[u8]> {
         }
         None
     })
+}
+/// Whether a list starts with this name.
+fn named(inner: &[u8], name: &[u8]) -> bool {
+    inner.trim_ascii_start().strip_prefix(name).is_some_and(|rest| rest.first().is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b'"')))
 }
 fn is_drop(n: &Sexpr) -> bool {
     n.key() == "zone" && n.get("attr").is_some_and(|a| a.get("teardrop").is_some())

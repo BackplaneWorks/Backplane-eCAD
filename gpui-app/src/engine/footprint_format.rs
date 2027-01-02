@@ -281,14 +281,16 @@ pub(super) fn lighten(n: &mut Sexpr, to: i64) {
     n.items_mut().retain(|c| c.key() != "attr" || c.items().len() > 1);
 }
 
+/// The first of these names, in order, and how many more there are.
+pub(super) fn named(mut all: Vec<String>) -> String {
+    all.sort_by_key(|n| crate::editors::library::natural(n));
+    let more = all.len().saturating_sub(8);
+    all.truncate(8);
+    if more > 0 { format!("{} and {more} more", all.join(", ")) } else { all.join(", ") }
+}
+
 /// What to tell about a repaired board: parts whose zones and points may be elsewhere, and parts that stayed as they were.
 pub(super) fn to_look_at(doubtful: Vec<String>, left: Vec<String>) -> Option<String> {
-    let named = |mut all: Vec<String>| {
-        all.sort_by_key(|n| crate::editors::library::natural(n));
-        let more = all.len().saturating_sub(8);
-        all.truncate(8);
-        if more > 0 { format!("{} and {more} more", all.join(", ")) } else { all.join(", ") }
-    };
     let mut told = vec![];
     if !doubtful.is_empty() {
         told.push(format!("Check the keepout areas, zones and points of {}: they can be in the wrong place. Update these footprints from the library to put them right", named(doubtful)));

@@ -9,7 +9,7 @@ const UNITS_SINCE: i64 = 20250909;
 /// The names of the lists in a footprint, in their order.
 fn heads(part: &str) -> Vec<&str> {
     let text = part.as_bytes();
-    let (mut all, mut depth, mut i) = (vec![], 0, 0);
+    let (mut all, mut open, mut i) = (vec![], vec![], 0);
     while i < text.len() {
         match text[i] {
             b'"' => {
@@ -19,13 +19,17 @@ fn heads(part: &str) -> Vec<&str> {
                 }
             }
             b'(' => {
-                depth += 1;
-                if depth == 2 {
-                    let rest = part[i + 1..].trim_start();
-                    all.push(&rest[..rest.find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"')).unwrap_or(rest.len())]);
+                let rest = part[i + 1..].trim_start();
+                let head = &rest[..rest.find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"')).unwrap_or(rest.len())];
+                if open.len() == 1 {
+                    all.push(head);
                 }
+                open.push(head);
             }
-            b')' => depth -= 1,
+            b'f' if open.last().is_some_and(|list| sexpr::bare_ratio(text, i, list)) => open.push("filter_ratio"),
+            b')' => {
+                open.pop();
+            }
             _ => {}
         }
         i += 1;
@@ -48,37 +52,60 @@ impl Doc {
             return Ok(None);
         }
         let version = self.file_version()?;
-        let (mut late, mut units, mut board) = (false, false, format!("(kicad_pcb (version {version})"));
+        let (mut asked, mut board) = (vec![], format!("(kicad_pcb (version {version})"));
         for t in self.items.iter().filter(|t| t.kind == KB_ITEM_FOOTPRINT) {
             let part = self.source(*t)?;
             let heads = heads(&part);
             let (turned, listed) = (placed_late(&heads), (1..UNITS_SINCE).contains(&version) && heads.contains(&"units"));
             if turned || listed {
-                (late, units) = (late | turned, units | listed);
                 board.push('\n');
                 board.push_str(&part);
+                asked.push((part, turned, listed));
             }
         }
-        if !late && !units {
+        if asked.is_empty() {
             return Ok(None);
         }
-        let reply = dispatch("board.put_right", &json!({ "board": board + "\n)" }))?;
+        board.push_str("\n)");
+        let reply = dispatch("board.put_right", &json!({ "board": board }))?;
         if let Some(why) = reply["error"].as_str() {
             return Err(why.into());
         }
         let right = reply["board"].as_str().ok_or("Invalid Blood reply")?;
-        if right.is_empty() {
-            return Ok(None);
+        let right = sexpr::parse(if right.is_empty() { &board } else { right }).map_err(|e| e.to_string())?;
+        if right.all("footprint").count() != asked.len() {
+            return Err("Invalid Blood reply".into());
         }
-        let put: Vec<_> = sexpr::parse(right).map_err(|e| e.to_string())?.all("footprint").cloned().collect();
+        // One that is left as it is, as it is scaled and has drawings, is not written.
+        let (mut late, mut units, mut put, mut left) = (false, false, vec![], vec![]);
+        for (now, (part, turned, listed)) in right.all("footprint").zip(asked) {
+            let text = now.compact();
+            let stays = turned && placed_late(&heads(&text));
+            if stays {
+                left.push(update_pcb::property(now, "Reference").map(|f| f.arg(1)).filter(|n| !n.is_empty()).unwrap_or_else(|| now.arg(0)));
+            }
+            if text != sexpr::parse(&part).map_err(|e| e.to_string())?.compact() {
+                (late, units) = (late | (turned && !stays), units | listed);
+                put.push(now.clone());
+            }
+        }
         // What is written gets the numbers of its nets along with it.
         let nets = (1..super::fill::NAMED_NETS_SINCE).contains(&version) && put.iter().any(net_numbers::any_named);
-        self.commit_batch(actor, "Footprints put right", Batch { put, ..Default::default() })?;
-        let told = [
-            late.then_some("An earlier version wrote footprints of this board so that KiCad turns or moves parts of them wrongly. They are put right"),
-            units.then_some("KiCad 9 and older could not open this board, as its footprints had lists of units. They are taken out"),
-        ];
-        Ok(Some((told.into_iter().flatten().collect::<Vec<_>>().join(". ") + ". Save the board to keep that", nets)))
+        let mut told = vec![];
+        if late {
+            told.push("An earlier version wrote footprints of this board so that KiCad turns or moves parts of them wrongly. They are put right".to_owned());
+        }
+        if units {
+            told.push("KiCad 9 and older could not open this board, as its footprints had lists of units. They are taken out".into());
+        }
+        if !put.is_empty() {
+            self.commit_batch(actor, "Footprints put right", Batch { put, ..Default::default() })?;
+            told.push("Save the board to keep that".into());
+        }
+        if !left.is_empty() {
+            told.push(format!("KiCad can turn or move parts of {} wrongly. These footprints are scaled and were not put right. Place them anew", footprint_format::named(left)));
+        }
+        Ok((!told.is_empty()).then(|| (told.join(". "), nets)))
     }
 }
 
