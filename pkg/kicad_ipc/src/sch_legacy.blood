@@ -1,0 +1,146 @@
+namespace kicad_ipc
+
+/// Only the released file formats. Development formats in between have their own rules.
+priv fn sheet_target(text: str, nodes: [kicad_sexpr.Node]) -> u64 {
+    if nodes.is_empty() || head(text, nodes, 0) != "kicad_sch" { return 0 }
+    let .Some(k) = kicad_sexpr.child(text, nodes, 0, "version") else { return 0 }
+    if k + 2 >= nodes[k].after { return 0 }
+    let v = std.num.parse_u64(atom(text, nodes, k + 2)) ?? 0
+    if v is 20230121 | 20231120 | 20250114 { v } else { 0 }
+}
+
+/// Replace only the newer words, leaving all other bytes, UUIDs, numbers and quoting alone.
+priv struct SheetWords {
+    version: u64
+    from: u64 = 0
+    out: std.bytes.Bytes
+    lost: Vec<str> = []
+}
+
+priv fn SheetWords.change(mut w: SheetWords, text: str, first: u64, last: u64, by: str) {
+    w.out.push_str(text[w.from..first])
+    w.out.push_str(by)
+    w.from = last
+}
+
+priv fn SheetWords.lose(mut w: SheetWords, mark: str) {
+    if !w.lost.contains(mark) { w.lost.push(mark.clone()) }
+}
+
+/// KiCad 7 uses bare flags for font and pin styles. KiCad 8 has boolean font styles,
+/// and KiCad 9 also accepts boolean pin styles. The table's cells have their own ids.
+priv fn SheetWords.visit(mut w: SheetWords, text: str, nodes: [kicad_sexpr.Node], at: u64) {
+    let h = head(text, nodes, at)
+    if h is "data" | "embedded_files" | "pts" | "instances" | "sheet_instances" | "symbol_instances" { return }
+    let old = w.version <= 20231120
+    let seven = w.version == 20230121
+    let field = h == "property"
+    let effects = h is "text" | "text_box" | "label" | "global_label" | "hierarchical_label" | "directive_label" | "netclass_flag" | "table_cell"
+    let move_hide = effects || (old && field)
+    let hide = move_hide && kicad_sexpr.child(text, nodes, at, "hide") is .Some(k) && k + 2 < nodes[k].after && atom(text, nodes, k + 2) == "yes"
+    let i = at + 2
+    while i < nodes[at].after {
+        let j = i
+        i = nodes[j].after
+        if !nodes[j].list { continue }
+        let name = head(text, nodes, j)
+        let first = nodes[j].start
+        let last = nodes[j].end
+        let val = if j + 2 < i && !nodes[j + 2].list { atom(text, nodes, j + 2) } else { "" }
+        let by = ""
+        if name == "in_pos_files" && (h is "symbol" | "sheet" | "rule_area") {
+            if val == "no" { w.lose("position file exclusions") }
+        } else if (h == "rule_area" || (h == "sheet" && old)) && (name is "in_bom" | "on_board" | "dnp" | "exclude_from_sim") {
+            if (name == "dnp" || name == "exclude_from_sim") == (val == "yes") { w.lose("sheet or rule area exclusions") }
+        } else if name == "exclude_from_sim" && (seven || !(h is "symbol" | "text" | "text_box" | "label" | "global_label" | "hierarchical_label" | "directive_label" | "netclass_flag" | "table_cell" | "sheet")) {
+            if val == "yes" { w.lose("simulation exclusions") }
+        } else if h == "symbol" && (name is "duplicate_pin_numbers_are_jumpers" | "jumper_pin_groups") {
+            if val == "yes" || name == "jumper_pin_groups" { w.lose("jumper pin groups") }
+        } else if h == "symbol" && name == "body_style" {
+            if val == "2" { by = "(convert 2)" } else if val != "1" { w.lose("custom body styles") }
+        } else if h == "symbol" && name == "power" && !val.is_empty() {
+            if val == "local" { w.lose("local power scope") }
+            by = "(power)"
+        } else if h == "symbol" && old && name == "pin_numbers" && kicad_sexpr.child(text, nodes, j, "hide") is .Some(n) {
+            if n + 2 >= nodes[n].after || atom(text, nodes, n + 2) != "no" { by = "(pin_numbers hide)" }
+        } else if old && name == "embedded_fonts" {
+            if val == "yes" { w.lose("embedded fonts") }
+        } else if (seven && name == "fields_autoplaced" || seven && field && (name is "show_name" | "do_not_autoplace")) && !val.is_empty() {
+            if val == "yes" { by = "($name)" }
+        } else if (old && (h is "pin_names" | "pin") && name == "hide") ||
+                  (seven && ((h == "font" && (name is "italic" | "bold")) || (h == "effects" && name == "hide"))) {
+            if val != "no" { by = name.clone() }
+        } else if move_hide && name == "hide" {
+            // The visibility goes in effects below, even if that list came first.
+        } else if old && h == "text_box" && name == "margins" {
+            // The reader uses its own margins.
+        } else if name is "locked" | "passthrough" | "pin_map_override" | "pin_maps" | "associated_footprints" | "symbol_override" | "number_display" | "stack_icon_on_name" | "opacity" | "custom_property" {
+            if val == "yes" { w.lose(name) }
+        } else {
+            w.visit(text, nodes, j)
+            if hide && name == "effects" && kicad_sexpr.child(text, nodes, j, "hide") is .None {
+                w.change(text, last - 1, last - 1, if seven { " hide" } else { " (hide yes)" })
+            }
+            continue
+        }
+        w.change(text, first, last, by)
+    }
+}
+
+priv fn sheet_words(text: str, nodes: [kicad_sexpr.Node]) -> SheetWords {
+    let w = SheetWords { version: sheet_target(text, nodes), out: std.bytes.Bytes.new() }
+    if w.version != 0 { w.visit(text, nodes, 0) }
+    move w
+}
+
+pub fn older_sheet(text: str) -> Option<str> {
+    let nodes = (try kicad_sexpr.parse(text)).ok()?
+    let w = sheet_words(text, nodes)
+    if w.from == 0 { return .None }
+    w.out.push_str(text[w.from..text.len()])
+    (try w.out.to_str()).ok()
+}
+
+pub fn lost_in_older_sheet(text: str) -> str {
+    let nodes = kicad_sexpr.parse(text) catch { _ => return "" }
+    let w = sheet_words(text, nodes)
+    if w.lost.is_empty() { return "" }
+    let names = ""
+    for mark in w.lost { if !names.is_empty() { names.push(", ") }; names.push(mark) }
+    "This schematic format cannot store $names. Check these settings before using the saved file."
+}
+
+test "placed symbols keep the sheet format and a repaired sheet stays put" {
+    for version in [20230121u64, 20231120, 20250114, 20260101] {
+        let sheet = "(kicad_sch (version $version) (lib_symbols (symbol \"L:R\" (pin_numbers (hide yes)) (in_pos_files yes) (duplicate_pin_numbers_are_jumpers no) (property \"Value\" \"R\" (hide yes) (effects (font (size 1 1)))))) (symbol (lib_id \"L:R\") (body_style 2) (in_pos_files yes)) (text \"in_pos_files\"))"
+        let fixed = older_sheet(sheet)
+        if version == 20260101 { assert fixed is .None; continue }
+        let .Some(text) = fixed else { assert false; return }
+        assert text.ends_with("(text \"in_pos_files\"))")
+        assert !text.contains("(in_pos_files") && !text.contains("duplicate_pin_numbers_are_jumpers")
+        assert text.contains("(convert 2)")
+        assert text.contains("(pin_numbers hide)") == (version < 20250114)
+        assert older_sheet(text) is .None
+    }
+}
+
+test "sheet words use the root version and leave older sheets byte for byte alone" {
+    let clean = r#"(kicad_sch (version  20230121)
+ (text "(version 20250114) (exclude_from_sim no)" (effects (font (size 1 1) bold) hide))
+ (lib_symbols (symbol "R" (pin_numbers hide) (pin_names (offset 0) hide)))
+ (symbol (dnp yes) (on_board no) (in_bom no) (fields_autoplaced)))"#
+    assert older_sheet(clean).is_none()
+    let sheet = r#"(kicad_sch (version  20230121)
+ (text "T" (exclude_from_sim no) (effects (font (size 1 1) (bold yes))))
+ (sheet (in_pos_files no) (pin "A" input (at 1 2 0)))
+ (image (at 5 5) (locked no) (data "abc"))
+ (text_box "Box" (margins 0 0 0 0) (exclude_from_sim yes))
+ (label "A" (fields_autoplaced yes) (effects (font (size 1 1))))
+ (rectangle (start 0 0) (end 1 1) (locked yes)))"#
+    let fixed = older_sheet(sheet) ?? ""
+    assert fixed.contains("(fields_autoplaced)") && fixed.contains("(font (size 1 1) bold)")
+    assert !fixed.contains("exclude_from_sim") && !fixed.contains("(locked") && !fixed.contains("margins")
+    assert lost_in_older_sheet(sheet).contains("position file") && lost_in_older_sheet(sheet).contains("simulation")
+    assert older_sheet(fixed).is_none()
+    assert older_sheet(sheet.replace("20230121", "20231010")).is_none()
+}
