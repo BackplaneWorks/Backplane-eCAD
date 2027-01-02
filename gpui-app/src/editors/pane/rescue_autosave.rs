@@ -226,8 +226,11 @@ fn in_history(document: &Path, project: &Project, settings: &Settings) -> Result
             _ => true,
         };
         let disk = std::fs::read(&file).ok();
-        let stands = asked.is_some_and(|at| !versions[..=at].iter().any(|v| ends(v.id)));
-        let (mut refused, mut found, mut settled, mut end) = (false, None, false, versions.len());
+        // The question is about the files that have a tag of it. Any other may have been written after it was kept, before anybody asked.
+        let answered = versions.iter().position(|v| ends(v.id) || v.title == DECLINED || v.title.starts_with(RESTORED)).unwrap_or(versions.len());
+        let own = put_by.iter().filter(|p| p.1 == name).filter_map(|p| versions[..answered].iter().position(|v| v.id == p.0.id)).collect::<Vec<_>>();
+        let stands = !own.is_empty();
+        let (mut refused, mut found, mut settled) = (false, None, false);
         let mut saved = None;
         for (i, v) in versions.iter().enumerate() {
             // KiCad says that all is saved without having asked.
@@ -237,7 +240,7 @@ fn in_history(document: &Path, project: &Project, settings: &Settings) -> Result
                 found = found.filter(|f: &(Vec<u8>, _, _, _, _)| disk.as_ref() != Some(&f.0));
                 refused = true;
             } else if ends(v.id) || all_saved || v.title.starts_with(RESTORED) {
-                (saved, end) = (history.file(v.id, &name)?, i);
+                saved = history.file(v.id, &name)?;
                 break;
             } else if !settled {
                 let text = history.file(v.id, &name)?;
@@ -253,8 +256,8 @@ fn in_history(document: &Path, project: &Project, settings: &Settings) -> Result
             }
         }
         if stands && found.as_ref().is_none_or(|f| disk.as_ref() == Some(&f.0) || versions[f.4].title.starts_with(WRITTEN)) {
-            for (v, _) in put_by.iter().filter(|p| p.1 == name) {
-                let Some(i) = versions[..end].iter().position(|o| o.id == v.id) else { continue };
+            for i in own {
+                let v = &versions[i];
                 if let Some(text) = history.file(v.id, &name)?.filter(|t| disk.as_ref() != Some(t)) {
                     found = Some((text, i, false, v.at, i));
                     break;
@@ -939,15 +942,17 @@ mod tests {
             let asked = m.rescue();
             assert!(!asked.declined && asked.documents().count() == 2, "{i}");
         }
-        // As KiCad trims: a version with a tag goes below the others, by the name of the tag.
+        // As KiCad trims: a version with a tag goes below the others, by the name of the tag. Every tag goes with its version.
         let repo = git2::Repository::open(m.pcb.with_file_name(".history")).unwrap();
         let (kept, saved) = (m.history().unanswered().unwrap(), m.history().last_save("pcb").unwrap());
         let mut parent: Option<git2::Oid> = None;
-        for (id, tags) in [(kept, vec!["Save_unanswered_restore"]), (saved, vec!["Save_pcb_1", "Last_Save_pcb"])] {
+        for (id, added) in [(kept, None), (saved, Some("refs/tags/Save_pcb_1"))] {
             let old = repo.find_commit(id).unwrap();
             let before = parent.map(|p| repo.find_commit(p).unwrap());
             let new = repo.commit(None, &old.author(), &old.committer(), old.message().unwrap(), &old.tree().unwrap(), &before.iter().collect::<Vec<_>>()).unwrap();
-            tags.iter().for_each(|t| drop(repo.reference(&format!("refs/tags/{t}"), new, true, "").unwrap()));
+            let tags = repo.references_glob("refs/tags/*").unwrap().flatten().filter(|t| t.target() == Some(id)).map(|t| t.name().unwrap().to_owned()).collect::<Vec<_>>();
+            assert!(tags.len() >= if added.is_none() { 3 } else { 1 }, "{tags:?}");
+            tags.iter().map(String::as_str).chain(added).for_each(|t| drop(repo.reference(t, new, true, "").unwrap()));
             parent = Some(new);
         }
         let head = repo.find_reference("HEAD").unwrap().resolve().unwrap().name().unwrap().to_owned();
@@ -1061,6 +1066,46 @@ mod tests {
             given_up(&[m.sch.clone()], &m.settings);
             assert!(m.found().rescue.is_none());
         }
+    }
+    /// The board was kept, and then written without an editor. A question about a sheet comes up later: it is not about that board.
+    #[test]
+    fn a_question_about_one_file_offers_no_older_version_of_another() {
+        let m = Made::new(false);
+        m.keep(&m.pcb, board("kept"));
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(&m.pcb, board("newer")).unwrap();
+        assert!(m.found().rescue.is_none());
+        std::thread::sleep(Duration::from_millis(1100));
+        m.keep(&m.sch, sheet("lost"));
+        for _ in 0..3 {
+            let rescue = m.rescue();
+            assert_eq!(rescue.names(), "a.kicad_sch");
+            rescue.stand(&m.settings);
+        }
+        take_back(&m.rescue(), &[], &m.settings).unwrap();
+        assert_eq!((read(&m.pcb), read(&m.sch)), (board("newer"), sheet("lost")));
+        assert!(m.found().rescue.is_none());
+    }
+    /// An editor that asks nobody keeps more while the question is open. At the next look that is part of it.
+    #[test]
+    fn what_is_kept_while_a_question_is_open_joins_it() {
+        let m = Made::new(false);
+        m.keep(&m.sch, sheet("lost"));
+        m.rescue().stand(&m.settings);
+        std::thread::sleep(Duration::from_millis(1100));
+        m.keep(&m.pcb, board("lost"));
+        let both = m.rescue();
+        assert_eq!(both.names(), "a.kicad_pcb and 1 other file");
+        both.stand(&m.settings);
+        std::thread::sleep(Duration::from_millis(1100));
+        for file in [&m.pcb, &m.sch] {
+            std::fs::write(file, if *file == m.pcb { board("elsewhere") } else { sheet("elsewhere") }).unwrap();
+        }
+        let both = m.rescue();
+        assert!(!both.declined);
+        take_back(&both, &[], &m.settings).unwrap();
+        assert_eq!((read(&m.pcb), read(&m.sch)), (board("lost"), sheet("lost")));
+        assert!(m.found().rescue.is_none());
     }
     /// KiCad 17.6 opens a project that an agent wrote while nobody had answered: it asks nothing, and calls all saved.
     #[test]
