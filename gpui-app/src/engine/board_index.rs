@@ -122,9 +122,9 @@ impl Doc {
         }
         let mut texts = open(&self.fans.3.texts);
         if (texts.h, texts.rev) != (self.h, self.rev) {
-            let changed = if texts.h == self.h && texts.rev < self.rev { self.changed_since(texts.rev) } else { None };
-            match changed {
-                Some(ids) => ids.iter().for_each(|id| _ = texts.known.remove(id)),
+            let changed = if texts.h == self.h && texts.rev < self.rev { self.delta_since(texts.rev) } else { None };
+            match changed.filter(|d| d.plain()) {
+                Some(d) => d.touched().for_each(|id| _ = texts.known.remove(&id)),
                 None => texts.known.clear(),
             }
             (texts.h, texts.rev) = (self.h, self.rev);
@@ -136,23 +136,6 @@ impl Doc {
         texts.known.insert(id, new.clone());
         Ok(new)
     }
-    /// What changed after a revision, if the engine can name it all.
-    fn changed_since(&self, rev: u64) -> Option<Vec<Uuid>> {
-        let list: Value = json_result(|p, n, r| unsafe { api().kb_changes(self.h, rev, 4096, p, n, r) }).ok()?;
-        let rows = list["changes"].as_array()?;
-        if list["lost"] != false || rows.last()?["revision"] != list["revision"] || list["revision"].as_u64()? < self.rev {
-            return None;
-        }
-        let mut out = vec![];
-        for id in rows.iter().flat_map(|c| ["created", "modified", "deleted"].map(|k| &c[k])) {
-            for id in id.as_array()? {
-                out.push(uuid_words(id.as_str()?)?);
-            }
-        }
-        // A section of the file is version 8 and may be about anything.
-        out.iter().all(|id| id.0 >> 12 & 15 != 8 && id.0 != 0).then_some(out)
-    }
-
     /// The items that have one of these ids, footprints with their parts. In order.
     pub(in super::super) fn of_ids<'a>(&self, ids: impl IntoIterator<Item = &'a u64>) -> R<Vec<u32>> {
         let board = self.looked_up()?;

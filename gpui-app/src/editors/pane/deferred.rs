@@ -110,6 +110,7 @@ impl KicadBloodPane {
         }
         let _span = crate::profiler::scope("edit", "defer_move");
         self.land_moves(false);
+        self.follow_board();
         let ring = self.moves_made.0.clone();
         let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) else { return false };
         let (path, revision) = (sheet.doc.path(), sheet.doc.revision());
@@ -158,11 +159,6 @@ impl KicadBloodPane {
         if let Some((from, steps)) = sheet.moved_since.take() {
             self.outline_stands(from, steps, &[]);
         }
-        let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) else { return };
-        // None of them made a constraint or a grid.
-        let (path, revision) = (sheet.doc.path(), sheet.doc.revision());
-        self.constraint_cache.keep_empty(path, revision);
-        self.sub_grid_cache.keep_empty(path, revision);
         self.stale_3d = true;
         self.say(said);
     }

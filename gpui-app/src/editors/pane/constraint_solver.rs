@@ -13,8 +13,10 @@ use super::geometric_constraints::{
 use crate::canvas::{Item, Shape, XY};
 use crate::editors::library::uuid;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
+use crate::engine::Delta;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Per-revision cache of board geometric constraints so hover/redraw and edit hooks do zero work
 /// (no `doc.text()` and no `sexpr::parse`) on boards without constraints or unchanged revisions.
@@ -26,11 +28,13 @@ pub(in crate::editors::pane) struct ConstraintBoardCache {
 }
 
 impl ConstraintBoardCache {
-    /// Advance the cached revision without re-serializing the board when it already had no
-    /// constraints and the committed edit cannot create one (e.g. Move/Drag/Rotate/Flip/Delete).
-    pub(in crate::editors::pane) fn keep_empty(&mut self, path: &Path, rev: u64) {
-        if !self.has_constraints && self.key.as_ref().is_some_and(|(p, _)| p == path) {
-            self.key = Some((path.to_path_buf(), rev));
+    /// Goes on to this revision of a board without constraints if none was made since.
+    pub(in crate::editors::pane) fn follow(&mut self, path: &Path, rev: u64, since: impl FnOnce(u64) -> Option<Arc<Delta>>) {
+        if let Some((known, at)) = &mut self.key
+            && known == path && *at != rev && !self.has_constraints
+            && since(*at).is_some_and(|d| d.to == rev && !d.made("constraint"))
+        {
+            *at = rev;
         }
     }
 

@@ -4479,27 +4479,6 @@ impl KicadBloodPane {
                 }
             }
             if done {
-                let pure_geom = edits.iter().all(|e| {
-                    matches!(
-                        e,
-                        Edit::Move { .. }
-                            | Edit::MovePad { .. }
-                            | Edit::Drag { .. }
-                            | Edit::DragFree { .. }
-                            | Edit::DragTrack { .. }
-                            | Edit::Rotate { .. }
-                            | Edit::Flip { .. }
-                            | Edit::Mirrored { .. }
-                            | Edit::MirroredAbout { .. }
-                            | Edit::Delete { .. }
-                    )
-                });
-                if pure_geom && let Ok(sheet) = pane.sheet() {
-                    let p = sheet.doc.path().to_owned();
-                    let r = sheet.doc.revision();
-                    pane.sub_grid_cache.keep_empty(&p, r);
-                    pane.constraint_cache.keep_empty(&p, r);
-                }
                 if let Ok(from) = from && pane.mode() == EditorMode::Pcb && edits.iter().all(keeps_outline) {
                     let sides: Vec<u64> = edits.iter().filter(|e| !matches!(e, Edit::Move { .. })).flat_map(|e| shared::touches(e).0).collect();
                     pane.outline_stands(from, edits.len() as u64, &sides);
@@ -5658,8 +5637,16 @@ impl KicadBloodPane {
         .detach();
     }
 
+    /// Brings what is known of the board's constraints and sub-grids up to its revision, as far as what changed tells.
+    fn follow_board(&mut self) {
+        let Some(sheet) = self.sheets.get(&EditorMode::Pcb) else { return };
+        let (path, revision) = (sheet.doc.path(), sheet.doc.revision());
+        self.constraint_cache.follow(path, revision, |since| sheet.doc.delta(since));
+        self.sub_grid_cache.follow(path, revision, |since| sheet.doc.delta(since));
+    }
     /// What helps to place things: constraints, grids of their own, and the lines of what the pointer snaps to.
     fn show_helpers(&mut self, mode: EditorMode) {
+        self.follow_board();
         let Some(sheet) = self.sheets.get_mut(&mode) else { return };
         if mode == EditorMode::Pcb && (self.show_constraints || self.hover.is_some()) {
             let hovered_uuid = self.hover.and_then(|id| sheet.doc.uuid(id).ok());

@@ -254,10 +254,11 @@ pub(crate) struct SubGridCache {
 }
 
 impl SubGridCache {
-    /// Advance the cached revision without re-serializing the board when it already had no
-    /// sub-grids and the committed edit cannot create one (e.g. Move/Drag/Rotate/Flip/Delete).
-    pub(crate) fn keep_empty(&mut self, path: &Path, revision: u64) {
-        if self.path == path && self.grids.is_empty() {
+    /// Goes on to this revision of the board if none of its sub-grids changed since and none was made.
+    pub(crate) fn follow(&mut self, path: &Path, revision: u64, since: impl FnOnce(u64) -> Option<std::sync::Arc<crate::engine::Delta>>) {
+        if self.path == path && self.revision != revision
+            && since(self.revision).is_some_and(|d| d.to == revision && !d.made("grid_item") && !self.grids.iter().any(|g| d.touches_text(&g.uuid)))
+        {
             self.revision = revision;
         }
     }
@@ -436,6 +437,7 @@ impl KicadBloodPane {
         if suppress || self.mode() != super::EditorMode::Pcb || self.sub_grid_place.is_some() {
             return None;
         }
+        self.follow_board();
         let Ok(sheet) = self.sheets.get_mut(&super::EditorMode::Pcb).ok_or(()) else {
             return None;
         };
@@ -609,5 +611,46 @@ mod tests {
         assert!((g.angle_deg - 90.0).abs() < 1e-6);
         let overlay = build_sub_grid_overlay(&[], Some(&g));
         assert!(!overlay.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+    use crate::engine::Delta;
+    use core::prelude::v1::test;
+
+    /// What is known of the board's sub-grids and constraints holds until an edit has to do with one, whatever the edit is.
+    #[test]
+    fn what_is_known_of_a_board_goes_on_until_it_changes() {
+        use super::super::constraint_solver::ConstraintBoardCache;
+        let path = Path::new("a.kicad_pcb");
+        let id = |n: u64| (0x1000_0000_0000_4000, 0x8000_0000_0000_0000 | n);
+        let text = "(kicad_pcb (grid_item (uuid \"10000000-0000-4000-8000-000000000001\") (at 0 0) (size 10 10)))";
+        let step = |from: u64, changed: &[u64], undrawn: &[(u64, &str)]| {
+            let (changed, undrawn) = (changed.iter().map(|n| id(*n)).collect(), undrawn.iter().map(|(n, h)| (id(*n), h.to_string())).collect());
+            Some(std::sync::Arc::new(Delta { from, to: from + 1, changed, undrawn, ..Delta::default() }))
+        };
+        let (mut grids, mut limits) = (SubGridCache::default(), ConstraintBoardCache::default());
+        let read = |grids: &mut SubGridCache, limits: &mut ConstraintBoardCache, revision: u64| {
+            let mut read = [false; 2];
+            grids.grids_for(path, revision, || { read[0] = true; Ok(text.into()) });
+            limits.board_if_constrained(path, revision, || { read[1] = true; Ok(text.into()) });
+            read
+        };
+        assert_eq!(read(&mut grids, &mut limits, 1), [true; 2]);
+        for (from, delta, anew) in [
+            (1, step(1, &[5, 6], &[]), [false; 2]),
+            (2, step(2, &[1], &[(1, "grid_item")]), [true, false]),
+            (3, step(3, &[9], &[(9, "constraint")]), [false, true]),
+            // Nobody can tell what happened.
+            (4, None, [true; 2]),
+            // It tells of another revision.
+            (5, step(4, &[], &[]), [true; 2]),
+        ] {
+            grids.follow(path, from + 1, |_| delta.clone());
+            limits.follow(path, from + 1, |_| delta.clone());
+            assert_eq!(read(&mut grids, &mut limits, from + 1), anew, "after {from}");
+        }
     }
 }

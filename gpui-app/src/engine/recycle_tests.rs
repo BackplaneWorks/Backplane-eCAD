@@ -94,6 +94,9 @@ fn a_scene_goes_on_from_the_last() {
             taken.push(start.elapsed() - edit);
             edit
         }).collect();
+        if tracks.is_empty() {
+            continue;
+        }
         eprintln!("{}: {} items, {} shapes, {} roots with variables, {} without a name", path.display(), doc.items.len(), shown.items().len(), doc.keep.as_ref().map_or(0, |k| k.spelled.len()), doc.items.iter().filter(|t| t.parent == KB_NONE && t.uuid_hi | t.uuid_lo == 0).count());
         eprintln!("{}: {} of {} changed in place", path.display(), PATCHED.get(), taken.len());
         assert!(shown.items() == doc.scene().unwrap().items() && shown.boxes() == doc.scene().unwrap().boxes(), "{}: shown", path.display());

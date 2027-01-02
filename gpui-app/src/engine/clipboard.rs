@@ -994,32 +994,14 @@ impl Doc {
     }
     /// Whether nothing since `rev` has to do with these groups, or may have made another.
     fn left_groups(&mut self, rev: u64, groups: &[Sexpr]) -> bool {
-        let Ok(log) = self.changes(rev, 4096) else { return false };
-        let Some(all) = log["changes"].as_array() else { return false };
-        // One after the other, with none left out.
-        let steps = all.iter().map(|c| c["revision"].as_u64());
-        if rev > self.rev || !steps.eq((rev + 1..=self.rev).map(Some)) {
-            return false;
-        }
+        let Some(delta) = self.delta_since(rev) else { return false };
         let members = groups.iter().filter_map(|g| g.get("members")).flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1)));
         let own: HashSet<(u64, u64)> = groups.iter().filter_map(|g| Some(identity(g)?.arg(0))).chain(members).filter_map(|u| uuid_words(&u)).collect();
-        // What was made and is gone again does not count.
-        let mut made = HashSet::new();
-        for c in all {
-            for (kind, there) in [("created", true), ("modified", true), ("deleted", false)] {
-                for u in c[kind].as_array().into_iter().flatten() {
-                    let Some(key) = u.as_str().and_then(uuid_words) else { return false };
-                    if own.contains(&key) {
-                        return false;
-                    }
-                    if there { made.insert(key); } else { made.remove(&key); }
-                }
-            }
-        }
-        made.iter().all(|k| {
-            let t = self.stable.get(k).and_then(|id| self.index.get(id)).and_then(|i| self.items.get(*i));
-            t.is_some_and(|t| t.kind != 0 && !matches!(t.kind, KB_ITEM_GROUP | KB_ITEM_STITCHING))
-        })
+        delta.touched().all(|id| !own.contains(&id))
+            && delta.there().all(|k| {
+                let t = self.stable.get(&k).and_then(|id| self.index.get(id)).and_then(|i| self.items.get(*i));
+                t.is_some_and(|t| t.kind != 0 && !matches!(t.kind, KB_ITEM_GROUP | KB_ITEM_STITCHING))
+            })
     }
     /// The names of the nets that these items have by number, as on older boards.
     fn nets_of(&mut self, items: &[Sexpr]) -> R<HashMap<String, String>> {

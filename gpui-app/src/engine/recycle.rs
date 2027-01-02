@@ -60,40 +60,25 @@ pub(super) struct Merged {
 }
 
 impl Doc {
-    /// Set the last scene aside if the engine can tell what changed since, and it can be told by item.
+    /// Set the last scene aside if it is known what changed since, and it can be told by item.
     /// Goes before the items are read anew.
-    pub(super) fn set_aside(&mut self, kind: u32, revision: u64) -> Option<Before> {
+    pub(super) fn set_aside(&mut self, kind: u32, revision: u64, step: Option<&delta::Delta>) -> Option<Before> {
         let keep = self.keep.take();
         let scene = self.scene.take();
         let (keep, scene) = (keep?, scene?);
-        if kind != KB_DOC_BOARD || self.kind != kind || keep.rev >= revision {
+        let step = step.filter(|d| (d.from, d.to) == (keep.rev, revision))?;
+        if kind != KB_DOC_BOARD || self.kind != kind {
             return None;
         }
-        let list = self.changes(keep.rev, 4096).ok()?;
-        if list["lost"] != false || list["revision"] != revision {
-            return None;
-        }
-        let rows = list["changes"].as_array()?;
-        if rows.last()?["revision"] != revision {
-            return None;
-        }
+        // Teardrops have no ids, and what has none is always drawn anew.
         let drops = sections::section_id("teardrops").ok()?;
-        let mut anew = keep.spelled.clone();
-        for id in rows.iter().flat_map(|c| ["created", "modified", "deleted"].map(|k| &c[k])) {
-            for id in id.as_array()? {
-                let id = uuid_words(id.as_str()?)?;
-                // Teardrops have no ids, and what has none is always drawn anew.
-                if id == drops {
-                    continue;
-                }
-                // A section of the file is version 8 and may say how anything is drawn. A stamp of
-                // KiCad 5 is another number in the scene.
-                if id.0 >> 12 & 15 == 8 || id.0 == 0 {
-                    return None;
-                }
-                anew.push(id);
-            }
+        let touched = || step.touched().filter(|id| *id != drops);
+        // A section may say how anything is drawn.
+        if touched().any(|id| delta::is_section(id) || id.0 == 0) {
+            return None;
         }
+        let mut anew = keep.spelled.clone();
+        anew.extend(touched());
         anew.sort_unstable();
         Some(Before { items: std::mem::take(&mut self.items), owners: std::mem::take(&mut self.owners), scene, layers: self.layers.clone(), keep, anew })
     }

@@ -926,6 +926,7 @@ impl KicadBloodPane {
         if uuids.is_empty() {
             return;
         }
+        self.follow_board();
         let board_opt = {
             let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) else {
                 return;

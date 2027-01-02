@@ -186,6 +186,8 @@ pub mod part_names;
 mod ratsnest;
 #[path = "pieces.rs"]
 pub mod pieces;
+#[path = "delta.rs"]
+pub(crate) mod delta;
 #[path = "recycle.rs"]
 mod recycle;
 pub use ratsnest::{Loose, RouteTarget, Unrouted};
@@ -461,6 +463,8 @@ struct Doc {
     scene: Option<Scene>,
     /// For the next scene to be made from this one, on a board that allows it.
     keep: Option<recycle::Keep>,
+    /// What changed from one reading to the next.
+    deltas: delta::Deltas,
     known_dirty: KnownDirty,
     zone_lines: std::cell::RefCell<figures::ZoneLines>,
     layout: Option<std::sync::Arc<crate::canvas::worksheet::Layout>>,
@@ -772,7 +776,8 @@ impl Doc {
         let mut info = kicad_ffi_Info::default();
         status("info", waited(|| unsafe { a.kb_doc_info(h, &mut info) }))?;
         profile.mark("blood_info");
-        let before = self.set_aside(info.kind, info.revision);
+        let step = self.step_to(info.revision);
+        let before = self.set_aside(info.kind, info.revision, step.as_ref());
         self.zone_lines.get_mut().follow(info.revision, before.as_ref().map(|b| (b.rev(), |id| b.changed(id))));
         self.kind = info.kind;
         self.rev = info.revision;
@@ -824,6 +829,7 @@ impl Doc {
             };
             self.ids.push(id)
         }
+        self.note_step(info.revision, step);
         // Which place is a piece holds as long as no part and no text changed.
         let same_pieces = calm(&[KB_ITEM_TEXT, KB_ITEM_FIELD, KB_ITEM_FOOTPRINT, KB_ITEM_PIN, KB_ITEM_SHEET_PIN, KB_ITEM_SYMBOL, KB_ITEM_SHEET]);
         if !same_pieces {
@@ -2474,6 +2480,9 @@ impl Session for Doc {
     fn unsaved_known(&self) -> R<bool> {
         self.known_dirty.or_ask(self.rev, self.saved_revision()?, || self.ask_unsaved())
     }
+    fn delta(&self, since: u64) -> Option<std::sync::Arc<delta::Delta>> {
+        self.deltas.since(since)
+    }
     fn since(&mut self, revision: u64) -> R<Vec<Change>> {
         let log = self.changes(revision, 4096)?;
         let mut changes = Vec::new();
@@ -2523,6 +2532,7 @@ impl Session for Doc {
         let mut doc = Doc::default();
         doc.h = self.h;
         doc.rev = self.rev;
+        doc.deltas = self.deltas.clone();
         doc.stable = self.stable.clone();
         doc.pieces = self.pieces.clone();
         doc.project = self.project.clone();
@@ -2602,6 +2612,7 @@ impl Session for Doc {
         std::mem::swap(&mut self.layers, &mut doc.layers);
         std::mem::swap(&mut self.scene, &mut doc.scene);
         std::mem::swap(&mut self.keep, &mut doc.keep);
+        std::mem::swap(&mut self.deltas, &mut doc.deltas);
         std::mem::swap(&mut self.known_dirty, &mut doc.known_dirty);
         std::mem::swap(&mut self.zone_lines, &mut doc.zone_lines);
         std::mem::swap(&mut self.owners, &mut doc.owners);

@@ -819,6 +819,8 @@ trait Session {
     /// the revision here or the one on disk is another.
     fn unsaved_known(&self) -> Result<bool, String> { self.unsaved() }
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
+    /// What changed since a revision that was read here, by what was read.
+    fn delta(&self, since: u64) -> Option<std::sync::Arc<blood::delta::Delta>>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
     fn shown_project_dir(&self) -> Option<&Path> {
@@ -2158,6 +2160,11 @@ impl Document {
         let _turn = agents::person();
         self.engine.changes(since, limit)
     }
+    /// What changed from a revision that was read here to the one that is now. It neither waits nor asks the engine.
+    /// None when it cannot be told, and whatever goes by it is made anew.
+    pub(crate) fn delta(&self, since: u64) -> Option<std::sync::Arc<Delta>> {
+        self.engine.delta(since)
+    }
     /// `changes` for another thread, whose turn comes after the person's.
     pub fn changes_later(&self, since: u64, limit: u32) -> impl FnOnce() -> Result<Value, String> + Send + 'static {
         let handle = self.engine.handle();
@@ -3234,6 +3241,7 @@ pub mod steps;
 mod structure_file;
 mod blood;
 use blood::older_words;
+pub(crate) use blood::delta::Delta;
 pub use blood::Joining;
 pub use blood::part_names::PartLine;
 pub use blood::OptimizedTracks;
