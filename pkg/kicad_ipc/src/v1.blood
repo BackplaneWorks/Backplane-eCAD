@@ -441,9 +441,9 @@ priv fn find_doc_spec(s: Server, spec: [u8]) -> Option<u64> {
     find_doc(s, kind, file)
 }
 
-/// The file of a document with edits that are not written, or that is being edited. A repair on opening is none: it comes again.
+/// The file of a document with edits that are not written, that wait for a claim to end, or that are being made. A repair on opening is none: it comes again.
 pub fn held_back(s: Server) -> str {
-    for d in s.docs { if !d.txs.is_empty() || kicad_doc.sequence(d.src.doc) != d.saved { return d.file.clone() } }
+    for d in s.docs { if !d.txs.is_empty() || kicad_doc.pending_count(d.src.doc) > 0 || kicad_doc.sequence(d.src.doc) != d.saved { return d.file.clone() } }
     ""
 }
 
