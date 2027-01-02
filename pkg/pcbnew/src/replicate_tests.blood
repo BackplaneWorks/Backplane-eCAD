@@ -423,3 +423,29 @@ test "design block source refuses missing item id and preserves empty-layout mes
     } catch { Refused { why } => why.clone() }
     assert err_empty == "the design block's board layout is empty"
 }
+
+/// What the first channel answers when it is to be repeated on the second on a board of this format, "" when it is done.
+priv fn repeat_answer(version: str, kind: u64, link: bool, create: bool) -> str {
+    let board = sample().replace("(version 20260206)", "(version $version)")
+    let from = "/C1/"
+    let to = "/C2/"
+    if kind == GROUP {
+        from = "G1"
+        to = "G2"
+        board = "${board[0..board.len() - 1]} (group \"G1\" (uuid \"44000000-0000-4000-8000-000000000001\") (members \"11000000-0000-4000-8000-000000000001\" \"11000000-0000-4000-8000-000000000002\")) (group \"G2\" (uuid \"44000000-0000-4000-8000-000000000002\") (members \"22000000-0000-4000-8000-000000000001\" \"22000000-0000-4000-8000-000000000002\")))"
+    }
+    let r = replicate(Request { board, source: from, source_kind: kind, targets: [Target { name: to, kind }], anchor_reference: "R1", link_areas: link, create_rule_areas: create, seed: "t" }) catch { Refused { why } => return why.clone() }
+    if r.all_succeeded && r.error == "" && r.board.contains("(version $version)") { "" } else { "not done: ${r.error}" }
+}
+
+test "rule areas that the board's format does not have are refused before anything changes" {
+    // KiCad 8 has no such areas at all; a plain repeat works.
+    assert repeat_answer("20240108", SHEET, false, true).contains("format 20240108, which cannot hold rule areas for the parts of a channel")
+    assert repeat_answer("20240108", SHEET, false, false) == ""
+    assert repeat_answer("20241229", SHEET, false, true) == ""
+    assert repeat_answer("20241229", GROUP, false, true).contains("format 20241229, which cannot hold rule areas for the parts of a group")
+    assert repeat_answer("20241229", GROUP, false, false) == ""
+    assert repeat_answer("20250401", GROUP, false, true) == ""
+    for version in ["20241229", "20260206", "20261017"] { assert repeat_answer(version, SHEET, true, false).contains("format $version, which cannot hold links between rule areas") }
+    assert repeat_answer("20261018", SHEET, true, false) == "" && repeat_answer("20261031", GROUP, true, true) == ""
+}

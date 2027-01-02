@@ -1753,6 +1753,31 @@ priv fn Sheet.meets(s: Sheet, k: u64, a: Area) -> bool {
 
 priv fn yes(v: bool) -> str { if v { "yes" } else { "no" } }
 
+/// The format the board is written in.
+priv fn Sheet.format(s: Sheet) -> i64 {
+    if kicad_sexpr.child(s.src, s.nodes, 0, "version") is .Some(v) { std.num.parse_i64(kicad_sexpr.build(s.src, s.nodes, v).arg(0)) ?? 0 } else { 0 }
+}
+
+/// Rule areas that take the parts of a sheet or class came with KiCad 9, those of a group with KiCad 10, links between them later.
+priv const PLACING_AREAS: i64 = 20241229
+priv const GROUP_AREAS: i64 = 20250401
+priv const LINKED_AREAS: i64 = 20261018
+
+/// What the rule areas to be made or linked need that the format does not have, "" when it has all of it. KiCad would not open
+/// such a board any more, or the areas would lose their channel without a word.
+priv fn areas_too_new(version: i64, areas: [Area], linked: bool) -> str {
+    let made = false
+    let group = false
+    for a in areas { if a.zone == NONE {
+        made = true
+        if a.from == GROUP { group = true }
+    } }
+    if made && version < PLACING_AREAS { return "rule areas for the parts of a channel" }
+    if group && version < GROUP_AREAS { return "rule areas for the parts of a group" }
+    if linked && version < LINKED_AREAS { return "links between rule areas" }
+    ""
+}
+
 /// A placement rule area on every layer, as KiCad makes one for a repeated channel.
 priv fn rule_area(a: Area, ring: [pcbnew.geom.P], id: str, layers: [str]) -> kicad_sexpr.Tree {
     let word = if a.from == GROUP { "group" } else if a.from == CLASS { "component_class" } else { "sheetname" }
@@ -1962,6 +1987,11 @@ pub fn replicate_with(move r: Request, over: (str) -> Option<pcbnew.footprint_li
     }
     let reply = Reply { source: r.source.clone(), resolved_source_kind: a.kind, dry_run: r.dry_run }
     if wants.is_empty() { return move reply }
+    if !r.design_block_mode && (r.link_areas || r.create_rule_areas) {
+        let version = s.format()
+        let what = areas_too_new(version, areas, r.link_areas)
+        if !what.is_empty() { fail Refused { why: "the board has format $version, which cannot hold $what. Save it in a newer format first, or repeat the layout without them" } }
+    }
     let names: Vec<str> = []
     for n in s.b.nets { names.push(n.name.clone()) }
     let rails = s.rails(areas)
@@ -2016,7 +2046,7 @@ pub fn replicate_with(move r: Request, over: (str) -> Option<pcbnew.footprint_li
     }
     let zone_names: Set<str> = Set.new()
     for z in s.b.zones { zone_names.insert(z.name.clone()) }
-    let version = if kicad_sexpr.child(s.src, s.nodes, 0, "version") is .Some(v) { std.num.parse_i64(kicad_sexpr.build(s.src, s.nodes, v).arg(0)) ?? 0 } else { 0 }
+    let version = s.format()
     let pictures: Map<str, pcbnew.footprint_library.Over> = Map.new()
     for x in s.entries {
         if x.sort != .Footprint || !s.src[s.nodes[x.node].start..s.nodes[x.node].end].contains("(image") { continue }
