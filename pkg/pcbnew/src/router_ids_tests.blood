@@ -1,0 +1,30 @@
+namespace pcbnew.router;
+
+priv fn tid(n: u64) -> str { "30000000-0000-4000-8000-0000000000${10 + n}" }
+
+/// The slots kept up are the slots of a new look.
+priv fn ids_hold(snap: Snapshot) -> bool {
+    let other = Snapshot { board:snap.board.clone(),index:BoardIndex { entries:[],tree:kicad_geom.pack([]) },limits:snap.limits }
+    index_ids(mut other)
+    if snap.move_ids.is_empty() || snap.move_ids.len() != other.move_ids.len() { return false }
+    for id in other.move_ids.keys_view() { if snap.move_ids.lookup(id) != other.move_ids.lookup(id) { return false } }
+    true
+}
+
+test "the slots of uuids keep up with tracks that come, go and come back" {
+    let text = "(kicad_pcb (version 20241229) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (net 0 \"\") (net 1 \"A\")"
+    for n in 0..12u64 { text.push(" (segment (start $n 0) (end $n 5) (width 0.2) (layer \"F.Cu\") (net 1) (uuid \"${tid(if n == 11 { 10 } else { n })}\"))") }
+    text.push(")")
+    let snap = snapshot(pcbnew.board.parse(text)?)
+    index_ids(mut snap)
+    assert ids_hold(snap) && slot_of(mut snap,tid(4)) == .Some(4) && slot_of(mut snap,tid(10)) is .None && slot_of(mut snap,tid(50)) is .None
+    let track = NewTrack { uuid:tid(20),net:"A",layers:1,start:pcbnew.geom.pt(0,0),end:pcbnew.geom.pt(1000000,0),width:200000 }
+    let again = NewTrack { uuid:tid(21),net:"A",layers:1,start:pcbnew.geom.pt(0,0),end:pcbnew.geom.pt(0,1000000),width:200000 }
+    let taken = NewTrack { uuid:tid(3),net:"A",layers:1,start:pcbnew.geom.pt(0,0),end:pcbnew.geom.pt(0,1000000),width:200000 }
+    assert splice_tracks(mut snap,[],[track,again.clone()]) && ids_hold(snap) && slot_of(mut snap,tid(21)) == .Some(13)
+    assert !splice_tracks(mut snap,[],[taken]) && ids_hold(snap)
+    assert delete_tracks(mut snap,[tid(3),tid(7)]) && ids_hold(snap) && slot_of(mut snap,tid(3)) is .None && slot_of(mut snap,tid(21)) == .Some(11)
+    assert splice_tracks(mut snap,[tid(21)],[]) && ids_hold(snap)
+    assert restore_tracks(mut snap,[tid(3),tid(7)]) && ids_hold(snap) && slot_of(mut snap,tid(7)) == .Some(7)
+    assert splice_tracks(mut snap,[tid(20)],[again]) && ids_hold(snap) && slot_of(mut snap,tid(20)) is .None
+}

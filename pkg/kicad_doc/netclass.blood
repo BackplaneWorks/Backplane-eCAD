@@ -180,6 +180,12 @@ pub fn wild(p: str, t: str) -> bool {
         } else if star <= p.len() {
             i = star + 1
             mark += 1
+            if i < p.len() && p.byte(i) != '*' && p.byte(i) != '?' {
+                // Straight to the next place where the rest could begin.
+                let c = p.byte(i)
+                while mark < t.len() && t.byte(mark) != c { mark += 1 }
+                if mark == t.len() { return false }
+            }
             while mark < t.len() && (t.byte(mark) & 192) == 128 { mark += 1 }
             j = mark
         } else { return false }

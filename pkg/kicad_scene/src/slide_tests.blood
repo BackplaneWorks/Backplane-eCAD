@@ -1,0 +1,168 @@
+namespace kicad_scene
+
+priv fn uid(n: u64) -> str {
+    let d = "$n"
+    while d.len() < 12 { d = "0$d" }
+    "10000000-0000-4000-8000-$d"
+}
+
+priv fn zoo_board(version: u64, items: [str]) -> str {
+    let s = "(kicad_pcb (version $version) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (25 \"Edge.Cuts\" user) (17 \"Dwgs.User\" user)) (net 0 \"\") (net 7 \"/A B\")"
+    for i in items { s.push("\n$i") }
+    s.push(")")
+    s
+}
+
+/// One of each sort of item, of odd places and angles, so that nothing is round.
+priv fn zoo() -> Vec<str> {
+    let pads = "(pad \"1\" smd roundrect (at -1.1 0.3 37.5) (size 1.3 0.7) (layers \"F.Cu\") (roundrect_rratio 0.23) (net 7 \"/A B\"))
+        (pad \"2\" thru_hole oval (at 1.234567 0 37.5) (size 1.7 1.1) (drill oval 0.9 0.5) (layers \"*.Cu\"))
+        (pad \"3\" smd trapezoid (at 0 2 12) (size 1 1) (rect_delta 0.2 0) (layers \"B.Cu\"))
+        (pad \"4\" smd roundrect (at 0 3) (size 2 1) (layers \"F.Cu\") (roundrect_rratio 0.2) (chamfer_ratio 0.3) (chamfer top_left bottom_right))
+        (pad \"5\" smd custom (at 3 3 37.5) (size 0.2 0.2) (layers \"F.Cu\") (options (clearance outline) (anchor circle)) (primitives (gr_poly (pts (xy 0 0) (xy 1 0.2) (xy 0.4 1)) (width 0.1) (fill yes)) (gr_arc (start 0 0) (mid 1 1) (end 2 0) (width 0.1))))"
+    ["(footprint \"R\" (layer \"F.Cu\") (uuid \"${uid(1)}\") (at 10.123457 20.7 37.5) (property \"Reference\" \"R1\" (at 0 -1 37.5) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))))
+        (fp_line (start -1 0) (end 1 0.5) (stroke (width 0.12) (type solid)) (layer \"F.SilkS\")) (fp_arc (start 0 0) (mid 0.5 0.3) (end 1 0) (stroke (width 0.1) (type solid)) (layer \"F.SilkS\"))
+        (fp_circle (center 0 0) (end 0.7 0) (stroke (width 0.1) (type solid)) (layer \"F.SilkS\")) (fp_rect (start -2 -1) (end 2 1) (stroke (width 0.1) (type solid)) (layer \"F.SilkS\"))
+        $pads)",
+        "(segment (start 1.000001 2) (end -3.5 4) (width 0.2) (layer \"F.Cu\") (net 7) (uuid \"${uid(2)}\"))",
+        "(segment (start 1 2) (end 1 2) (width 0.2) (layer \"B.Cu\") (net 0) (uuid \"${uid(3)}\"))",
+        "(arc (start 5 5) (mid 6.1 5.3) (end 7 6.5) (width 0.25) (layer \"B.Cu\") (net 7) (uuid \"${uid(4)}\"))",
+        "(via (at 8 8.25) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net 7) (uuid \"${uid(5)}\"))",
+        "(zone (net 7) (net_name \"/A B\") (layers \"F.Cu\" \"B.Cu\") (uuid \"${uid(6)}\") (hatch edge 0.5) (polygon (pts (xy 0 0) (xy 30 0) (xy 30 30))) (filled_polygon (layer \"F.Cu\") (pts (xy 1 0.5) (xy 29 0.5) (xy 29.5 28))) (filled_polygon (layer \"B.Cu\") (pts (xy 2 0.5) (xy 29 0.5) (xy 29.5 27))))",
+        "(gr_line (start 0 0) (end 40 1) (stroke (width 0.05) (type dash)) (layer \"Edge.Cuts\") (uuid \"${uid(7)}\"))",
+        "(gr_arc (start 40 1) (mid 42 3) (end 40.5 6) (stroke (width 0.05) (type solid)) (layer \"Edge.Cuts\") (uuid \"${uid(8)}\"))",
+        "(gr_circle (center 12 12) (end 13.3 12.7) (stroke (width 0.1) (type solid)) (fill yes) (layer \"Dwgs.User\") (uuid \"${uid(9)}\"))",
+        "(gr_rect (start 3 3) (end 9 7) (stroke (width 0.1) (type solid)) (fill no) (layer \"Dwgs.User\") (uuid \"${uid(10)}\"))",
+        "(gr_rect (start 3 3) (end 9 7) (radius 1.3) (stroke (width 0.1) (type solid)) (fill no) (layer \"Dwgs.User\") (uuid \"${uid(11)}\"))",
+        "(gr_poly (pts (xy 3 3) (xy 4 9) (arc (start 4 9) (mid 5 9.7) (end 6 9)) (xy 7 3)) (stroke (width 0.1) (type solid)) (fill yes) (layer \"F.Cu\") (uuid \"${uid(12)}\"))",
+        "(gr_curve (pts (xy 3 3) (xy 4 9) (xy 5 1) (xy 7 3)) (stroke (width 0.1) (type solid)) (layer \"F.SilkS\") (uuid \"${uid(13)}\"))",
+        "(gr_text \"Hi\\nthere\" (at 15 16.5 30) (layer \"F.SilkS\") (uuid \"${uid(14)}\") (effects (font (size 1.5 1.2) (thickness 0.2)) (justify left bottom)))",
+        "(dimension (type aligned) (layer \"Dwgs.User\") (uuid \"${uid(15)}\") (pts (xy 1 1) (xy 9 1)) (height 3) (format (units 3) (units_format 1) (precision 4)) (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 0) (extension_height 0.58) (extension_offset 0.5)) (gr_text \"8\" (at 5 3 0) (layer \"Dwgs.User\") (effects (font (size 1 1) (thickness 0.15)))))"]
+}
+
+priv fn same_reach(a: Option<Reach>, b: Option<Reach>) -> bool {
+    let .Some(x) = a else { return b is .None }
+    let .Some(y) = b else { return false }
+    x.layers == y.layers && x.area.lo.x == y.area.lo.x && x.area.lo.y == y.area.lo.y && x.area.hi.x == y.area.hi.x && x.area.hi.y == y.area.hi.y
+}
+
+priv fn ids_of(n: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for k in 0..n { out.push(uuid_parts(uid(k + 1))) }
+    out
+}
+
+test "claims read off the scene and moved are what reach says of each text" {
+    for version in [20241229u64, 20261031] {
+        let was = zoo()
+        let s = build(zoo_board(version, was))?
+        let told = claims(mut s, ids_of(was.len()))
+        let g = gauge(s)
+        for k in 0..was.len() {
+            let old = reach(s, was[k])
+            assert old is .Some(_)
+            let .Some(seen) = told[k] else { assert false; continue }
+            assert same_reach(seen, old)
+            assert same_reach(g.reach(s, was[k]), old)
+            for d in [(1_270_000i64, -2_540_001i64), (-77_777_777i64, 3i64), (0i64, 0i64)] {
+                let (next, whole) = carried(was[k], d.0, d.1, version < 20260616)?
+                assert whole
+                let r = seen ?? return
+                assert same_reach(.Some(r.moved(d.0, d.1)), reach(s, next))
+                assert same_reach(g.reach(s, next), reach(s, next))
+            }
+        }
+    }
+}
+
+test "claims say nothing of an item that is not there, is there twice, or is of an old board" {
+    let a = zoo()
+    a.push(a[1].clone())
+    let s = build(zoo_board(20261031, a))?
+    let told = claims(mut s, [uuid_parts(uid(2)), uuid_parts(uid(99)), uuid_parts(uid(5)), (0, 0)])
+    assert told[0] is .None && told[1] is .None && told[2] is .Some(.Some(_)) && told[3] is .None
+    let oldest = build(zoo_board(20171130, zoo()))?
+    assert claims(mut oldest, ids_of(3))[1] is .None
+    // A group is there and covers nothing.
+    let g = build(zoo_board(20261031, ["(group \"g\" (uuid \"${uid(1)}\") (members))"]))?
+    assert claims(mut g, ids_of(1))[0] is .Some(.None)
+}
+
+test "a scene with items moved in place is the scene of the new text" {
+    for version in [20241229u64, 20261031] {
+        let now = zoo()
+        let s = build(zoo_board(version, now))?
+        // Each alone, then all together, twice over.
+        for round in 0..now.len() + 2 {
+            let moves: Vec<Slide> = []
+            for k in 0..now.len() {
+                if round < now.len() && k != round { continue }
+                let (dx, dy) = (1_234_567 + 1000 * k.to_i64(), -98_765_432 - round.to_i64())
+                let (next, whole) = carried(now[k], dx, dy, version < 20260616)?
+                assert whole
+                now[k] = move next
+                let (hi, lo) = uuid_parts(uid(k + 1))
+                moves.push(Slide { hi, lo, dx, dy })
+            }
+            let points = s.points.len()
+            assert slide(mut s, moves) && s.points.len() == points
+            assert said(s) == said(build(zoo_board(version, now))?)
+        }
+        ready(mut s)
+        let fresh = build(zoo_board(version, now))?
+        let b = extent(fresh.items[0])
+        assert within(s, b.lo.x, b.lo.y, b.hi.x, b.hi.y, false) == within(fresh, b.lo.x, b.lo.y, b.hi.x, b.hi.y, false)
+        // And drawn anew from there.
+        let (hi, lo) = (uid(6), uid(1))
+        assert swapped(mut s, [Swap { id: move hi, text: .Some(now[5].clone()), last: false }, Swap { id: move lo, text: .Some(now[0].clone()), last: false }])
+        assert said(s) == said(fresh)
+    }
+}
+
+test "what a scene cannot tell apart does not move, and nothing else does then" {
+    let a = zoo()
+    a.push(a[1].clone())
+    let s = build(zoo_board(20261031, a))?
+    let was = said(s)
+    let (h1, l1) = uuid_parts(uid(1))
+    let (h2, l2) = uuid_parts(uid(2))
+    assert !slide(mut s, [Slide { hi: h1, lo: l1, dx: 5, dy: 5 }, Slide { hi: h2, lo: l2, dx: 5, dy: 5 }])
+    assert !slide(mut s, [Slide { hi: h1, lo: l1, dx: 5, dy: 5 }, Slide { hi: h1, lo: l1, dx: 5, dy: 5 }])
+    assert said(s) == was
+    for t in ["(footprint \"R\" (layer \"F.Cu\") (uuid \"${uid(1)}\") (at 1 2) (fp_text_box \"a\" (start 0 0) (end 1 1) (layer \"F.SilkS\")))",
+              "(gr_text_box \"a\" (start 0 0) (end 1 1) (layer \"F.SilkS\") (uuid \"${uid(1)}\"))"] {
+        let (_, whole) = carried(t, 1000, 0, false)?
+        assert !whole
+    }
+}
+
+test "a track that went elsewhere and did not change otherwise slid" {
+    let t = "(segment (start 1 2) (end -3.5 4) (width 0.2) (layer \"F.Cu\") (net 7) (uuid \"a\"))"
+    let d = slid(t, "(segment\n\t(start 2 2.5)\n\t(end -2.5 4.5)\n\t(width 0.2) (layer \"F.Cu\") (net 7) (uuid \"a\")\n)") ?? return
+    assert d.x == 1_000_000 && d.y == 500_000
+    let all: Vec<str> = ["(segment (start 2 2) (end -3.5 4) (width 0.2) (layer \"F.Cu\") (net 7) (uuid \"a\"))", t.replace("0.2", "0.3"), t.replace("net 7", "net 8"),
+        t.replace(" (net 7)", ""), t.replace("F.Cu", "B.Cu"), "$t ", "$t)", "(segment", "", t.replace("(width", "# x\n(width"), t.replace("1 2", "1 (2)")]
+    for b in all { assert slid(t, b) is .None }
+    assert slid(t, t) is .Some(_)
+    assert slid("(via (at 1 2) (size 1))", "(via (at 1 3) (size 1))") is .Some(_)
+    assert slid("(gr_line (start 1 2) (end 1 2))", "(gr_line (start 1 3) (end 1 3))") is .None
+}
+
+test "swapping over and over does not grow the pools without end" {
+    let pts = ""
+    for k in 0..2000 { pts.push("(xy ${k % 50} ${k / 50})") }
+    let area = "(gr_poly (pts $pts) (stroke (width 0.1) (type solid)) (fill yes) (layer \"F.Cu\") (uuid \"${uid(1)}\"))"
+    let other = "(gr_poly (pts $pts (xy 1 1)) (stroke (width 0.1) (type solid)) (fill yes) (layer \"F.Cu\") (uuid \"${uid(1)}\"))"
+    let name = zoo()[13].clone()
+    let s = build(zoo_board(20261031, [area.clone(), name.clone()]))?
+    let points = s.points.len()
+    let letters = s.strings.len()
+    for _ in 0..50 { assert swapped(mut s, [Swap { id: uid(1), text: .Some(area.clone()), last: false }, Swap { id: uid(14), text: .Some(name.clone()), last: false }]) }
+    assert s.points.len() == points && s.strings.len() == letters && s.waste == 0
+    for _ in 0..200 {
+        for t in [other.clone(), area.clone()] { assert swapped(mut s, [Swap { id: uid(1), text: .Some(t.clone()), last: false }]) }
+        assert s.points.len() < 1_200_000
+    }
+    assert s.waste < 800_000
+    assert said(s) == said(build(zoo_board(20261031, [area, name]))?)
+}

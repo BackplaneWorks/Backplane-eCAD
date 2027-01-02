@@ -46,6 +46,8 @@ pub fn section_id(name: str) -> str {
 
 /// True when `id` is the fixed id of one of the editable document header sections.
 pub fn is_section_id(id: str) -> bool {
+    // All of them are of version 8, and hardly any other id is.
+    if id.len() != 36 || id.byte(14) != '8' { return false }
     id == section_id("general")
         || id == section_id("layers")
         || id == section_id("setup")
@@ -59,6 +61,9 @@ pub fn is_section_id(id: str) -> bool {
         || id == section_id("net_chains")
         || id == section_id("variants")
 }
+
+/// Whether a board draws its items by what this section says, or has items in it.
+priv fn is_drawn_section(id: str) -> bool { id == section_id("layers") || id == section_id("teardrops") || id == section_id("eco_nets") }
 
 priv fn section_at(text: str, nodes: [kicad_sexpr.Node], i: u64, board: bool, sheet: bool) -> Option<str> {
     if !nodes[i].list || i + 1 >= nodes[i].after { return .None }

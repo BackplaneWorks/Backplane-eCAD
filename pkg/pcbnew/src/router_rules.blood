@@ -12,6 +12,13 @@ priv struct RuleBoard {
 }
 
 priv fn configure(source: pcbnew.board.Board, q: BoardQuery) -> Option<RuleBoard> {
+    let .Some(state) = configure_rules(source,q) else { return .None }
+    pack_rules(mut state)
+    .Some(move state)
+}
+
+/// The same without the obstacles, for who asks of the rules alone. `pack_rules` puts them in.
+priv fn configure_rules(source: pcbnew.board.Board, q: BoardQuery) -> Option<RuleBoard> {
     let b = source.clone()
     if !q.project.is_empty() {
         pcbnew.board.read_project(mut b,q.project) catch { std.json.Bad { .. } => { return .None } }
@@ -22,28 +29,44 @@ priv fn configure(source: pcbnew.board.Board, q: BoardQuery) -> Option<RuleBoard
         pcbnew.drc.route_paths(mut b,q.project,q.rules)
     } else { pcbnew.rules.prepare(mut b,q.project,q.rules) }
     if !r.notes.is_empty() { return .None }
-    let idx = compiled_index(b,q,move r)
+    let idx = loose_index(q,move r)
     .Some(RuleBoard { board:move b,index:move idx,project:q.project.clone(),rules:q.rules.clone() })
 }
 
-priv fn compiled_index(b: pcbnew.board.Board,q: BoardQuery,move r: pcbnew.rules.Rules) -> BoardIndex {
+/// An index that has the rules but no obstacle yet.
+priv fn loose_index(q: BoardQuery,move r: pcbnew.rules.Rules) -> BoardIndex {
     // The two proposed legs of a pair may be checked together.
     r.ties.push([])
     r.ties.push([])
-    let idx = board_index(b,limits_of(q))
-    let kinds: Vec<pcbnew.rules.Ct> = [.Clearance,.HoleClearance,.Edge,.PairGap,.Physical,.PhysicalHole,.HoleToHole]
-    for k in kinds { idx.reach = std.num.max(idx.reach,pcbnew.rules.worst(r,b,k)) }
-    // PNS enables both physical queries when either user constraint exists.
-    // The implicit barcode clearance is absent from the custom rule index.
-    if b.has_barcodes && physical_enabled(r) { idx.reach = std.num.max(idx.reach,1000000) }
+    let idx = BoardIndex { entries:[],tree:kicad_geom.pack([]),limits:limits_of(q),loose:true }
     set_candidate_via(mut idx,q)
     idx.compiled.push(move r)
     move idx
 }
 
+priv fn pack_rules(mut state: RuleBoard) { pack_index(mut state.index,state.board) }
+
+/// Put the obstacles of `b` in, as wide as its rules reach. `b` has the setup that the rules were read with.
+priv fn pack_index(mut idx: BoardIndex,b: pcbnew.board.Board) {
+    if !idx.loose { return }
+    let kinds: Vec<pcbnew.rules.Ct> = [.Clearance,.HoleClearance,.Edge,.PairGap,.Physical,.PhysicalHole,.HoleToHole]
+    let reach = 0i64
+    for k in kinds { reach = std.num.max(reach,pcbnew.rules.worst(idx.compiled[0],b,k)) }
+    // PNS enables both physical queries when either user constraint exists.
+    // The implicit barcode clearance is absent from the custom rule index.
+    if b.has_barcodes && physical_enabled(idx.compiled[0]) { reach = std.num.max(reach,1000000) }
+    let BoardIndex { entries,tree,base,.. } = board_index(b,idx.limits)
+    idx.entries = move entries
+    idx.tree = move tree
+    idx.base = base
+    idx.reach = reach
+    idx.loose = false
+}
+
 /// What the shapes of length tuning keep clear of: the board under these rules, without `gone`.
 fn tuning_world(b: pcbnew.board.Board,move r: pcbnew.rules.Rules,gone: Vec<u64>) -> BoardIndex {
-    let idx = compiled_index(b,BoardQuery { net:"",path:[],copper:0,edge:0,hole:0,cached_pours:.Some(false) },move r)
+    let idx = loose_index(BoardQuery { net:"",path:[],copper:0,edge:0,hole:0,cached_pours:.Some(false) },move r)
+    pack_index(mut idx,b)
     let _ = update_slots(mut idx,b,[],gone)
     move idx
 }

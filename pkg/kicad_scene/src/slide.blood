@@ -1,0 +1,284 @@
+/// Items of a board that only move: where they lie, and moving what is drawn of them in its place.
+namespace kicad_scene
+
+/// How far the root item `id` of a board goes.
+@derive(Copy)
+pub struct Slide { pub hi: u64, pub lo: u64, pub dx: i64, pub dy: i64 }
+
+pub fn Reach.moved(r: Reach, dx: i64, dy: i64) -> Reach {
+    Reach { layers: r.layers, area: kicad_geom.Box {
+        lo: kicad_geom.Point { x: r.area.lo.x + dx, y: r.area.lo.y + dy }, hi: kicad_geom.Point { x: r.area.hi.x + dx, y: r.area.hi.y + dy } } }
+}
+
+/// What `reach` says of the text of each of these root items, read off the scene. The outer .None is
+/// for one the scene cannot tell of: it is not there, or there twice. A scene that reads its board
+/// with other layer names than the text has tells nothing.
+pub fn claims(mut s: Scene, ids: [(u64, u64)]) -> Vec<Option<Option<Reach>>> {
+    let out: Vec<Option<Option<Reach>>> = Vec.with_capacity(ids.len())
+    let able = s.kind == BOARD && s.version >= 20200922
+    if able { seat_all(mut s) }
+    for id in ids {
+        let told: Option<Option<Reach>> = .None
+        if able { if s.seat_of.lookup(id) is .Some(q) { if q != TWICE { if s.seats[q].live {
+            let i = s.seats[q].at
+            let t = s.items[i]
+            let first = t.first_prim.to_u64()
+            told = .Some(if s.drawn[i] { .Some(Reach { area: extent(t), layers: mask_of(s, first, first + t.prim_count.to_u64()) }) } else { .None })
+        } } } }
+        out.push(told)
+    }
+    out
+}
+
+/// The layers that primitives `a` to `b` are on, as `Reach` tells them.
+priv fn mask_of(s: Scene, a: u64, b: u64) -> u64 {
+    let layers: u64 = 0
+    for k in a..b {
+        let l = s.prims[k].layer
+        if l >= 0 && l < 64 { layers |= 1 << l.to_u64() } else if l < 1000 { return 0 }
+    }
+    layers
+}
+
+/// Measures one serialized item after another as `reach` does, without reading the layers again for each.
+pub struct Gauge { priv bed: Vec<B>, priv names: std.bytes.Bytes, priv layers: u64 }
+
+pub fn gauge(s: Scene) -> Gauge {
+    let g = Gauge { bed: [], names: std.bytes.Bytes.new(), layers: 0 }
+    if s.kind != BOARD { return g }
+    let src = "(kicad_pcb (version ${s.version})"
+    src.push(s.context)
+    src.push(")")
+    let nodes = kicad_sexpr.parse(src) catch { _ => return g }
+    let b = blank(move src, move nodes, BOARD)
+    b.out.version = s.version
+    b.legacy = s.version < 20260616
+    board(mut b)
+    g.names.push_bytes(b.out.strings.view_of())
+    g.layers = b.out.layers.len()
+    g.bed.push(move b)
+    g
+}
+
+priv fn of_text(s: Scene, item: str) -> Option<Reach> { reach(s, item) }
+
+/// The same as `reach(s, item)`, for the scene that `g` was made of.
+pub fn Gauge.reach(mut g: Gauge, s: Scene, item: str) -> Option<Reach> {
+    if g.bed.is_empty() { return of_text(s, item) }
+    let nodes = kicad_sexpr.parse(item) catch { _ => return of_text(s, item) }
+    if nodes.len() < 2 || !nodes[0].list || nodes[0].after != nodes.len() { return of_text(s, item) }
+    g.bed[0].src = item.clone()
+    g.bed[0].nodes = move nodes
+    g.bed[0].item = NONE
+    g.bed[0].vars.clear()
+    board_item(mut g.bed[0], 0)
+    let found = spread(g.bed[0].out)
+    // A stitching area brings a layer.
+    if g.bed[0].out.layers.len() != g.layers {
+        g = gauge(s)
+        return found
+    }
+    g.bed[0].out.prims.clear()
+    g.bed[0].out.points.clear()
+    g.bed[0].out.items.clear()
+    g.bed[0].out.placed.clear()
+    if g.bed[0].out.strings.len() > g.names.len() + 65536 {
+        g.bed[0].out.strings.clear()
+        g.bed[0].out.strings.push_bytes(g.names.view_of())
+    }
+    found
+}
+
+/// Move what is drawn of each of these root items, as if the board had been read with them there.
+/// False when one of them cannot be told apart, and then nothing has moved. Call `ready` after it.
+pub fn slide(mut s: Scene, moves: [Slide]) -> bool {
+    if s.kind != BOARD || s.version < 20200922 { return false }
+    if moves.is_empty() { return true }
+    seat_all(mut s)
+    let seen: Set<(u64, u64)> = Set.new()
+    // Where each is, NONE for one that draws nothing.
+    let at: Vec<u32> = Vec.with_capacity(moves.len())
+    for m in moves {
+        if !seen.insert((m.hi, m.lo)) { return false }
+        let here = NONE
+        if s.seat_of.lookup((m.hi, m.lo)) is .Some(q) {
+            if q == TWICE { return false }
+            if s.seats[q].live { here = s.seats[q].at.to_u32() }
+        } else if m.hi == 0 && m.lo >> 32 == 0 {
+            // The scene knows it by a stamp of eight digits.
+            return false
+        }
+        // The marks of a stitching area are not where they were before within it.
+        if here != NONE { if s.items[here.to_u64()].kind == STITCHING { return false } }
+        at.push(here)
+    }
+    for k in 0..moves.len() {
+        if at[k] == NONE { continue }
+        let r = (at[k].to_u64(), end_of(s, at[k].to_u64()))
+        let (dx, dy) = (moves[k].dx, moves[k].dy)
+        for i in r.0..r.1 {
+            let t = s.items[i]
+            if s.placed[i] {
+                t.at_x += dx
+                t.at_y += dy
+            }
+            if s.drawn[i] {
+                t.x0 += dx
+                t.y0 += dy
+                t.x1 += dx
+                t.y1 += dy
+            } else {
+                t.x0 = t.at_x
+                t.y0 = t.at_y
+                t.x1 = t.at_x
+                t.y1 = t.at_y
+            }
+            s.items[i] = t
+        }
+        for j in prim_at(s, r.0)..prim_at(s, r.1) {
+            let p = s.prims[j]
+            if pointed(p) {
+                let first = p.first.to_u64()
+                for q in first..first + p.count.to_u64() {
+                    let c = s.points[q]
+                    s.points[q] = Pt { x: c.x + dx, y: c.y + dy }
+                }
+                continue
+            }
+            p.x0 += dx
+            p.y0 += dy
+            // The others hold sizes there.
+            if p.kind == LINE || p.kind == ARC {
+                p.x1 += dx
+                p.y1 += dy
+            }
+            if p.kind == ARC {
+                p.x2 += dx
+                p.y2 += dy
+            }
+            s.prims[j] = p
+        }
+        loosen(mut s, r.0)
+    }
+    true
+}
+
+/// Whether `moved` moves all that is drawn of this item by the same distance, to the nanometre. Not
+/// so where a place is worked out of several others, or where KiCad moves a part twice.
+priv fn rigid(src: str, nodes: [kicad_sexpr.Node]) -> bool {
+    let kind = head(src, nodes, 0)
+    if kind == "footprint" || kind == "module" {
+        let held = false
+        let j: u64 = 2
+        while j < nodes.len() {
+            let h = head(src, nodes, j)
+            if h == "at" && j + 3 < nodes[j].after { held = true }
+            else if h == "transform" {
+                let .Some(t) = kicad_sexpr.child(src, nodes, j, "translate") else { return false }
+                if t + 3 >= nodes[t].after { return false }
+                held = true
+            } else if h == "barcode" || h == "image" || h == "fp_text_box" || h == "table" || h == "drill_chart" || h == "stackup_table" { return false }
+            j = nodes[j].after
+        }
+        return held
+    }
+    if kind == "generated" {
+        let .Some(t) = kicad_sexpr.child(src, nodes, 0, "type") else { return true }
+        if t + 2 >= nodes[t].after { return false }
+        let word = src[nodes[t + 2].start..nodes[t + 2].end]
+        return word != "via_stitch" && word != "\"via_stitch\""
+    }
+    kind == "segment" || kind == "arc" || kind == "via" || kind == "zone" || kind == "dimension" || kind == "target" || kind == "point" || kind == "image" ||
+        kind == "gr_line" || kind == "gr_arc" || kind == "gr_circle" || kind == "gr_rect" || kind == "gr_poly" || kind == "gr_curve" || kind == "gr_text"
+}
+
+/// `moved`, and whether a scene may `slide` the item instead of drawing the new text.
+pub fn carried(src: str, dx: i64, dy: i64, legacy: bool) -> (str, bool) fails { kicad_sexpr.Bad, Refused } {
+    let nodes = kicad_sexpr.parse(src)?
+    (moved_nodes(src, nodes, dx, dy, legacy)?, rigid(src, nodes))
+}
+
+priv struct Token { from: u64, to: u64 }
+
+/// The next word, string or bracket of `t` from `i`, or one without length at its end.
+priv fn token(t: [u8], start: u64) -> Token {
+    let i = start
+    while i < t.len() && t[i] <= 32 { i += 1 }
+    let from = i
+    if i >= t.len() { return Token { from, to: from } }
+    let c = t[i]
+    i += 1
+    if c == '(' || c == ')' { return Token { from, to: i } }
+    if c == '"' {
+        while i < t.len() && t[i] != '"' { i += if t[i] == '\\' { 2 } else { 1 } }
+        return Token { from, to: std.num.min(i + 1, t.len()) }
+    }
+    while i < t.len() && t[i] > 32 && t[i] != '(' && t[i] != ')' && t[i] != '"' { i += 1 }
+    Token { from, to: i }
+}
+
+priv fn alike(a: [u8], x: Token, b: [u8], y: Token) -> bool {
+    if x.to - x.from != y.to - y.from { return false }
+    for k in 0..x.to - x.from { if a[x.from + k] != b[y.from + k] { return false } }
+    true
+}
+
+priv fn is_word(t: [u8], x: Token, s: str) -> bool {
+    if x.to - x.from != s.len() { return false }
+    let w: [u8] = s
+    for k in 0..w.len() { if t[x.from + k] != w[k] { return false } }
+    true
+}
+
+/// A plain number, as `nano` reads it.
+priv fn metres(s: str, x: Token) -> Option<i64> {
+    let t: [u8] = s
+    if x.from >= x.to || !(t[x.from] == '-' || t[x.from] >= '0' && t[x.from] <= '9') { return .None }
+    for k in x.from + 1..x.to { if t[k] != '.' && (t[k] < '0' || t[k] > '9') { return .None } }
+    .Some(plain_nano(t, x.from, x.to) ?? nano(s[x.from..x.to]))
+}
+
+/// How far a track, an arc or a via went, when nothing else about it changed.
+pub fn slid(before: str, after: str) -> Option<Pt> {
+    if !before.starts_with("(segment") && !before.starts_with("(arc") && !before.starts_with("(via") { return .None }
+    // Nothing may stand around an item.
+    if !after.ends_with(")") { return .None }
+    let a: [u8] = before
+    let b: [u8] = after
+    let (i, j, depth) = (0u64, 0u64, 0u64)
+    let by: Option<Pt> = .None
+    loop {
+        let x = token(a, i)
+        let y = token(b, j)
+        if !alike(a, x, b, y) { return .None }
+        if x.from == x.to { return if depth == 0 { by } else { .None } }
+        i = x.to
+        j = y.to
+        let c = a[x.from]
+        // A comment, which runs to the end of its line.
+        if c == '#' || c == ';' { return .None }
+        if c == ')' {
+            if depth == 0 { return .None }
+            depth -= 1
+            continue
+        }
+        if c != '(' { continue }
+        depth += 1
+        if depth != 2 { continue }
+        let w = token(a, i)
+        if !is_word(a, w, "start") && !is_word(a, w, "mid") && !is_word(a, w, "end") && !is_word(a, w, "at") { continue }
+        let v = token(b, j)
+        if !alike(a, w, b, v) { return .None }
+        let (ax, bx) = (token(a, w.to), token(b, v.to))
+        let (ay, by_) = (token(a, ax.to), token(b, bx.to))
+        let .Some(x0) = metres(before, ax) else { return .None }
+        let .Some(y0) = metres(before, ay) else { return .None }
+        let .Some(x1) = metres(after, bx) else { return .None }
+        let .Some(y1) = metres(after, by_) else { return .None }
+        let d = Pt { x: x1 - x0, y: y1 - y0 }
+        if by is .Some(known) { if known.x != d.x || known.y != d.y { return .None } }
+        by = .Some(d)
+        i = ay.to
+        j = by_.to
+    }
+}

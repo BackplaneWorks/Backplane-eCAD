@@ -21,11 +21,88 @@ priv fn record_net(mut names: Vec<str>, mut seen: Set<str>, name: str) {
 
 // A footprint can own several pads. Walk all actual lists so comments,
 // property strings and net_name lookalikes never become net references.
-priv fn collect_nets(mut names: Vec<str>, mut seen: Set<str>, item_value: Option<Item>) {
-    let .Some(v) = item_value else { return }
+priv fn collect_nets(mut names: Vec<str>, mut seen: Set<str>, v: Item) {
     if v.fields.lookup("net") is .Some(name) { record_net(mut names, mut seen, name) }
     let .Some(s) = v.fields.get_view("sexpr") else { return }
     if !s.contains("net") { return }
+    if nets_of(s) is .Some(found) {
+        for name in found { record_net(mut names, mut seen, name) }
+        return
+    }
+    parsed_nets(mut names, mut seen, s.to_owned())
+}
+
+/// The names in the (net ...) lists of a text, read in one pass without its tree. .None where that
+/// does not tell: comments, or brackets that do not match.
+priv fn nets_of(s: str) -> Option<Vec<str>> {
+    let t: [u8] = s
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        i += 1
+        // Letters and digits come after the brackets, and are nearly all there is.
+        if c > ')' && c != ';' || c <= 32 { continue }
+        if c == '"' {
+            i = past_string(t, i)
+            if i > t.len() { return .None }
+            continue
+        }
+        if c == ')' {
+            if depth == 0 { return .None }
+            depth -= 1
+            continue
+        }
+        if c == '#' || c == ';' {
+            // Within a word it is a letter like any other.
+            if i < 2 { return .None }
+            let p = t[i - 2]
+            if p <= 32 || p == '"' || p == '(' || p == ')' { return .None }
+            continue
+        }
+        if c != '(' { continue }
+        depth += 1
+        if i < t.len() && t[i] <= 32 { return .None }
+        if i + 3 >= t.len() || t[i] != 'n' || t[i + 1] != 'e' || t[i + 2] != 't' { continue }
+        let (a, b) = word_at(t, i + 3)
+        if a == i + 3 && t[a] != '"' || a == b { continue }
+        // (net number "name") of old, or (net "name").
+        let (c, d) = word_at(t, b)
+        let (from, to) = if c == d { (a, b) } else { (c, d) }
+        let (e, _) = word_at(t, to)
+        if e >= t.len() || t[e] != ')' { continue }
+        if t[from] == '"' { out.push(std.json.decode<str>(s[from..to]) ?? s[from + 1..to - 1].clone()) }
+        else if s[from..to] != "0" { out.push(s[from..to].clone()) }
+    }
+    if depth == 0 { .Some(out) } else { .None }
+}
+
+/// After the string whose first letter is at `i`, or beyond the end when it does not close.
+priv fn past_string(t: [u8], start: u64) -> u64 {
+    let i = start
+    while i < t.len() {
+        if t[i] == '"' { return i + 1 }
+        i += if t[i] == '\\' { 2 } else { 1 }
+    }
+    t.len() + 1
+}
+
+/// The word or string next from `i`. Nothing, where the next is a bracket, a comment or the end.
+priv fn word_at(t: [u8], start: u64) -> (u64, u64) {
+    let i = start
+    while i < t.len() && t[i] <= 32 { i += 1 }
+    if i >= t.len() || t[i] == '(' || t[i] == ')' || t[i] == '#' || t[i] == ';' { return (i, i) }
+    if t[i] == '"' {
+        let end = past_string(t, i + 1)
+        return if end > t.len() { (i, i) } else { (i, end) }
+    }
+    let j = i
+    while j < t.len() && t[j] > 32 && t[j] != '(' && t[j] != ')' && t[j] != '"' { j += 1 }
+    (i, j)
+}
+
+priv fn parsed_nets(mut names: Vec<str>, mut seen: Set<str>, s: str) {
     let nodes = kicad_sexpr.parse(s) ?? []
     for i in 0..nodes.len() {
         let list = nodes[i]

@@ -1,0 +1,120 @@
+namespace kicad_ffi
+
+priv fn mid(n: u64) -> str { "10000000-0000-4000-8000-00000000000$n" }
+
+priv fn yard() -> Vec<str> {
+    ["(footprint \"R\" (layer \"F.Cu\") (uuid \"${mid(1)}\") (at 10.123457 20.7 37.5) (property \"Reference\" \"R1\" (at 0 -1 37.5) (layer \"F.SilkS\")) (pad \"1\" smd roundrect (at -1.1 0.3 37.5) (size 1.3 0.7) (layers \"F.Cu\") (roundrect_rratio 0.23) (net \"A\")) (pad \"2\" thru_hole circle (at 1.1 0.3) (size 1.3 1.3) (drill 0.5) (layers \"*.Cu\") (net \"B\")))",
+        "(segment (start 1 2) (end -3.5 4) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"${mid(2)}\"))",
+        "(via (at 8 8.25) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"A\") (uuid \"${mid(3)}\"))",
+        "(zone (net \"A\") (layers \"F.Cu\") (uuid \"${mid(4)}\") (hatch edge 0.5) (polygon (pts (xy 0 0) (xy 30 0) (xy 30 30))) (filled_polygon (layer \"F.Cu\") (pts (xy 1 0.5) (xy 29 0.5) (xy 29.5 28))))",
+        "(gr_arc (start 40 1) (mid 42 3) (end 40.5 6) (stroke (width 0.05) (type solid)) (layer \"B.Cu\") (uuid \"${mid(5)}\"))",
+        "(gr_text \"Hi\" (at 15 16.5 30) (layer \"F.SilkS\") (uuid \"${mid(6)}\") (effects (font (size 1.5 1.2) (thickness 0.2))))"]
+}
+
+priv fn yard_board(items: Vec<str>) -> str { "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user)) ${std.text.join(items, "\n")})" }
+
+priv fn seat(board: str) -> Session fails { kicad_sexpr.Bad, kicad_scene.Unsupported } {
+    Session { source: kicad_doc.open(board)?, scene: kicad_scene.build(board.clone())?, fresh: true, saved: 0, txs: [], last_tx: 0, error: "" }
+}
+
+/// What claims were before there was a shorter way: a board of its own for each text.
+priv fn claimed(s: Session, k: u64, mut out: Vec<kicad_doc.Region>) {
+    for e in [kicad_doc.sexpr(s.source.doc, s.txs[0].edits[k].id) ?? "", if s.txs[0].edits[k].value is .Some(v) { v.fields.get_view("sexpr") ?? "" } else { "" }] {
+        if !e.is_empty() { if kicad_scene.reach(s.scene, e) is .Some(r) { out.push(region_of(r)) } }
+    }
+}
+
+/// The scene as it is now, but for the order of points and letters, which is not told.
+priv fn shown_as(s: Session, board: str) -> bool fails { kicad_sexpr.Bad, kicad_scene.Unsupported } {
+    let f = kicad_scene.build(board.clone())?
+    if f.items.len() != s.scene.items.len() || f.prims.len() != s.scene.prims.len() { return false }
+    for i in 0..f.items.len() {
+        let (a, b) = (f.items[i], s.scene.items[i])
+        if a.x0 != b.x0 || a.y0 != b.y0 || a.x1 != b.x1 || a.y1 != b.y1 || a.at_x != b.at_x || a.at_y != b.at_y || a.uuid_lo != b.uuid_lo || a.net_len != b.net_len { return false }
+    }
+    for i in 0..f.prims.len() {
+        let (a, b) = (f.prims[i], s.scene.prims[i])
+        if a.kind != b.kind || a.layer != b.layer || a.item != b.item || a.x0 != b.x0 || a.y0 != b.y0 || a.x1 != b.x1 || a.y1 != b.y1 || a.x2 != b.x2 || a.y2 != b.y2 || a.count != b.count { return false }
+        if a.kind != kicad_scene.POLYGON && a.kind != kicad_scene.POLYLINE && a.kind != kicad_scene.BEZIER { continue }
+        for k in 0..a.count.to_u64() {
+            let (p, q) = (f.points[a.first.to_u64() + k], s.scene.points[b.first.to_u64() + k])
+            if p.x != q.x || p.y != q.y { return false }
+        }
+    }
+    true
+}
+
+priv fn counts_hold(s: Session) -> bool {
+    let i = info(s)
+    i.undo_count == kicad_doc.inspect(s.source.doc, false).len() && i.redo_count == kicad_doc.inspect(s.source.doc, true).len()
+}
+
+test "a commit claims what reach says, for few edits and for many, moved, put, turned and deleted" {
+    provide { std.sys.Host } {
+        // The long run has more than the number of edits from which the scene is read once for all.
+        for rounds in [1u64, 5] {
+            let s = seat(yard_board(yard()))?
+            let seen = s.source.doc.seq
+            for turn_no in 0..3u64 {
+                let tx = begin(mut s, "", "move")
+                for r in 0..rounds {
+                    for n in 1..7u64 {
+                        let (hi, lo) = kicad_scene.uuid_parts(mid(n))
+                        if n == 2 || n == 3 && turn_no == 1 {
+                            // As the canvas does, which writes the new text itself.
+                            let text = kicad_scene.moved(staged(s, tx, mid(n)) ?? "", 1_000_001, -7, false) catch { _ => "" }
+                            stage(mut s, 0, mid(n), move text)
+                        } else if n == 6 && turn_no == 1 { assert turn(mut s, tx, hi, lo, 90_000_000, 5, 5, 0, 0) == OK }
+                        else { assert turn(mut s, tx, hi, lo, 0, 0, 0, 1_000_001 + r.to_i64(), 2_000_003) == OK }
+                    }
+                }
+                if turn_no == 2 {
+                    let (hi, lo) = kicad_scene.uuid_parts(mid(5))
+                    assert remove(mut s, tx, hi, lo) == OK
+                    stage(mut s, 0, mid(7), yard()[1].replace(mid(2), mid(7)))
+                }
+                let want: Vec<kicad_doc.Region> = []
+                for k in 0..s.txs[0].edits.len() { claimed(s, k, mut want) }
+                let rev: u64 = 0
+                assert commit(mut s, tx, mut rev) == OK && rev == seen + turn_no + 1
+                let c = kicad_doc.changes(s.source.doc, rev - 1)
+                assert c[0].regions == want && want.len() >= 12 * rounds
+                assert refresh(mut s) && counts_hold(s)
+                assert shown_as(s, text_of(s) ?? "")?
+            }
+            for back in [true, true, true, false, false, true] {
+                assert step(mut s, "", back) == OK && refresh(mut s) && counts_hold(s)
+                assert shown_as(s, text_of(s) ?? "")?
+            }
+        }
+    }
+}
+
+test "an item that moves twice in a transaction moves by both, and one put in between is drawn anew" {
+    provide { std.sys.Host } {
+        let s = seat(yard_board(yard()))?
+        let tx = begin(mut s, "", "move")
+        let (hi, lo) = kicad_scene.uuid_parts(mid(1))
+        assert turn(mut s, tx, hi, lo, 0, 0, 0, 5, 6) == OK && turn(mut s, tx, hi, lo, 0, 0, 0, 10, 20) == OK
+        assert s.txs[0].edits[1].shift == .Some(kicad_doc.Shift { x: 15, y: 26 })
+        stage(mut s, 0, mid(1), yard()[0].replace("37.5", "40"))
+        assert s.txs[0].edits[2].shift is .None && turn(mut s, tx, hi, lo, 0, 0, 0, 10, 20) == OK
+        assert s.txs[0].edits[3].shift is .None
+        let rev: u64 = 0
+        assert commit(mut s, tx, mut rev) == OK && refresh(mut s) && shown_as(s, text_of(s) ?? "")?
+        assert (text_of(s) ?? "").contains("(at 10.123467 20.70002 40)")
+    }
+}
+
+test "a move of an item that somebody else wrote since is refused as before" {
+    provide { std.sys.Host } {
+        let s = seat(yard_board(yard()))?
+        let (hi, lo) = kicad_scene.uuid_parts(mid(1))
+        let mine = begin(mut s, "", "move")
+        let other = begin(mut s, "agent", "move")
+        assert turn(mut s, mine, hi, lo, 0, 0, 0, 5, 6) == OK && turn(mut s, other, hi, lo, 0, 0, 0, 50, 60) == OK
+        let rev: u64 = 0
+        assert commit(mut s, mine, mut rev) == OK && commit(mut s, other, mut rev) == E_STALE && rev == 1
+        assert refresh(mut s) && shown_as(s, text_of(s) ?? "")?
+    }
+}

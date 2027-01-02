@@ -17,6 +17,34 @@ pub struct Source {
     pub drops_settled: bool = false
     // What the root's own (version ...) says, 0 without one.
     version: u64 = 0
+    /// The span of each item of the file, for `deltas`, which makes it when it is first asked.
+    filed: Map<str, u64> = Map.new()
+    filing: bool = false
+    /// Whether the file has nameless teardrops.
+    nameless: bool = false
+}
+
+/// Get ready to tell `deltas`, which otherwise the first one has to wait for.
+pub fn file_spans(mut src: Source) {
+    if src.filing { return }
+    src.filing = true
+    src.nameless = false
+    src.filed.clear()
+    for k in 0..src.spans.len() {
+        if src.spans[k].id.is_empty() { src.nameless = true } else { src.filed.insert(src.spans[k].id.clone(), k) }
+    }
+}
+
+/// The items that `render` puts after those of the file, the oldest first.
+priv fn unfiled(src: Source, seen: Set<str>) -> Vec<str> {
+    let found: Vec<(u64, str)> = []
+    for id in src.doc.items.keys_view() {
+        if !seen.contains(id) { found.push((if src.doc.born.lookup(id) is .Some(b) { b.n } else { 0 }, id.clone())) }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<str> = Vec.with_capacity(found.len())
+    for f in found { out.push(f.1.clone()) }
+    out
 }
 
 /// A document with nothing in it, to stand where a real one is lent out.
@@ -262,61 +290,89 @@ pub fn render(src: Source) -> str fails { kicad_sexpr.Bad } {
 }
 
 /// One item of a board that is not as it was at an earlier revision. `text` is .None for one
-/// that is gone. `last` marks a new one, which `render` puts after all items of the file.
-pub struct Delta { pub id: str, pub text: Option<str>, pub last: bool }
+/// that is gone. `last` marks a new one, which `render` puts after all others. One that is not
+/// `last` and was not there is back from a delete, at the place it had. One that came and went is
+/// told as `last` without a text, for the place that it gets if it comes back.
+/// `shift` is there for one that only moved since, and then its text is left out.
+pub struct Delta { pub id: str, pub text: Option<str>, pub last: bool, pub shift: Option<Shift> = .None }
+
+/// What the log says of an item over some steps: whether it was there before them, and how far it
+/// went if it did nothing else.
+@derive(Copy)
+priv struct Past { was: bool, went: Option<Shift> = .None }
 
 /// What `render` gives differently since revision `since`, for a host that keeps something made of
-/// it. .None when it takes the whole text to tell: symbols, sections of the file, and teardrops
-/// that a deleted track hides.
-pub fn deltas(src: Source, since: u64) -> Option<Vec<Delta>> {
+/// it. .None when it takes the whole text to tell: symbols, the sections of the file that say how
+/// items are drawn, and teardrops that a deleted track hides.
+pub fn deltas(mut src: Source, since: u64) -> Option<Vec<Delta>> {
     if !src.doc.multi_root.is_empty() || src.doc.sheet || src.doc.definitions || since > src.doc.seq || lost(src.doc, since) { return .None }
-    let old: Map<str, bool> = Map.new()
-    let gone: Set<str> = Set.new()
+    let seen: Map<str, u64> = Map.new()
+    let old: Vec<Past> = []
     for k in since..src.doc.seq {
         let c = src.doc.log[k % 4096]
-        for id in c.created { if !old.contains(id) { old.insert(id.clone(), false) } }
-        for id in c.modified { if !old.contains(id) { old.insert(id.clone(), true) } }
-        for id in c.deleted {
-            let _ = gone.insert(id.clone())
-            if !old.contains(id) { old.insert(id.clone(), true) }
+        for id in c.created {
+            if seen.contains(id) { continue }
+            seen.insert(id.clone(), old.len())
+            old.push(Past { was: false })
         }
-    }
-    for id in old.keys_view() { if is_section_id(id) { return .None } }
-    let drops = src.doc.items.contains(section_id("teardrops"))
-    let filed: Set<str> = Set.new()
-    for span in src.spans {
-        if span.id.is_empty() { drops = true }
-        else if old.contains(span.id) { let _ = filed.insert(span.id.clone()) }
-    }
-    if drops && !src.drops_settled { return .None }
-    let out: Vec<Delta> = []
-    let added: Vec<str> = []
-    for id in old.keys_view() {
-        let was = old.lookup(id) ?? false
-        if src.doc.items.get_view(id) is .Some(v) {
-            // An addition that is displayed keeps its place, as a swap does. One
-            // that went and came back stands after the others now.
-            let last = !filed.contains(id)
-            if last && was {
-                if gone.contains(id) { return .None }
-                last = false
+        for i in 0..c.modified.len() {
+            let id = c.modified[i]
+            let step: Option<Shift> = if i < c.shifts.len() { c.shifts[i] } else { .None }
+            if seen.lookup(id) is .Some(j) {
+                let d = old[j].went
+                old[j].went = .None
+                if d is .Some(x) { if step is .Some(y) { old[j].went = .Some(Shift { x: x.x + y.x, y: x.y + y.y }) } }
+            } else {
+                seen.insert(id.clone(), old.len())
+                old.push(Past { was: true, went: step })
             }
-            if last { added.push(id.clone()) }
-            else { out.push(Delta { id: id.clone(), text: v.fields.lookup("sexpr"), last: false }) }
-        } else if was { out.push(Delta { id: id.clone(), text: .None, last: false }) }
-    }
-    // Several unseen commits may delete and re-add an item. Append in
-    // render order, even when that differs from first appearance in the log.
-    if added.len() > 1 {
-        added.clear()
-        for id in src.doc.items.keys_view() {
-            if old.contains(id) && !filed.contains(id) { added.push(id.clone()) }
+        }
+        for id in c.deleted {
+            if seen.lookup(id) is .Some(j) {
+                old[j].went = .None
+            } else {
+                seen.insert(id.clone(), old.len())
+                old.push(Past { was: true })
+            }
         }
     }
-    for id in added {
-        if src.doc.items.get_view(id) is .Some(v) {
-            out.push(Delta { id: id.clone(), text: v.fields.lookup("sexpr"), last: true })
+    file_spans(mut src)
+    let drops = (src.nameless || src.doc.items.contains(section_id("teardrops"))) && !src.drops_settled
+    let out: Vec<Delta> = Vec.with_capacity(old.len())
+    let added: Vec<(u64, str)> = []
+    let at: u64 = 0
+    // The keys come in the order in which they went in.
+    for id in seen.keys_view() {
+        let o = old[at]
+        at += 1
+        if is_section_id(id) {
+            if is_drawn_section(id) { return .None }
+            continue
         }
+        let there = src.doc.items.contains(id)
+        let span = src.filed.lookup(id)
+        // The teardrops of the file depend on which of its tracks are left.
+        if drops && o.was != there { if span is .Some(k) { if src.text[src.spans[k].start..src.spans[k].end].starts_with("(segment") { return .None } } }
+        // One that is back from an earlier delete has its place already.
+        if !o.was && span is .None { if src.doc.born.lookup(id) is .Some(b) { if b.seq > since {
+            added.push((b.n, id.clone()))
+            continue
+        } } }
+        if !there {
+            if o.was { out.push(Delta { id: id.clone(), text: .None, last: false }) }
+            continue
+        }
+        if o.went is .Some(_) {
+            out.push(Delta { id: id.clone(), text: .None, last: false, shift: o.went })
+            continue
+        }
+        if src.doc.items.get_view(id) is .Some(v) { out.push(Delta { id: id.clone(), text: v.fields.lookup("sexpr"), last: false }) }
+    }
+    // As `render` has them, even when that differs from first appearance in the log.
+    added.sort_by { a, b => a.0.cmp(b.0) }
+    for a in added {
+        let text: Option<str> = if src.doc.items.get_view(a.1) is .Some(v) { v.fields.lookup("sexpr") } else { .None }
+        out.push(Delta { id: a.1.clone(), text: move text, last: true })
     }
     .Some(out)
 }
@@ -375,8 +431,7 @@ pub fn render_for_drop_update(src: Source, before: Source) -> str fails { kicad_
     let stale = if !remade && !before.drops_settled && seen.contains("") { stale_drops(before, 0, src.text, src.spans) } else { Set.new() }
     let added = ""
     if src.doc.sheet {
-        for id in src.doc.items.keys_view() {
-            if seen.contains(id) { continue }
+        for id in unfiled(src, seen) {
             if src.doc.items.get_view(id) is .Some(v) {
                 if definition_name(v.fields.lookup("sexpr") ?? "") is .None { continue }
                 added.push("\n\t\t")
@@ -430,7 +485,7 @@ pub fn render_for_drop_update(src: Source, before: Source) -> str fails { kicad_
         cursor = at
     }
     result.push(src.text[cursor..src.close])
-    for id in src.doc.items.keys_view() {
+    for id in unfiled(src, seen) {
         if !seen.contains(id) {
             if src.doc.items.get_view(id) is .Some(v) {
                 if id == made && !src.doc.sheet {
@@ -539,6 +594,7 @@ pub fn index_eco_footprints(mut src: Source, owners: Map<str, str>) -> bool {
         fields.insert("sexpr", src.text[s.start..s.end].clone())
         src.doc.items.insert(s.id.clone(), Item { fields: move fields })
     }
+    src.filing = false
     src.spans.append_move(move spans)
     src.spans.sort_by { a, b => a.start.cmp(b.start) }
     true
@@ -553,6 +609,7 @@ pub fn cancel_eco_index(mut src: Source, owners: Map<str, str>) {
             let _ = src.doc.items.remove(s.id)
         }
     }
+    src.filing = false
     src.spans.retain { s => !remove.contains(s.id) }
 }
 

@@ -13,6 +13,25 @@ priv struct MovedQuery {
 @derive(std.Json)
 priv struct MovedHit { item: str, uuid: str }
 
+/// The slot of each uuid, in small letters. NONE for one that several items have. Edits keep it up, so
+/// that a host may ask for it on opening and never wait for it again.
+pub fn index_ids(mut snap: Snapshot) {
+    if !snap.move_ids.is_empty() { return }
+    for i in 0..snap.board.items.len() {
+        if snap.board.items[i].uuid.is_empty() { continue }
+        let id = snap.board.items[i].uuid.lower()
+        let slot = if snap.move_ids.contains(id) { pcbnew.board.NONE } else { i }
+        snap.move_ids.insert(move id,slot)
+    }
+}
+
+/// The slot of the one item with this uuid.
+pub fn slot_of(mut snap: Snapshot,uuid: str) -> Option<u64> {
+    index_ids(mut snap)
+    let .Some(i) = snap.move_ids.lookup(uuid) else { return .None }
+    if i == pcbnew.board.NONE { .None } else { .Some(i) }
+}
+
 /// Rigid translation preview. Source slots and obstacle trees remain fixed.
 /// Rebuild the UUID lookup only when splice/delete/restore changes slots.
 pub fn snapshot_moved_hits(mut snap: Snapshot,input: str) -> Option<str> fails { std.json.Bad } {
@@ -22,14 +41,7 @@ pub fn snapshot_moved_hits(mut snap: Snapshot,input: str) -> Option<str> fails {
         if v < 0 || v > 1000000000 { return .None }
     }
     for v in [m.dx,m.dy] { if v < -4294967295 || v > 4294967295 { return .None } }
-    if snap.move_ids.is_empty() {
-        for i in 0..snap.board.items.len() {
-            let id = snap.board.items[i].uuid.lower()
-            if id.is_empty() { continue }
-            let slot = if snap.move_ids.lookup(id).is_some() { pcbnew.board.NONE } else { i }
-            snap.move_ids.insert(move id,slot)
-        }
-    }
+    index_ids(mut snap)
     let skip: Set<u64> = Set.new()
     let slots: Vec<u64> = []
     let d = pcbnew.geom.pt(m.dx,m.dy)
@@ -59,6 +71,7 @@ pub fn snapshot_moved_hits(mut snap: Snapshot,input: str) -> Option<str> fails {
         let .Some(state) = configure(snap.board,q) else { return .None }
         snap.configured = [move state]
     }
+    pack_rules(mut snap.configured[0])
     .Some(configured_moves(mut snap.configured[0],slots,skip,d,m.slack))
 }
 

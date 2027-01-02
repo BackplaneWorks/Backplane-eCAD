@@ -131,3 +131,88 @@ pub fn within(tree: RTree, target: Box, clearance: u64) -> Vec<u64> {
     }
     hits
 }
+
+/// The id of an entry that `renumber` dropped.
+pub const GONE: u64 = 0xffff_ffff_ffff_ffff
+/// For `renumber`: the entries from here on are gone.
+pub const DROPPED: i64 = -9223372036854775808
+
+/// Give the entries other ids without sorting them again: each adds the number of the last of `steps`
+/// at or before it. The steps stand in order of their first id.
+pub fn renumber(mut tree: RTree, steps: [(u64, i64)]) {
+    for k in 0..tree.entries.len() {
+        let id = tree.entries[k].id
+        if id != GONE { tree.entries[k].id = stepped(id, steps) }
+    }
+}
+
+/// What `renumber` makes of one id.
+pub fn stepped(id: u64, steps: [(u64, i64)]) -> u64 {
+    let (lo, hi) = (0u64, steps.len())
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if steps[m].0 <= id { lo = m + 1 } else { hi = m }
+    }
+    if lo == 0 { return id }
+    let by = steps[lo - 1].1
+    if by == DROPPED { GONE } else { (id.to_i64() + by).to_u64() }
+}
+
+/// How far a box goes to one side: left, up, right, down.
+priv fn side(a: Box, k: u32) -> i64 {
+    if k == 0 { 0 - a.lo.x } else if k == 1 { 0 - a.lo.y } else if k == 2 { a.hi.x } else { a.hi.y }
+}
+
+priv fn furthest(tree: RTree, keep: |u64| -> bool, k: u32, level: u64, index: u64, mut best: Option<i64>) {
+    let page = tree.levels[level][index]
+    if best is .Some(b) { if side(page.area, k) <= b { return } }
+    if level == 0 {
+        for i in page.first..page.end {
+            let e = tree.entries[i]
+            let v = side(e.area, k)
+            if best is .Some(b) { if v <= b { continue } }
+            if e.id != GONE && keep(e.id) { best = .Some(v) }
+        }
+        return
+    }
+    // The most promising one first, and then hardly any other is looked into.
+    let first = page.first
+    for i in page.first + 1..page.end { if side(tree.levels[level - 1][i].area, k) > side(tree.levels[level - 1][first].area, k) { first = i } }
+    furthest(tree, keep, k, level - 1, first, mut best)
+    for i in page.first..page.end { if i != first { furthest(tree, keep, k, level - 1, i, mut best) } }
+}
+
+/// The box around the entries that `keep` takes.
+pub fn cover(tree: RTree, keep: |u64| -> bool) -> Option<Box> {
+    if tree.levels.is_empty() { return .None }
+    let out: Vec<i64> = []
+    for k in 0..4u32 {
+        let best: Option<i64> = .None
+        furthest(tree, keep, k, tree.levels.len() - 1, 0, mut best)
+        out.push(best ?? return .None)
+    }
+    .Some(Box { lo: Point { x: 0 - out[0], y: 0 - out[1] }, hi: Point { x: out[2], y: out[3] } })
+}
+
+test "renumbering and cover agree with the plain list" {
+    let list: Vec<Entry> = []
+    for k in 0..900u64 {
+        let x = ((k * 7919) % 1009).to_i64()
+        let y = ((k * 104729) % 1013).to_i64()
+        list.push(Entry { area: bounds(Point { x, y }, Point { x: x + (k % 13).to_i64(), y: y + (k % 7).to_i64() }), id: k })
+    }
+    let tree = pack(list.clone())
+    for m in [1u64, 2, 5, 97, 2000] {
+        let want: Option<Box> = .None
+        for e in list { if e.id % m == m / 2 { want = .Some(if want is .Some(w) { merge(w, e.area) } else { e.area }) } }
+        assert cover(tree, { id => id % m == m / 2 }) == want
+    }
+    let steps: Vec<(u64, i64)> = [(10, DROPPED), (12, -2), (500, 3), (700, DROPPED), (700, 5)]
+    renumber(mut tree, steps)
+    let all = query(tree, Box { lo: Point { x: -1, y: -1 }, hi: Point { x: 9999, y: 9999 } })
+    all.sort()
+    let want: Vec<u64> = []
+    for k in 0..900u64 { want.push(if k < 10 { k } else if k < 12 { GONE } else if k < 500 { k - 2 } else if k < 700 { k + 3 } else { k + 5 }) }
+    want.sort()
+    assert all == want
+}

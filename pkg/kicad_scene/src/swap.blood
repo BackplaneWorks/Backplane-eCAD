@@ -1,104 +1,195 @@
 namespace kicad_scene
 
 /// A root item of a board that is to be drawn anew. `text` is .None for one that is gone, `last`
-/// marks one the scene does not have yet.
+/// marks one the scene never had. It may be gone already, and then only has its place kept.
 pub struct Swap { pub id: str, pub text: Option<str>, pub last: bool }
+
+/// Where a root item with an id begins, or for one that is gone, where it would if it came back.
+/// Seats stand in the order of the file, so that it does come back there.
+@derive(Copy)
+priv struct Seat { at: u64, live: bool }
+
+/// In place of a seat, for an id that several items have.
+priv const TWICE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Get ready for edits, which otherwise the first one has to wait for.
+pub fn seat_all(mut s: Scene) {
+    if s.seated { return }
+    s.seated = true
+    for i in 0..s.items.len() {
+        let t = s.items[i]
+        if t.parent != NONE || t.uuid_hi | t.uuid_lo == 0 { continue }
+        let id = (t.uuid_hi, t.uuid_lo)
+        if s.seat_of.contains(id) { s.seat_of.insert(id, TWICE) } else { s.seat_of.insert(id, s.seats.len()) }
+        s.seats.push(Seat { at: i, live: true })
+    }
+}
+
+/// The root item with this id and the end of its children. .None when none or several have it.
+pub fn whereabouts(mut s: Scene, hi: u64, lo: u64) -> Option<(u64, u64)> {
+    seat_all(mut s)
+    let .Some(q) = s.seat_of.lookup((hi, lo)) else { return .None }
+    if q == TWICE { return .None }
+    if !s.seats[q].live { return .None }
+    .Some((s.seats[q].at, end_of(s, s.seats[q].at)))
+}
+
+/// Draw each text by itself, with the layers and nets of `s`. `range` gets the items of each.
+/// .None when one is not one item of the id it goes by.
+priv fn drafted(mut s: Scene, swaps: [Swap], ids: [(u64, u64)], mut range: Vec<(u64, u64)>) -> Option<Scene> {
+    let src = "(kicad_pcb (version ${s.version})${s.context})"
+    let nodes = kicad_sexpr.parse(src) catch { _ => return .None }
+    let b = blank(move src, move nodes, BOARD)
+    b.out.version = s.version
+    b.legacy = s.version < 20260616
+    board(mut b)
+    b.nets = std.mem.replace(mut s.nets, Map.new())
+    let good = true
+    for k in 0..swaps.len() {
+        let from = b.out.items.len()
+        if swaps[k].text is .Some(t) {
+            let read = kicad_sexpr.parse(t) catch { _ => { good = false; break } }
+            if read.is_empty() || read[0].after != read.len() { good = false; break }
+            b.src = t.clone()
+            b.nodes = move read
+            b.item = NONE
+            b.vars.clear()
+            if b.nodes[0].list { board_item(mut b, 0) }
+            for i in from..b.out.items.len() {
+                let n = b.out.items[i]
+                if n.parent != NONE { continue }
+                if i != from || n.uuid_hi != ids[k].0 || n.uuid_lo != ids[k].1 { good = false }
+            }
+        }
+        if !good { break }
+        range.push((from, b.out.items.len()))
+    }
+    let B { out, nets, .. } = move b
+    s.nets = move nets
+    if !good { return .None }
+    index(mut out)
+    .Some(move out)
+}
 
 /// Rebuild only the given items of a board's scene. False leaves the scene as it was, and it has to
 /// be built from the whole text. Indices of items and primitives move, `ready` is left to call.
+///
+/// Items that keep their number of children and primitives are written over, and new ones go to the
+/// end. The arrays are one piece each and in the order of the file, so after an item that is gone,
+/// is back or has another size, what follows moves up or down; nothing of it is read again.
 pub fn swapped(mut s: Scene, swaps: [Swap]) -> bool {
     // Boards of before 5.99 are read with other layer names.
     if s.kind != BOARD || s.version < 20200922 { return false }
-    if s.waste > 500_000 + s.points.len() / 2 { return false }
     if swaps.is_empty() { return true }
-    let doc = "(kicad_pcb (version ${s.version})"
-    doc.push(s.context)
-    doc.push(s.numbered)
-    let which: Map<u64, u64> = Map.new()
-    let ids: Vec<(u64, u64)> = []
-    for k in 0..swaps.len() {
-        let (hi, lo) = uuid_parts(swaps[k].id)
-        if which.contains(hi ^ lo) { return false }
-        which.insert(hi ^ lo, k)
-        ids.push((hi, lo))
-        if swaps[k].text is .Some(t) {
-            doc.push("\n")
-            doc.push(t)
-        }
+    seat_all(mut s)
+    let ids: Vec<(u64, u64)> = Vec.with_capacity(swaps.len())
+    let seen: Set<(u64, u64)> = Set.new()
+    for w in swaps {
+        let id = uuid_parts(w.id)
+        if !seen.insert(id) { return false }
+        ids.push(id)
     }
-    doc.push(")")
-    let one = try { build(move doc)? } catch { _ => return false }
+    let new: Vec<(u64, u64)> = Vec.with_capacity(swaps.len())
+    let .Some(one) = drafted(mut s, swaps, ids, mut new) else { return false }
     // The first stitching area brings a layer of its own.
     if stitched_in(one) && !stitched_in(s) { return false }
-    let .Some(old) = roots(s, which, ids, false) else { return false }
-    let .Some(new) = roots(one, which, ids, true) else { return false }
-    let same = true
-    for k in 0..swaps.len() {
-        if old[k] is .None {
-            // It draws nothing, or the scene knows it by a stamp of eight digits.
-            if swaps[k].id.starts_with("00000000-0000-0000-0000-0000") { return false }
-            if new[k] is .None { continue }
-            if !swaps[k].last { return false }
-            same = false
-            continue
-        }
-        let (a, b) = old[k] ?? (0, 0)
-        if new[k] is .None {
-            same = false
-            continue
-        }
-        let (c, d) = new[k] ?? (0, 0)
-        if b - a != d - c || prim_at(s, b) - prim_at(s, a) != prim_at(one, d) - prim_at(one, c) { same = false }
-    }
-    let point = s.points.len()
-    let letter = s.strings.len().to_u32()
-    for p in one.points { s.points.push(p) }
-    s.strings.push_bytes(one.strings.view_of())
-    s.waste += letters(one)
-    for k in 0..swaps.len() {
-        if old[k] is .Some(r) {
-            for p in prim_at(s, r.0)..prim_at(s, r.1) { s.waste += if pointed(s.prims[p]) { s.prims[p].count.to_u64() } else { 0 } }
-        }
-    }
-    s.sorted = false
-    let shift = Shift { point: point.to_u32(), letter, item: 0, prim: 0 }
-    if same {
-        for k in 0..swaps.len() {
-            let .Some(r) = old[k] else { continue }
-            let .Some(n) = new[k] else { continue }
-            shift.item = r.0.to_i64() - n.0.to_i64()
-            shift.prim = prim_at(s, r.0).to_i64() - prim_at(one, n.0).to_i64()
-            let at = prim_at(s, r.0)
-            let from = prim_at(one, n.0)
-            for i in 0..prim_at(one, n.1) - from { s.prims[at + i] = shifted(one.prims[from + i], shift) }
-            for i in 0..n.1 - n.0 {
-                s.items[r.0 + i] = settled(one.items[n.0 + i], shift)
-                s.drawn[r.0 + i] = one.drawn[n.0 + i]
-            }
-        }
-        return true
-    }
+    let over: Vec<u64> = []
+    // The seats to cut or fill, with the swap of each.
     let cuts: Vec<(u64, u64)> = []
-    for k in 0..swaps.len() { if old[k] is .Some(r) { cuts.push((r.0, k)) } }
-    cuts.sort_by { a, b => a.0.cmp(b.0) }
-    let to = Pile { items: Vec.with_capacity(s.items.len() + one.items.len()), prims: Vec.with_capacity(s.prims.len() + one.prims.len()), drawn: Vec.with_capacity(s.items.len() + one.items.len()) }
-    let still = Shift { point: 0, letter: 0, item: 0, prim: 0 }
-    let at: u64 = 0
-    for c in cuts {
-        let (a, b) = old[c.1] ?? (0, 0)
-        carry(mut to, s, at, a, still)
-        if new[c.1] is .Some(n) { carry(mut to, one, n.0, n.1, shift) }
+    let adds: Vec<u64> = []
+    for k in 0..swaps.len() {
+        let (c, d) = new[k]
+        let .Some(q) = s.seat_of.lookup(ids[k]) else {
+            // The scene may know it by a stamp of eight digits.
+            if swaps[k].id.starts_with("00000000-0000-0000-0000-0000") { return false }
+            // It draws nothing, before and now.
+            if c == d && !swaps[k].last { continue }
+            if !swaps[k].last { return false }
+            adds.push(k)
+            continue
+        }
+        if q == TWICE { return false }
+        if !s.seats[q].live {
+            if c != d { cuts.push((q, k)) }
+            continue
+        }
+        let a = s.seats[q].at
+        let b = end_of(s, a)
+        if b - a == d - c && prim_at(s, b) - prim_at(s, a) == prim_at(one, d) - prim_at(one, c) { over.push(k) } else { cuts.push((q, k)) }
+    }
+    for k in over { if s.seat_of.lookup(ids[k]) is .Some(q) { redrawn(mut s, one, s.seats[q].at, new[k]) } }
+    if !cuts.is_empty() {
+        cuts.sort_by { a, b => a.0.cmp(b.0) }
+        spliced(mut s, one, cuts, new)
+    }
+    if !adds.is_empty() {
+        let end = s.items.len()
+        let to = pile(end, s.prims.len(), 0)
+        for k in adds {
+            s.seat_of.insert(ids[k], s.seats.len())
+            s.seats.push(Seat { at: end + to.items.len(), live: new[k].1 > new[k].0 })
+            bring(mut to, mut s, one, new[k].0, new[k].1)
+        }
+        laid(mut s, move to)
+        for k in s.seats.len() - adds.len()..s.seats.len() { if s.seats[k].live { loosen(mut s, s.seats[k].at) } }
+    }
+    reclaim(mut s)
+    true
+}
+
+/// Root item `r` from `n` of another scene, where it has as many children and primitives.
+priv fn redrawn(mut s: Scene, one: Scene, r: u64, n: (u64, u64)) {
+    let at = prim_at(s, r)
+    let from = prim_at(one, n.0)
+    let by = Shift { item: r.to_i64() - n.0.to_i64(), prim: at.to_i64() - from.to_i64() }
+    for i in 0..prim_at(one, n.1) - from {
+        let was = s.prims[at + i]
+        s.prims[at + i] = shifted(taken(mut s, one, one.prims[from + i], was), by)
+    }
+    for i in 0..n.1 - n.0 {
+        let was = s.items[r + i]
+        s.items[r + i] = settled(tagged(mut s, one, one.items[n.0 + i], was), by)
+        s.drawn[r + i] = one.drawn[n.0 + i]
+        s.placed[r + i] = one.placed[n.0 + i]
+    }
+    loosen(mut s, r)
+}
+
+/// Cut out or fill the seats of `cuts`, which stand in order, and move what follows the first.
+priv fn spliced(mut s: Scene, one: Scene, cuts: [(u64, u64)], new: [(u64, u64)]) {
+    let at = s.seats[cuts[0].0].at
+    let to = pile(at, prim_at(s, at), s.items.len() - at)
+    let steps: Vec<(u64, i64)> = []
+    let fresh: Vec<u64> = []
+    for k in 0..cuts.len() {
+        let (q, n) = (cuts[k].0, new[cuts[k].1])
+        let a = s.seats[q].at
+        let b = if s.seats[q].live { end_of(s, a) } else { a }
+        carry(mut to, s, at, a)
+        s.waste += used(s, a, b)
+        let here = to.item + to.items.len()
+        bring(mut to, mut s, one, n.0, n.1)
+        if n.1 > n.0 { fresh.push(here) }
+        steps.push((a, kicad_geom.DROPPED))
+        let by = (to.item + to.items.len()).to_i64() - b.to_i64()
+        steps.push((b, by))
+        s.seats[q] = Seat { at: here, live: n.1 > n.0 }
+        let next = if k + 1 < cuts.len() { cuts[k + 1].0 } else { s.seats.len() }
+        for j in q + 1..next { s.seats[j].at = (s.seats[j].at.to_i64() + by).to_u64() }
         at = b
     }
-    carry(mut to, s, at, s.items.len(), still)
-    for k in 0..swaps.len() {
-        if old[k] is .None { if new[k] is .Some(n) { carry(mut to, one, n.0, n.1, shift) } }
+    let end = s.items.len()
+    carry(mut to, s, at, end)
+    laid(mut s, move to)
+    if !s.sorted { return }
+    kicad_geom.renumber(mut s.tree, steps)
+    let was = std.mem.replace(mut s.loose, Set.new())
+    s.loosened = 0
+    for r in was.items_view() {
+        let i = kicad_geom.stepped(r, steps)
+        if i != kicad_geom.GONE { loosen(mut s, i) }
     }
-    let Pile { items, prims, drawn } = move to
-    s.items = move items
-    s.prims = move prims
-    s.drawn = move drawn
-    true
+    for r in fresh { loosen(mut s, r) }
 }
 
 priv fn stitched_in(s: Scene) -> bool {
@@ -106,11 +197,29 @@ priv fn stitched_in(s: Scene) -> bool {
     false
 }
 
-priv struct Pile { items: Vec<Item>, prims: Vec<Prim>, drawn: Vec<bool> }
+/// Items and primitives that are to stand from `item` and `prim` on.
+priv struct Pile { item: u64, prim: u64, items: Vec<Item>, prims: Vec<Prim>, drawn: Vec<bool>, placed: Vec<bool> }
+
+priv fn pile(item: u64, prim: u64, room: u64) -> Pile {
+    Pile { item, prim, items: Vec.with_capacity(room), prims: [], drawn: Vec.with_capacity(room), placed: Vec.with_capacity(room) }
+}
+
+/// Put a pile where it is to stand, in place of all from there on.
+priv fn laid(mut s: Scene, move p: Pile) {
+    let Pile { item, prim, items, prims, drawn, placed } = move p
+    s.items.truncate(item)
+    s.prims.truncate(prim)
+    s.drawn.truncate(item)
+    s.placed.truncate(item)
+    s.items.append_move(move items)
+    s.prims.append_move(move prims)
+    s.drawn.append_move(move drawn)
+    s.placed.append_move(move placed)
+}
 
 /// What to add to the indices of an item that comes from another scene, or to another place.
 @derive(Copy)
-priv struct Shift { point: u32, letter: u32, item: i64, prim: i64 }
+priv struct Shift { item: i64, prim: i64 }
 
 /// Where the primitives of item `i` begin, and those of all items before it end.
 priv fn prim_at(s: Scene, i: u64) -> u64 {
@@ -122,7 +231,6 @@ priv fn pointed(p: Prim) -> bool { p.kind == POLYGON || p.kind == POLYLINE || p.
 priv fn shifted(old: Prim, by: Shift) -> Prim {
     let p = old
     p.item = (p.item.to_i64() + by.item).to_u32()
-    if pointed(p) { p.first += by.point } else if p.kind == TEXT { p.first += by.letter }
     p
 }
 
@@ -130,54 +238,140 @@ priv fn settled(old: Item, by: Shift) -> Item {
     let t = old
     if t.parent != NONE { t.parent = (t.parent.to_i64() + by.item).to_u32() }
     t.first_prim = (t.first_prim.to_i64() + by.prim).to_u32()
-    // Nothing named stays at zero, as `begin` left it.
-    if t.name_len > 0 { t.name_off += by.letter }
-    if t.net_len > 0 { t.net_off += by.letter }
     t
 }
 
-priv fn carry(mut to: Pile, from: Scene, a: u64, b: u64, moved: Shift) {
+/// Points and letters that the items from `a` to before `b` use.
+priv fn used(s: Scene, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for p in s.prims[prim_at(s, a)..prim_at(s, b)] { if pointed(p) || p.kind == TEXT { n += p.count.to_u64() } }
+    for t in s.items[a..b] { n += t.name_len.to_u64() + t.net_len.to_u64() }
+    n
+}
+
+/// The letters of `from` in the pool of `s`, where they stood before when they are the same.
+priv fn lettered(mut s: Scene, from: Scene, off: u32, len: u32, was_off: u32, was_len: u32) -> u32 {
+    if len == 0 { return 0 }
+    let a = off.to_u64()
+    let b = was_off.to_u64()
+    let n = len.to_u64()
+    if len == was_len {
+        let same = true
+        let (x, y) = (from.strings.view_of(), s.strings.view_of())
+        for k in 0..n { if x[a + k] != y[b + k] { same = false; break } }
+        if same { return was_off }
+    }
+    s.waste += was_len.to_u64()
+    let at = s.strings.len().to_u32()
+    s.strings.push_bytes(from.strings.view_of()[a..a + n])
+    at
+}
+
+/// Primitive `p` of `from` with its points and letters in the pools of `s`, over those of `was`
+/// when they fit there.
+priv fn taken(mut s: Scene, from: Scene, p: Prim, was: Prim) -> Prim {
+    let q = p
+    let a = p.first.to_u64()
+    let n = p.count.to_u64()
+    if pointed(p) {
+        if pointed(was) && was.count == p.count { q.first = was.first }
+        else {
+            if pointed(was) || was.kind == TEXT { s.waste += was.count.to_u64() }
+            q.first = s.points.len().to_u32()
+            for c in from.points[a..a + n] { s.points.push(c) }
+            return q
+        }
+        let at = q.first.to_u64()
+        for k in 0..n { s.points[at + k] = from.points[a + k] }
+    } else if p.kind == TEXT {
+        if was.kind == TEXT { q.first = lettered(mut s, from, p.first, p.count, was.first, was.count) }
+        else {
+            if pointed(was) { s.waste += was.count.to_u64() }
+            q.first = lettered(mut s, from, p.first, p.count, 0, 0)
+        }
+    } else if pointed(was) || was.kind == TEXT { s.waste += was.count.to_u64() }
+    q
+}
+
+/// The same for the name and the net of an item. Nothing named stays at zero, as `begin` left it.
+priv fn tagged(mut s: Scene, from: Scene, t: Item, was: Item) -> Item {
+    let q = t
+    if t.name_len == 0 { s.waste += was.name_len.to_u64() }
+    if t.net_len == 0 { s.waste += was.net_len.to_u64() }
+    q.name_off = lettered(mut s, from, t.name_off, t.name_len, was.name_off, was.name_len)
+    q.net_off = lettered(mut s, from, t.net_off, t.net_len, was.net_off, was.net_len)
+    q
+}
+
+/// Items of the same scene, to where they stand now.
+priv fn carry(mut to: Pile, from: Scene, a: u64, b: u64) {
     if a >= b { return }
-    let by = moved
     let first = prim_at(from, a)
-    by.item = to.items.len().to_i64() - a.to_i64()
-    by.prim = to.prims.len().to_i64() - first.to_i64()
+    let by = Shift { item: (to.item + to.items.len()).to_i64() - a.to_i64(), prim: (to.prim + to.prims.len()).to_i64() - first.to_i64() }
     for p in from.prims[first..prim_at(from, b)] { to.prims.push(shifted(p, by)) }
     for i in a..b {
         to.items.push(settled(from.items[i], by))
         to.drawn.push(from.drawn[i])
+        to.placed.push(from.placed[i])
     }
 }
 
-priv fn letters(s: Scene) -> u64 {
-    let n: u64 = 0
-    for l in s.layers { n += l.name_len.to_u64() }
-    n
+/// Items of another scene, with their points and letters.
+priv fn bring(mut to: Pile, mut s: Scene, from: Scene, a: u64, b: u64) {
+    if a >= b { return }
+    let first = prim_at(from, a)
+    let by = Shift { item: (to.item + to.items.len()).to_i64() - a.to_i64(), prim: (to.prim + to.prims.len()).to_i64() - first.to_i64() }
+    for i in first..prim_at(from, b) {
+        let p = from.prims[i]
+        let none = p
+        none.kind = LINE
+        to.prims.push(shifted(taken(mut s, from, p, none), by))
+    }
+    for i in a..b {
+        let t = from.items[i]
+        let none = t
+        none.name_len = 0
+        none.net_len = 0
+        to.items.push(settled(tagged(mut s, from, t, none), by))
+        to.drawn.push(from.drawn[i])
+        to.placed.push(from.placed[i])
+    }
 }
 
-/// The items of each id, from the root to before the next root. .None when one is there twice, or
-/// `all` are to be known and one is not.
-priv fn roots(s: Scene, which: Map<u64, u64>, ids: [(u64, u64)], all: bool) -> Option<Vec<Option<(u64, u64)>>> {
-    let out: Vec<Option<(u64, u64)>> = []
-    for _ in 0..ids.len() { out.push(.None) }
-    let open: Option<u64> = .None
-    for i in 0..s.items.len() {
-        let t = s.items[i]
-        if t.parent != NONE { continue }
-        if open is .Some(k) {
-            if out[k] is .Some(r) { out[k] = .Some((r.0, i)) }
-            open = .None
-        }
-        let hit = which.lookup(t.uuid_hi ^ t.uuid_lo)
-        if hit is .Some(k) {
-            if ids[k].0 == t.uuid_hi && ids[k].1 == t.uuid_lo {
-                if out[k] is .Some(_) { return .None }
-                out[k] = .Some((i, s.items.len()))
-                open = .Some(k)
-                continue
-            }
-        }
-        if all { return .None }
+/// Pack the pools again once a good part of them is not used any more.
+priv fn reclaim(mut s: Scene) {
+    if s.waste <= 500_000 + (s.points.len() + s.strings.len()) / 4 { return }
+    let points: Vec<Pt> = Vec.with_capacity(s.points.len())
+    let strings = std.bytes.Bytes.new()
+    for k in 0..s.layers.len() {
+        let l = s.layers[k]
+        let at = strings.len().to_u32()
+        strings.push_bytes(s.strings.view_of()[l.name_off.to_u64()..(l.name_off + l.name_len).to_u64()])
+        s.layers[k].name_off = at
     }
-    .Some(out)
+    for k in 0..s.prims.len() {
+        let p = s.prims[k]
+        let (a, b) = (p.first.to_u64(), p.first.to_u64() + p.count.to_u64())
+        if pointed(p) {
+            s.prims[k].first = points.len().to_u32()
+            for c in s.points[a..b] { points.push(c) }
+        } else if p.kind == TEXT {
+            s.prims[k].first = strings.len().to_u32()
+            strings.push_bytes(s.strings.view_of()[a..b])
+        }
+    }
+    for k in 0..s.items.len() {
+        let t = s.items[k]
+        if t.name_len > 0 {
+            s.items[k].name_off = strings.len().to_u32()
+            strings.push_bytes(s.strings.view_of()[t.name_off.to_u64()..(t.name_off + t.name_len).to_u64()])
+        }
+        if t.net_len > 0 {
+            s.items[k].net_off = strings.len().to_u32()
+            strings.push_bytes(s.strings.view_of()[t.net_off.to_u64()..(t.net_off + t.net_len).to_u64()])
+        }
+    }
+    s.points = move points
+    s.strings = move strings
+    s.waste = 0
 }

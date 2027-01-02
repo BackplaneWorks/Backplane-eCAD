@@ -42,3 +42,31 @@ test "bus names spell out their nets" {
         assert got == q.1
     }
 }
+
+/// The plain way: every star tries every length.
+priv fn wild_slowly(p: [u8], i: u64, t: [u8], j: u64) -> bool {
+    if i == p.len() { return j == t.len() }
+    if p[i] == '*' {
+        for k in j..t.len() + 1 { if wild_slowly(p, i + 1, t, k) { return true } }
+        return false
+    }
+    j < t.len() && (p[i] == '?' || p[i] == t[j]) && wild_slowly(p, i + 1, t, j + 1)
+}
+
+test "wildcards match as they do the slow way" {
+    let signs = "ab*?"
+    let n: u64 = 1
+    for a in 0..340u64 {
+        let p = ""
+        let x = a
+        while x > 0 { p.push(signs[x % 4..x % 4 + 1]); x /= 4 }
+        for b in 1..128u64 {
+            let t = ""
+            let y = b
+            while y > 1 { t.push(if y % 2 == 0 { "a" } else { "b" }); y /= 2 }
+            assert wild(p, t) == wild_slowly(p, 0, t, 0)
+            n += 1
+        }
+    }
+    assert n > 40000 && wild("*\u{b5}?", "x\u{b5}\u{e9}") && !wild("*\u{b5}?", "x\u{b5}")
+}

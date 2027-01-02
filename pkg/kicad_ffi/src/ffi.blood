@@ -83,8 +83,12 @@ priv struct Session {
     /// Last conflict per actor, so one agent's failure never hides another's.
     conflicts: Map<str, str> = Map.new()
     may_have_drops: bool = false
+    /// Whether `scene` was read from text with other layer names than the document has.
+    renamed: bool = false
     /// The revision `scene` shows.
     shown: u64 = 0
+    /// How often an edit made it necessary to build the scene from the whole text.
+    wholes: u64 = 0
     /// The project and path of the copy of the sheet that `scene` shows.
     copy_project: str = ""
     copy_path: str = ""
@@ -98,6 +102,8 @@ priv struct Tx {
     actor: str
     label: str
     edits: Vec<kicad_doc.Edit>
+    /// The last of `edits` of each item. Add edits with `add_edit`.
+    at: Map<str, u64> = Map.new()
     /// The teardrops of these edits are among them (StageTeardrops). The document
     /// learns so only when they are committed.
     drops_settled: bool = false
@@ -118,6 +124,7 @@ priv fn utf8(b: [u8]) -> Option<str> {
 }
 
 priv fn text_may_have_drops(text: str) -> bool {
+    if !text.contains("teardrop") { return false }
     text.contains("(teardrop") || text.contains("(legacy_teardrops yes)")
 }
 
@@ -134,6 +141,7 @@ priv fn start(move text: str, preseed_router: bool, move structure: str, mut doc
         text = move view
         nodes = kicad_sexpr.parse(text) catch { _ => return E_PARSE }
     }
+    let renamed = original is .Some(_)
     let built = try { kicad_scene.build_parsed(move text, move nodes)? } catch {
         kicad_scene.Unsupported { .. } => return E_FORMAT,
     }
@@ -155,10 +163,14 @@ priv fn start(move text: str, preseed_router: bool, move structure: str, mut doc
     } else {
         try { kicad_doc.open_parsed(move src, tree)? } catch { kicad_sexpr.Bad { .. } => return E_PARSE }
     }
+    if scene.kind == kicad_scene.BOARD {
+        kicad_scene.seat_all(mut scene)
+        kicad_doc.file_spans(mut source)
+    }
     let s = Session {
         route_structure: move structure,
         routing: move routing, source: move source, scene: move scene, fresh: true, saved: 0, txs: [], last_tx: 0, error: "", conflicts: Map.new(),
-        may_have_drops: scene.kind == kicad_scene.BOARD && may_have_drops,
+        renamed, may_have_drops: scene.kind == kicad_scene.BOARD && may_have_drops,
     }
     match std.hot.try_box_new_shared_with_key<Session>(move s, KEY) {
         .Ok(h) => {
@@ -228,9 +240,22 @@ priv fn text_of(s: Session) -> Option<str> {
 priv fn refresh(mut s: Session) -> bool {
     if s.fresh { return true }
     let seq = kicad_doc.sequence(s.source.doc)
-    if kicad_doc.deltas(s.source, s.shown) is .Some(changed) {
+    if kicad_doc.deltas(mut s.source, s.shown) is .Some(changed) {
         let swaps: Vec<kicad_scene.Swap> = []
-        for d in changed { swaps.push(kicad_scene.Swap { id: d.id.clone(), text: d.text.clone(), last: d.last }) }
+        let slides: Vec<kicad_scene.Slide> = []
+        for d in changed {
+            if d.shift is .Some(by) {
+                let (hi, lo) = kicad_scene.uuid_parts(d.id)
+                slides.push(kicad_scene.Slide { hi, lo, dx: by.x, dy: by.y })
+            } else { swaps.push(kicad_scene.Swap { id: d.id.clone(), text: d.text.clone(), last: d.last }) }
+        }
+        if !kicad_scene.slide(mut s.scene, slides) {
+            for d in changed {
+                if d.shift is .None { continue }
+                let text: Option<str> = if kicad_doc.sexpr(s.source.doc, d.id) is .Some(t) { .Some(t.to_owned()) } else { .None }
+                swaps.push(kicad_scene.Swap { id: d.id.clone(), text: move text, last: false })
+            }
+        }
         if kicad_scene.swapped(mut s.scene, swaps) {
             s.shown = seq
             s.fresh = true
@@ -250,6 +275,8 @@ priv fn refresh(mut s: Session) -> bool {
         kicad_scene.Unsupported { .. } => return false,
     }
     s.scene = move next
+    s.wholes += 1
+    s.renamed = false
     s.shown = seq
     s.fresh = true
     true
@@ -416,17 +443,14 @@ priv fn info(s: Session) -> Info {
         kind: s.scene.kind, dirty: if seq == s.saved { 0 } else { 1 }, file_version: s.scene.version, revision: seq,
         item_count: s.scene.items.len(), prim_count: s.scene.prims.len(), point_count: s.scene.points.len(),
         string_bytes: s.scene.strings.len(), layer_count: s.scene.layers.len(),
-        undo_count: kicad_doc.inspect(s.source.doc, false).len(), redo_count: kicad_doc.inspect(s.source.doc, true).len(),
+        undo_count: kicad_doc.undo_count(s.source.doc), redo_count: kicad_doc.redo_count(s.source.doc),
         pending_count: kicad_doc.pending_count(s.source.doc), x0: 0, y0: 0, x1: 0, y1: 0,
     }
-    let some = false
-    for t in s.scene.items {
-        if t.parent != kicad_scene.NONE || t.prim_count == 0 { continue }
-        if !some || t.x0 < v.x0 { v.x0 = t.x0 }
-        if !some || t.y0 < v.y0 { v.y0 = t.y0 }
-        if !some || t.x1 > v.x1 { v.x1 = t.x1 }
-        if !some || t.y1 > v.y1 { v.y1 = t.y1 }
-        some = true
+    if kicad_scene.cover(s.scene) is .Some(all) {
+        v.x0 = all.lo.x
+        v.y0 = all.lo.y
+        v.x1 = all.hi.x
+        v.y1 = all.hi.y
     }
     v
 }
@@ -536,17 +560,18 @@ pub fn c_box(doc: u64, x0: i64, y0: i64, x1: i64, y1: i64, inside: u32, mut out:
 /// Item text as `tx` sees it; tx 0 reads the committed document.
 priv fn staged(s: Session, tx: u64, id: str) -> Option<str> {
     if find_tx(s, tx) is .Some(t) {
-        let i = s.txs[t].edits.len()
-        while i > 0 {
-            i -= 1
-            if s.txs[t].edits[i].id == id {
-                if s.txs[t].edits[i].value is .Some(v) { return v.fields.lookup("sexpr") }
-                return .None
-            }
+        if s.txs[t].at.lookup(id) is .Some(i) {
+            if s.txs[t].edits[i].value is .Some(v) { return v.fields.lookup("sexpr") }
+            return .None
         }
     }
-    if kicad_doc.item(s.source.doc, id) is .Some(v) { return v.fields.lookup("sexpr") }
+    if kicad_doc.sexpr(s.source.doc, id) is .Some(v) { return .Some(v.to_owned()) }
     .None
+}
+
+priv fn add_edit(mut t: Tx, move e: kicad_doc.Edit) {
+    t.at.insert(e.id.clone(), t.edits.len())
+    t.edits.push(move e)
 }
 
 priv fn begin(mut s: Session, actor: str, label: str) -> u64 {
@@ -621,22 +646,16 @@ priv fn commit(mut s: Session, tx: u64, mut revision: u64) -> i32 needs { std.sy
         let committed_drop = false
         for e in t.edits {
             if e.value is .Some(v) {
-                let text = v.fields.lookup("sexpr") ?? ""
+                let text = v.fields.get_view("sexpr") ?? ""
                 if s.scene.kind == kicad_scene.SCHEMATIC && kicad_doc.definition_name(text) is .Some(_) { define(mut s.scene, text) }
-                if s.scene.kind == kicad_scene.BOARD && text_may_have_drops(text) { committed_drop = true }
+                if s.scene.kind == kicad_scene.BOARD && !s.may_have_drops && !committed_drop && text_may_have_drops(text) { committed_drop = true }
             }
         }
-        for k in 0..t.edits.len() {
-            let id = t.edits[k].id.clone()
-            let boxes: Vec<kicad_doc.Region> = []
-            if staged(s, 0, id) is .Some(old) { cover(s, old, mut boxes) }
-            if t.edits[k].value is .Some(v) { cover(s, v.fields.lookup("sexpr") ?? "", mut boxes) }
-            t.edits[k].regions = move boxes
-        }
+        claim_edits(mut s, mut t)
         s.scene.context = move known
     let was = kicad_doc.sequence(s.source.doc)
     let deltas: Vec<KeepDelta> = []
-    if !s.routing.is_empty() && s.routing[0].seq == was {
+    if !s.routing.is_empty() && s.routing[0].seq == was && may_keep_up(s, t.edits) {
         for e in t.edits {
             let bef: Option<str> = if kicad_doc.item(s.source.doc, e.id) is .Some(old) {
                 .Some(old.fields.lookup("sexpr") ?? "")
@@ -647,7 +666,7 @@ priv fn commit(mut s: Session, tx: u64, mut revision: u64) -> i32 needs { std.sy
             deltas.push(KeepDelta { id: e.id.clone(), before: bef, after: aft })
         }
     }
-    let r = kicad_doc.atomic_at(mut s.source.doc, t.base, t.actor, t.label, t.edits, [], now)
+    let r = kicad_doc.atomic_owned(mut s.source.doc, t.base, t.actor, t.label, std.mem.replace(mut t.edits, []), [], now)
     revision = r.seq
     if r.changed > 0 {
         s.fresh = false
@@ -664,12 +683,71 @@ priv fn define(mut scene: kicad_scene.Scene, text: str) {
     scene.context = if c.ends_with(")") { "${c[0..c.len() - 1]} $text)" } else { "(lib_symbols $text)" }
 }
 
-priv fn cover(s: Session, item: str, mut out: Vec<kicad_doc.Region>) {
-    // A definition is not in any one place: claim it by its id.
-    if kicad_doc.definition_name(item) is .Some(_) { return }
-    if kicad_scene.reach(s.scene, item) is .Some(r) {
-        out.push(kicad_doc.Region { x1: r.area.lo.x, y1: r.area.lo.y, x2: r.area.hi.x, y2: r.area.hi.y, layers: r.layers })
+/// Put on every edit what the item covers now and what it will.
+priv fn claim_edits(mut s: Session, mut t: Tx) {
+    let seq = kicad_doc.sequence(s.source.doc)
+    let board = s.scene.kind == kicad_scene.BOARD
+    // What is drawn tells where the items are, as far as it is up to date.
+    let drawn: Vec<Option<Option<kicad_scene.Reach>>> = []
+    let ask: Map<str, u64> = Map.new()
+    if board && !s.renamed && s.shown <= seq {
+        let ids: Vec<(u64, u64)> = []
+        for e in t.edits {
+            if ask.contains(e.id) || kicad_doc.written(s.source.doc, e.id) > s.shown { continue }
+            ask.insert(e.id.clone(), ids.len())
+            ids.push(kicad_scene.uuid_parts(e.id))
+        }
+        drawn = kicad_scene.claims(mut s.scene, ids)
     }
+    let g: Vec<kicad_scene.Gauge> = []
+    if board && t.edits.len() > 1 { g.push(kicad_scene.gauge(s.scene)) }
+    for k in 0..t.edits.len() {
+        let id = t.edits[k].id.clone()
+        let boxes: Vec<kicad_doc.Region> = []
+        let was: Option<kicad_scene.Reach> = .None
+        // A move counts from the item as the transaction found it.
+        if t.edits[k].shift is .Some(_) && kicad_doc.written(s.source.doc, id) > t.base { t.edits[k].shift = .None }
+        if kicad_doc.sexpr(s.source.doc, id) is .Some(old) {
+            let told: Option<Option<kicad_scene.Reach>> = .None
+            if ask.lookup(id) is .Some(q) { told = drawn[q] }
+            was = if told is .Some(r) { r } else { covered(s, mut g, old.to_owned()) }
+            if was is .Some(r) { boxes.push(region_of(r)) }
+            if board && t.edits[k].shift is .None && t.edits[k].value is .Some(v) {
+                if v.fields.get_view("sexpr") is .Some(text) {
+                    if kicad_scene.slid(old, text) is .Some(d) { t.edits[k].shift = .Some(kicad_doc.Shift { x: d.x, y: d.y }) }
+                }
+            }
+        } else { t.edits[k].shift = .None }
+        if t.edits[k].shift is .Some(d) {
+            if was is .Some(r) { boxes.push(region_of(r.moved(d.x, d.y))) }
+        } else if t.edits[k].value is .Some(v) {
+            if covered(s, mut g, v.fields.lookup("sexpr") ?? "") is .Some(r) { boxes.push(region_of(r)) }
+        }
+        t.edits[k].regions = move boxes
+    }
+}
+
+priv fn region_of(r: kicad_scene.Reach) -> kicad_doc.Region {
+    kicad_doc.Region { x1: r.area.lo.x, y1: r.area.lo.y, x2: r.area.hi.x, y2: r.area.hi.y, layers: r.layers }
+}
+
+priv fn covered(s: Session, mut g: Vec<kicad_scene.Gauge>, item: str) -> Option<kicad_scene.Reach> {
+    // A definition is not in any one place: claim it by its id.
+    if kicad_doc.definition_name(item) is .Some(_) { return .None }
+    if !g.is_empty() { return g[0].reach(s.scene, item) }
+    kicad_scene.reach(s.scene, item)
+}
+
+/// Whether `keep_up_commit` may take these edits. Every other one it leaves for a new snapshot.
+priv fn may_keep_up(s: Session, edits: [kicad_doc.Edit]) -> bool {
+    for e in edits {
+        if kicad_doc.sexpr(s.source.doc, e.id) is .Some(old) {
+            if !old.starts_with("(segment") && (e.value is .None || !old.starts_with("(via")) { return false }
+        } else if e.value is .Some(v) {
+            if !(v.fields.get_view("sexpr") ?? "").starts_with("(segment") { return false }
+        }
+    }
+    true
 }
 
 priv fn millis() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -685,7 +763,7 @@ priv fn status(s: str) -> i32 {
 }
 
 priv fn stage(mut s: Session, i: u64, id: str, move text: str) {
-    s.txs[i].edits.push(kicad_doc.raw(id, text))
+    add_edit(mut s.txs[i], kicad_doc.raw(id, text))
 }
 
 /// Rotate a free board `gr_rect` by an arbitrary angle about `(cx, cy)`
@@ -707,6 +785,21 @@ priv fn turn(mut s: Session, tx: u64, hi: u64, lo: u64, udeg: i64, cx: i64, cy: 
     let .Some(old) = staged(s, tx, id) else { return E_NOT_FOUND }
     if kicad_doc.definition_name(old) is .Some(_) { return E_REFUSED }
     let legacy = s.scene.version < 20260616
+    if udeg == 0 && s.scene.kind == kicad_scene.BOARD {
+        let (next, rigid) = kicad_scene.carried(old, dx, dy, legacy) catch {
+            kicad_sexpr.Bad { .. } => return E_PARSE,
+            _ => return E_REFUSED,
+        }
+        let e = kicad_doc.raw(id, next)
+        if rigid {
+            // From the committed item on, also when it moves for the second time.
+            if s.txs[i].at.lookup(id) is .Some(k) {
+                if s.txs[i].edits[k].shift is .Some(d) { e.shift = .Some(kicad_doc.Shift { x: d.x + dx, y: d.y + dy }) }
+            } else { e.shift = .Some(kicad_doc.Shift { x: dx, y: dy }) }
+        }
+        add_edit(mut s.txs[i], move e)
+        return OK
+    }
     let next = try {
         if udeg == 0 { kicad_scene.moved(old, dx, dy, legacy)? }
         else { kicad_scene.rotated(old, udeg, cx, cy, legacy, s.scene.kind == kicad_scene.SCHEMATIC)? }
@@ -774,7 +867,7 @@ priv fn remove(mut s: Session, tx: u64, hi: u64, lo: u64) -> i32 {
     let .Some(i) = find_tx(s, tx) else { return E_NO_TX }
     let id = kicad_scene.uuid_text(hi, lo)
     if staged(s, tx, id) is .None { return E_NOT_FOUND }
-    s.txs[i].edits.push(kicad_doc.Edit { id: move id, value: .None })
+    add_edit(mut s.txs[i], kicad_doc.Edit { id: move id, value: .None })
     OK
 }
 
