@@ -1526,6 +1526,8 @@ mod tests {
     fn api_save_then_external_rewrite() {
         use crate::engine::{Document, Edit};
         use std::fs;
+        // A board of KiCad 9 with a table is written without the id that the table has here.
+        let filed = |doc: &mut Document| crate::engine::table_ids::filed(doc.text().unwrap());
         let tmp = tempfile::tempdir().unwrap();
         let source = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
         let path = tmp.path().join(source.file_name().unwrap());
@@ -1543,13 +1545,13 @@ mod tests {
         doc.apply(&movement).unwrap();
         let req = call("agent:save", "kiapi.common.commands.SaveDocument", &field(1, &[8, doc_kind]));
         assert!(matches!(answer(&req, Duration::ZERO).unwrap(), Answer::Reply(_)));
-        assert_eq!(fs::read(&path).unwrap(), doc.text().unwrap().as_bytes());
+        assert_eq!(fs::read(&path).unwrap(), filed(&mut doc).as_bytes());
         assert!(!doc.written_elsewhere());
         // The person's save has nothing to write, so the agent's next one is not refused.
         doc.save_changed().unwrap();
         doc.apply(&movement).unwrap();
         assert!(matches!(answer(&req, Duration::ZERO).unwrap(), Answer::Reply(_)));
-        assert_eq!(fs::read(&path).unwrap(), doc.text().unwrap().as_bytes());
+        assert_eq!(fs::read(&path).unwrap(), filed(&mut doc).as_bytes());
         doc.apply(&movement).unwrap();
         doc.save().unwrap();
         doc.apply(&movement).unwrap();
@@ -1563,7 +1565,7 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), fs::read(&path).unwrap());
         let copy = tmp.path().join("recovered").with_extension(path.extension().unwrap());
         doc.save_as(&copy).unwrap();
-        assert_eq!(fs::read(copy).unwrap(), doc.text().unwrap().as_bytes());
+        assert_eq!(fs::read(copy).unwrap(), filed(&mut doc).as_bytes());
         assert!(!doc.dirty());
     }
 
