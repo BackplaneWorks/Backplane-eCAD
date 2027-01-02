@@ -1199,16 +1199,17 @@ impl KicadBloodPane {
         if self.is_making() {
             return;
         }
+        let peers = self.other_panes();
+        if peers.is_empty() {
+            // Those who come later look for themselves. To say where it is the engine may have to be waited for.
+            return self.told.clear();
+        }
         let mut marks: Vec<_> = self.sheets.values().chain(self.parked_schematics.values()).map(|s| (s.doc.path().to_owned(), s.doc.mark())).collect();
         marks.sort_unstable();
         if marks == self.told {
             return;
         }
         self.told = marks;
-        let peers = self.other_panes();
-        if peers.is_empty() {
-            return;
-        }
         // This one is being drawn, and one of the others may be holding it.
         cx.defer(move |cx| {
             for peer in peers {

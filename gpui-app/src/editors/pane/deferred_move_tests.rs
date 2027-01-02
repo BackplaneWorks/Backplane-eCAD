@@ -1028,15 +1028,16 @@ fn moves_of_the_same_items_follow_each_other() {
     assert!((doc.scene().unwrap().content_bounds().unwrap()[3] - 66.125).abs() < 1e-5, "{:?}", doc.scene().unwrap().content_bounds());
 }
 
-/// What holds up the window, and when an edit is seen, on a board of the person's own: `KB_TEST_BOARD`, which is copied.
+/// What holds up the window, and when an edit is seen, on a board or sheet of the person's own: `KB_TEST_BOARD`, which
+/// is copied.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "a measurement, on a large board"]
 fn profile_what_the_window_waits_for() {
     let board = PathBuf::from(std::env::var_os("KB_TEST_BOARD").expect("KB_TEST_BOARD"));
     let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().canonicalize().unwrap().join("large.kicad_pcb");
-    for end in ["kicad_pcb", "kicad_pro", "kicad_dru"] {
+    let file = tmp.path().canonicalize().unwrap().join("large").with_extension(board.extension().unwrap());
+    for end in ["kicad_pcb", "kicad_sch", "kicad_pro", "kicad_dru"] {
         _ = std::fs::copy(board.with_extension(end), file.with_extension(end));
     }
     with_file(file, async |pane, mut cx| {
@@ -1056,11 +1057,12 @@ fn profile_what_the_window_waits_for() {
         });
         let (ids, part, track) = pane.on(cx, |p, _, _| {
             let ids = p.sheet().unwrap().tools.ordered();
-            let mut of = |kind: &str| ids.iter().copied().find(|id| p.sheet().unwrap().doc.kind(*id).is_ok_and(|k| k.0 == kind) && p.sheet().unwrap().doc.movable(&[*id]));
-            (ids.clone(), of("footprint"), of("segment").or_else(|| of("track")))
+            let board = p.mode() == EditorMode::Pcb;
+            let mut of = |kind: &str| ids.iter().copied().find(|id| p.sheet().unwrap().doc.kind(*id).is_ok_and(|k| k.0 == kind) && (!board || p.sheet().unwrap().doc.movable(&[*id])));
+            (ids.clone(), of("footprint").or_else(|| of("symbol")), of("track").or_else(|| of("wire")))
         });
         eprintln!("{} items, {} shapes", ids.len(), pane.on(cx, |p, _, _| p.sheet().unwrap().scene.items().len()));
-        let free: Vec<u64> = pane.on(cx, |p, _, _| ids.iter().copied().filter(|id| p.sheet().unwrap().doc.movable(&[*id])).collect());
+        let free: Vec<u64> = pane.on(cx, |p, _, _| ids.iter().copied().filter(|id| p.mode() != EditorMode::Pcb || p.sheet().unwrap().doc.movable(&[*id])).collect());
         let center = pane.on(cx, |p, _, _| { let [l, u, r, d] = bounds(p); [(l + r) / 2., (u + d) / 2.] });
         type Do = Box<dyn Fn(&mut KicadBloodPane, &mut Window, &mut Context<KicadBloodPane>)>;
         let edit = |e: Edit| -> Do { Box::new(move |p, _, _| p.commit(vec![e.clone()])) };
