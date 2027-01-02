@@ -85,6 +85,12 @@ priv fn SheetWords.visit(mut w: SheetWords, text: str, nodes: [kicad_sexpr.Node]
             by = "(power)"
         } else if h == "symbol" && old && name == "pin_numbers" && kicad_sexpr.child(text, nodes, j, "hide") is .Some(n) {
             if n + 2 >= nodes[n].after || atom(text, nodes, n + 2) != "no" { by = "(pin_numbers hide)" }
+        } else if old && name == "embedded_files" {
+            // Attachments can come from a placed symbol as well as the sheet.
+            if j + 2 < i {
+                w.blocked = "KiCad 7 and 8 cannot store schematic attachments. Remove the attachments first."
+                return
+            }
         } else if old && name == "embedded_fonts" {
             if val == "yes" { w.lose("embedded fonts") }
         } else if (seven && name == "fields_autoplaced" || seven && field && (name is "show_name" | "do_not_autoplace")) && !val.is_empty() {
@@ -183,4 +189,20 @@ test "older writers never turn local power global or reinterpret a stack as one 
     }
     let plain = "(kicad_sch (version 20250114) (lib_symbols (symbol \"X\" (pin passive line (number \"[1,2]\")))))"
     assert older_sheet_error(plain).is_empty() && older_sheet(plain).is_none()
+}
+
+test "old sheets refuse attachments in the sheet or a placed symbol without dropping data" {
+    let files = "(embedded_files (file (name \"part.pdf\") (data |AA==|)))"
+    for item in [files.clone(), "(lib_symbols (symbol \"L:A\" $files))"] {
+        for version in [20230121u64, 20231120] {
+            let sheet = "(kicad_sch (version $version) (embedded_fonts no) $item)"
+            assert older_sheet_error(sheet).contains("attachments")
+            assert older_sheet(sheet).is_none()
+            let empty = sheet.replace(files, "(embedded_files)")
+            assert older_sheet_error(empty).is_empty()
+            assert !(older_sheet(empty) ?? empty).contains("embedded_files")
+        }
+        let nine = "(kicad_sch (version 20250114) $item)"
+        assert older_sheet_error(nine).is_empty() && older_sheet(nine).is_none()
+    }
 }
