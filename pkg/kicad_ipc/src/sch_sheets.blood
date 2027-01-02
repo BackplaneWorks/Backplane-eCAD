@@ -480,10 +480,18 @@ pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8], alo
         let why = older_sheet_error(sheet)
         if !why.is_empty() { return refuse(BAD, "$file: $why Nothing was saved.") }
     }
+    let written = ""
     for i in targets {
         if !modified(s.docs[i]) { continue }
         let r = save_document(mut s.docs[i])
-        if r.code != OK { return r }
+        if r.code != OK {
+            if written.is_empty() { return r }
+            // The sheets before it are on the disk by now.
+            let why = r.words.replace("nothing was saved", "this sheet was not saved").replace("Nothing was saved", "This sheet was not saved")
+            return refuse(r.code, "$why\nSaved before that: $written")
+        }
+        if !written.is_empty() { written.push(", ") }
+        written.push(s.docs[i].path)
         if !r.warning.is_empty() {
             if !warnings.is_empty() { warnings.push("\n") }
             warnings.push("${s.docs[i].path}: ${r.warning}")

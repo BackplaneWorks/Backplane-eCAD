@@ -100,6 +100,21 @@ test "a save without only_this_sheet still writes the sheets below" {
     }
 }
 
+test "a save that fails at a later sheet names the sheets it wrote before" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let s = one_server()?
+        // Nothing shows before the write that the leaf cannot be replaced: a folder stands there.
+        std.sys.Fs.remove("/o/parts/leaf.kicad_sch")?
+        std.sys.Fs.make_dir_all("/o/parts/leaf.kicad_sch")?
+        s.docs[2].stamp = stamp("/o/parts/leaf.kicad_sch")
+        s.docs[2].held = ""
+        let r = save_schematic_target(mut s, 0, sw_test_doc_spec("/o/root.kicad_sch").view_of())
+        assert r.code == INTERNAL && one_state(s) == "root unsaved, mid saved, leaf unsaved, "
+        assert r.words.contains("could not write /o/parts/leaf.kicad_sch") && r.words.contains("this sheet was not saved. Save again\nSaved before that: /o/parts/mid.kicad_sch")
+        assert !r.words.contains("nothing was saved")
+    }
+}
+
 test "a save of one sheet doesn't guess between two of one name, or without a name" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
         let s = one_server()?
