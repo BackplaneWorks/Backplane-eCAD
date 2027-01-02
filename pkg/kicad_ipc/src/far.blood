@@ -1,0 +1,78 @@
+/// Coordinates that KiCad cannot hold. Its boards have 32 bits for a nanometre, its schematics for a tenth of a
+/// micrometre. KiCad puts an item that is sent further out at the last place it has, about 2.1 m away on a board, and
+/// answers that all went well. Here the item is refused, as what was asked for cannot be done.
+namespace kicad_ipc
+
+priv const FAR_BOARD: i64 = 2147483647
+priv const FAR_SHEET: i64 = 214748364700
+
+/// Commands besides CreateItems and UpdateItems that put something where they are told.
+priv const PLACING: [str; 4] = ["kiapi.board.commands.PlaceFootprintFromLibrary", "kiapi.schematic.commands.PlaceSymbolFromLibrary",
+    "kiapi.board.commands.SetBoardOrigin", "kiapi.backplane.ReplicateLayout"]
+priv fn places(command: str) -> bool {
+    for x in PLACING { if x == command { return true } }
+    false
+}
+
+priv fn is_far(v: i64, most: i64) -> bool { v > most || v < -most - 1 }
+
+/// Whether a number in this message or in one within it may be too large. Texts are taken for messages too, so a yes is
+/// not sure, but a no is. It needs no names, and so costs little for the many items that are where they should be.
+priv fn maybe_far(b: [u8], most: i64, depth: u64) -> bool {
+    let at: u64 = 0
+    let ok = true
+    loop {
+        let f = step(b, mut at, mut ok)
+        if f.num == 0 { return false }
+        if f.wire == 0 && is_far(signed(f.n), most) { return true }
+        if f.wire == 2 && depth < 40 && maybe_far(b[f.from..f.to], most, depth + 1) { return true }
+    }
+    false
+}
+
+/// The messages in each message of the API, by the number of their field.
+priv fn inner_types() -> Map<str, Vec<(u64, str)>> {
+    let out: Map<str, Vec<(u64, str)>> = Map.new()
+    for f in api_files() {
+        for e in f.entries {
+            let inner: Vec<(u64, str)> = []
+            for row in e.rows {
+                let w = row.split(" ")
+                if w.len() > 2 && w[2].starts_with("m:") { inner.push((std.num.parse_u64(w[0]) ?? 0, w[2][2..w[2].len()].clone())) }
+            }
+            if !inner.is_empty() { out.insert("${f.package}.${e.name}", move inner) }
+        }
+    }
+    move out
+}
+
+priv fn far_in(types: Map<str, Vec<(u64, str)>>, kind: str, b: [u8], most: i64, depth: u64) -> Option<i64> {
+    if depth > 40 { return .None }
+    if kind == "google.protobuf.Any" { return far_in(types, cut_slash(text(b, 1)), part(b, 2), most, depth + 1) }
+    if kind == "kiapi.common.types.Vector2" || kind == "kiapi.common.types.Distance" {
+        for n in [1u64, 2] {
+            if is_far(int(b, n), most) { return .Some(int(b, n)) }
+        }
+        return .None
+    }
+    let inner = types.lookup(kind) ?? []
+    let at: u64 = 0
+    let ok = true
+    loop {
+        let f = step(b, mut at, mut ok)
+        if f.num == 0 { break }
+        if f.wire != 2 { continue }
+        for x in inner {
+            if x.0 != f.num { continue }
+            if far_in(types, x.1, b[f.from..f.to], most, depth + 1) is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+/// Why a message of this type cannot be stored, when a place or a length in it is further than KiCad can go.
+priv fn too_far(kind: str, b: [u8], most: i64) -> Option<str> {
+    if !maybe_far(b, most, 0) { return .None }
+    let .Some(v) = far_in(inner_types(), kind, b, most, 0) else { return .None }
+    .Some("$v nm is further than KiCad can go, which is $most nm")
+}

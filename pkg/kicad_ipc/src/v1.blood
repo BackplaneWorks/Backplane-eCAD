@@ -100,6 +100,9 @@ priv fn sync_ready(name: str) -> bool {
 
 priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.tasks.Tasks, pcbnew.ems.Card } {
     let home = s.libraries.clone()
+    if places(c.kind) {
+        if too_far(c.kind, body, if c.kind.starts_with("kiapi.schematic.") { FAR_SHEET } else { FAR_BOARD }) is .Some(why) { return refuse(BAD, why) }
+    }
     for row in BOARD_OPS_COMMANDS {
         if row.0 != c.kind { continue }
         let doc = if c.kind.ends_with("PlaceFootprintFromLibrary") { part(part(body,1),1) } else { part(body,1) }
@@ -1180,6 +1183,12 @@ priv fn write_items(mut d: Open, root_path: str, c: Call, body: [u8], creating: 
                 rows.push(move row)
                 continue
             }
+            if too_far(row.kind, sent, FAR_SHEET) is .Some(why) {
+                row.code = 7
+                row.words = move why
+                rows.push(move row)
+                continue
+            }
             let id = text(part(sent, 1), 1).lower()
             if creating && id.is_empty() { id = fresh_id() }
             let old = seen_by(d, c.actor, id)
@@ -1260,6 +1269,12 @@ priv fn write_items(mut d: Open, root_path: str, c: Call, body: [u8], creating: 
         let sent = part(any, 2)
         let kind = type_kind(url)
         let row = Row { code: 1, words: "", kind: cut_slash(url), body: sent.to_vec() }
+        if too_far(row.kind, sent, FAR_BOARD) is .Some(why) {
+            row.code = 7
+            row.words = move why
+            rows.push(move row)
+            continue
+        }
         if !creating && url.ends_with(FOOTPRINT_TYPE) {
             let id = text(part(sent, 1), 1).lower()
             let old = seen_by(d, c.actor, id)

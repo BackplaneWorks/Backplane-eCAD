@@ -1,0 +1,75 @@
+namespace kicad_ipc
+
+priv const FAR_ID: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+priv fn far_point(num: u64, x: i64, y: i64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_pos(mut o, num, Pos { x, y })
+    move o
+}
+
+/// A text a little too far to the left.
+priv fn far_words() -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_message(mut o, 2, far_point(2, -2147483649, 0))
+    move o
+}
+
+test "a number too large is found where it is a place or a length, and nowhere else" {
+    // In the item itself, in an item of a footprint, and in a length.
+    assert too_far(FOOTPRINT_TYPE, far_point(2, 1, 5_000_000_000_000).view_of(), FAR_BOARD) == .Some("5000000000000 nm is further than KiCad can go, which is 2147483647 nm")
+    let inner = std.bytes.Bytes.new()
+    put_any(mut inner, 11, BOARD_TEXT_TYPE, far_words().view_of())
+    let whole = std.bytes.Bytes.new()
+    put_message(mut whole, 6, inner)
+    assert too_far(FOOTPRINT_TYPE, whole.view_of(), FAR_BOARD).is_some()
+    let track = std.bytes.Bytes.new()
+    bg_put_dist(mut track, 4, 2147483648)
+    assert too_far("kiapi.board.types.Track", track.view_of(), FAR_BOARD).is_some()
+    // The last places that there are, on a board and on a sheet.
+    assert too_far(FOOTPRINT_TYPE, far_point(2, 2147483647, -2147483648).view_of(), FAR_BOARD).is_none()
+    assert too_far("kiapi.schematic.types.Junction", far_point(2, 5_000_000_000, 0).view_of(), FAR_SHEET).is_none()
+    assert too_far("kiapi.schematic.types.Junction", far_point(2, 5_000_000_000_000, 0).view_of(), FAR_SHEET).is_some()
+    // The same bytes as an id or a text, and a large number that is no place.
+    let named = std.bytes.Bytes.new()
+    put_message(mut named, 1, far_point(1, 5_000_000_000_000, 0))
+    assert maybe_far(named.view_of(), FAR_BOARD, 0) && too_far(FOOTPRINT_TYPE, named.view_of(), FAR_BOARD).is_none()
+}
+
+test "what would be too far away is refused and the board stays as it was" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let path = "/proj/far.kicad_pcb"
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write(path, std.bytes.of_str("(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user)) (footprint \"L:P\" (layer \"F.Cu\") (uuid \"$FAR_ID\") (transform (translate 10 20) (rotate 0) (scale 1 1))))"))?
+        let s = server("")
+        assert preload(mut s, path).is_none()
+        let before = kicad_doc.render(s.docs[0].src)?
+        for far in [true, false] {
+            let x: i64 = if far { 5_000_000_000_000 } else { 30_000_000 }
+            let part_ = far_point(2, x, 0)
+            put_id(mut part_, 1, FAR_ID)
+            let moved = std.bytes.Bytes.new()
+            put_message(mut moved, 1, doc_header(s.docs[0]))
+            put_any(mut moved, 2, FOOTPRINT_TYPE, part_.view_of())
+            let words = std.bytes.Bytes.new()
+            let txt = far_point(2, 0, x)
+            put_text(mut txt, 5, "HELLO")
+            put_message(mut words, 2, txt)
+            put_uint(mut words, 3, 40)
+            let made = std.bytes.Bytes.new()
+            put_message(mut made, 1, doc_header(s.docs[0]))
+            put_any(mut made, 2, BOARD_TEXT_TYPE, words.view_of())
+            let answers = [v1_call(mut s, "kiapi.common.commands.UpdateItems", moved), v1_call(mut s, "kiapi.common.commands.CreateItems", made)]
+            for r in answers {
+                let row = part(part(r.body.view_of(), 3), 1)
+                assert r.code == OK && uint(row, 1) == (if far { 7 } else { 1 })
+                assert text(row, 2).contains("further than KiCad can go") == far
+            }
+            assert (kicad_doc.render(s.docs[0].src)? == before) == far
+        }
+        let origin = far_point(3, 5_000_000_000_000, 0)
+        put_part(mut origin, 1, part(doc_header(s.docs[0]).view_of(), 1))
+        put_uint(mut origin, 2, 1)
+        assert v1_call(mut s, "kiapi.board.commands.SetBoardOrigin", origin).code == BAD
+    }
+}
