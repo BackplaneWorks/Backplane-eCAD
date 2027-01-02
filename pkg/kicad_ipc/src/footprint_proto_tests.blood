@@ -221,10 +221,22 @@ test "another footprint sent for a placed one brings its own items, and those of
 
 test "a new item that cannot be stored is refused by name" {
     let .Some(other) = fp_to_proto(OTHER_FP_SEXPR.replace("(model \"a.step\"", "(table (column_count 1) (layer \"F.Fab\") (uuid \"00000000-0000-4000-8000-0000000000c1\") (cells (table_cell \"a\" (start 0 0) (end 1 1) (layer \"F.Fab\") (uuid \"00000000-0000-4000-8000-0000000000c2\") (effects (font (size 1 1))))))\n\t(model \"a.step\""), "") else { assert false; return }
-    match footprint_updated(SAMPLE_FP_SEXPR, other.view_of(), "", Around {}) {
+    match footprint_updated(SAMPLE_FP_SEXPR, other.view_of(), "", Around { version: 20240108 }) {
         .Ok(_) => assert false,
-        .Err(why) => assert why == "a new Table",
+        .Err(why) => assert why == "a new Table: a table in a file from before KiCad 9",
     }
+    // Where the format has tables it comes along.
+    let .Ok(out) = footprint_updated(SAMPLE_FP_SEXPR, other.view_of(), "", Around {}) else { assert false; return }
+    assert out.contains("(table_cell \"a\"")
+}
+
+test "a new dimension of a definition has its words upright" {
+    let u = "(uuid \"00000000-0000-4000-8000-0000000000d1\")"
+    let line = "(dimension (type aligned) (layer \"F.Fab\") $u (pts (xy 20 20) (xy 40 20)) (height 3) (format (prefix \"\") (suffix \"\") (units 3) (units_format 1) (precision 2)) (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 0) (arrow_direction outward) (extension_height 0.5) (extension_offset 0.5) (keep_text_aligned yes)) (gr_text \"20.00 mm\" (at 30 21.85 0) (layer \"F.Fab\") $u (effects (font (size 1 1) (thickness 0.15)))))"
+    let .Some(other) = fp_to_proto(OTHER_FP_SEXPR.replace("(model \"a.step\"", "$line\n\t(model \"a.step\""), "") else { assert false; return }
+    let out = match footprint_updated(SAMPLE_FP_SEXPR, other.view_of(), "", Around {}) { .Ok(x) => x, .Err(why) => { assert why == ""; return } }
+    let made = kicad_sexpr.tree(out)?.find("dimension") ?? kicad_sexpr.atom("none")
+    assert made.pretty() == kicad_sexpr.tree(line)?.pretty()
 }
 
 test "a new text box, a field with its id, and two drawings with one id" {

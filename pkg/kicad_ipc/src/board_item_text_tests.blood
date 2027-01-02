@@ -1,0 +1,168 @@
+/// The items of a board that only later came to be written from a client's message, each as KiCad itself writes it.
+namespace kicad_ipc
+
+priv const FX: str = "(effects (font (size 1 1) (thickness 0.15)))"
+
+/// The items, each with the id ending in 1 and the words of KiCad 17.5 when it makes one from such a message.
+priv fn kicad_items() -> Vec<str> {
+    let u = "(uuid \"00000000-0000-4000-8000-000000000001\")"
+    let y = "(layer \"Dwgs.User\")"
+    let form = "(format (prefix \"\") (suffix \"\") (units 3) (units_format 1) (precision 4))"
+    let line = "(stroke (width 0.1) (type solid))"
+    let cell = "(margins 0.5 0.5 0.5 0.5) (span 1 1) $y"
+    [
+        "(dimension (type aligned) $y $u (pts (xy 20 20) (xy 40 20)) (height 3) $form (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 0) (arrow_direction outward) (extension_height 0.58642) (extension_offset 0.5) (keep_text_aligned yes)) (gr_text \"20.0000 mm\" (at 30 21.85 0) $y $u $FX))",
+        "(dimension (type orthogonal) (locked yes) $y $u (pts (xy 20 30) (xy 40 30)) (height 3) (orientation 0) $form (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 0) (arrow_direction inward) (extension_height 0.58642) (extension_offset 0.5) (keep_text_aligned yes)) (gr_text \"20.0000 mm\" (locked yes) (at 30 31.85 0) $y $u $FX))",
+        "(dimension (type radial) $y $u (pts (xy 20 40) (xy 40 40)) (leader_length 3) $form (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 0) (extension_offset 0.5) (keep_text_aligned yes)) (gr_text \"20.0000 mm\" (at 30 42 9) $y $u $FX))",
+        "(dimension (type leader) $y $u (pts (xy 20 50) (xy 40 50)) ${form.replace("(precision 4)", "(precision 4) (override_value \"L\")")} (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 0) (text_frame 1) (extension_offset 0.5) (keep_text_aligned yes)) (gr_text \"L mm\" (at 30 52 0) $y $u $FX))",
+        "(dimension (type center) $y $u (pts (xy 20 60) (xy 40 60)) (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 0) (extension_offset 0.5)))",
+        "(table $u $y (column_count 2) (border (external yes) (header no) $line) (separators (rows no) (cols yes) $line) (column_widths 10 12) (row_heights 5) (cells (table_cell \"c0\" (start 100 20) (end 110 25) $cell (uuid \"00000000-0000-4000-8000-000000000002\") $FX (knockout no)) (table_cell \"c1\" (start 110 20) (end 122 25) $cell (uuid \"00000000-0000-4000-8000-000000000003\") $FX (knockout no))))",
+        "(gr_text_box \"box\" (start 60 20) (end 70 25) (margins 1 2 3 4) (angle 90) $y $u $FX (border no) $line (knockout yes))",
+        "(barcode (locked yes) (at 65 40 30) (layer \"F.SilkS\") (size 10 11) (text \"abc\") (text_height 1.5) (type microqr) (ecc_level Q) (hide yes) (knockout yes) (margins 1 2) $u (custom_property \"k\" \"v\"))",
+        "(barcode (at 65 40 0) (layer \"F.SilkS\") (size 10 10) (text \"abc\") (text_height 1.5) (type code128) (hide no) (knockout no) $u)",
+        "(image (at 65 60) $y (rotate 90) (scale 2.5) (opacity 0.5) (locked yes) (data \"iVBORw0KGgo=\") $u)",
+        "(point (at 80 20) (size 1) $y $u)",
+        "(group \"G\" $u (locked yes) (members \"00000000-0000-4000-8000-0000000000a1\" \"00000000-0000-4000-8000-0000000000a2\"))",
+        "(constraint (type parallel) $u (members (member \"00000000-0000-4000-8000-0000000000a1\" whole) (member \"00000000-0000-4000-8000-0000000000a2\" whole)))",
+    ]
+}
+
+priv fn board_with(item: str) -> str {
+    let a = "(gr_line (start 1 1) (end 2 2) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\") (uuid \"00000000-0000-4000-8000-0000000000a1\"))"
+    "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (17 \"Dwgs.User\" user) (25 \"Edge.Cuts\" user) (35 \"F.Fab\" user)) $a ${a.replace("a1\")", "a2\")")} $item)"
+}
+
+/// The one item with the id ending in 1 of an open board, as a client reads it: its kind and message.
+priv fn read_one(mut s: Server, id: str) -> (str, Vec<u8>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks } {
+    let ask = std.bytes.Bytes.new()
+    put_message(mut ask, 1, doc_header(s.docs[0]))
+    put_id(mut ask, 2, id)
+    let got = v1_call(mut s, "kiapi.common.commands.GetItemsById", ask)
+    let any = part(got.body, 3)
+    (text(any, 1), part(any, 2).to_vec())
+}
+
+/// Sends one item; the code and the words of its answer, and the id it has.
+priv fn send_one(mut s: Server, command: str, kind: str, m: [u8]) -> (u64, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks } {
+    let ask = std.bytes.Bytes.new()
+    put_message(mut ask, 1, doc_header(s.docs[0]))
+    put_any(mut ask, 2, kind, m)
+    let answer = handle(mut s, request("client", "kiapi.common.commands.$command", ask).view_of(), 0, 0)
+    let all = answer.bytes.view_of()
+    if uint(part(all, 2), 1) != 1 { return (900 + uint(part(all, 2), 1), text(part(all, 2), 2), "") }
+    let got = V1Got { code: 1, body: part(part(all, 3), 2).to_vec() }
+    let row = part(got.body, 3)
+    (uint(part(row, 1), 1), text(part(row, 1), 2), text(part(part(part(row, 2), 2), 1), 1))
+}
+
+test "an item sent as read is made anew and left as it was" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let id = "00000000-0000-4000-8000-000000000001"
+        for item in kicad_items() {
+            std.sys.Fs.write("/a.kicad_pcb", std.bytes.of_str(board_with(item)))?
+            let s = server("")
+            assert preload(mut s, "/a.kicad_pcb").is_none()
+            let before = seen_by(s.docs[0], "", id) ?? ""
+            let (kind, m) = read_one(mut s, id)
+            assert kind != ""
+            // Sent back as it is, it keeps its bytes.
+            assert send_one(mut s, "UpdateItems", kind, m.view_of()) == (1, "", id.clone())
+            assert seen_by(s.docs[0], "", id) == .Some(before.clone())
+            // With another id it is the same words with that id.
+            let other = std.bytes.Bytes.new()
+            other.push_bytes(m.view_of())
+            put_id(mut other, 1, "00000000-0000-4000-8000-0000000000f1")
+            let (code, why, new_id) = send_one(mut s, "CreateItems", kind, other.view_of())
+            assert why == ""
+            assert code == 1 && new_id == "00000000-0000-4000-8000-0000000000f1"
+            let made = seen_by(s.docs[0], "", "00000000-0000-4000-8000-0000000000f1") ?? ""
+            if item.starts_with("(table") {
+                // Its cells are new ones, too.
+                assert !made.contains("000000000002") && !made.contains("000000000003")
+                assert made.contains("\"c1\"") && made.contains("(column_widths 10 12)")
+                continue
+            }
+            let want = kicad_sexpr.tree(before.replace(id, "00000000-0000-4000-8000-0000000000f1"))?.pretty_at(1).trim().clone()
+            assert made == want
+            // An item is in one group only.
+            if item.starts_with("(group") { assert seen_by(s.docs[0], "", id).is_none() }
+            assert send_one(mut s, "CreateItems", kind, other.view_of()).0 == 3
+        }
+    }
+}
+
+/// The message `m` with `value` as its part `num`.
+priv fn with_part(m: [u8], num: u64, value: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    for f in fields(m) ?? [] { if f.wire == 0 { put_uint(mut o, f.num, f.n) } else if f.wire == 2 { put_part(mut o, f.num, if f.num == num { value } else { m[f.from..f.to] }) } }
+    o
+}
+
+test "a change of a client's is what is written" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let id = "00000000-0000-4000-8000-000000000001"
+        std.sys.Fs.write("/a.kicad_pcb", std.bytes.of_str(board_with(kicad_items()[0])))?
+        let s = server("")
+        assert preload(mut s, "/a.kicad_pcb").is_none()
+        let (kind, m) = read_one(mut s, id)
+        // Another end: the words and their place follow.
+        let end = std.bytes.Bytes.new()
+        put_int(mut end, 1, 50000000)
+        put_int(mut end, 2, 20000000)
+        let more = with_part(m.view_of(), 5, with_part(part(m.view_of(), 5), 2, end.view_of()).view_of())
+        assert send_one(mut s, "UpdateItems", kind, more.view_of()) == (1, "", id.clone())
+        let now = seen_by(s.docs[0], "", id) ?? ""
+        assert now.contains("(gr_text \"30.0000 mm\"") && now.contains("(at 35 21.85 0)")
+        // A layer there is none of is refused, and nothing changes.
+        put_uint(mut more, 3, 900)
+        let (code, why, _) = send_one(mut s, "UpdateItems", kind, more.view_of())
+        assert code == 7 && why == "this server cannot store this Dimension: layer 900"
+        assert seen_by(s.docs[0], "", id) == .Some(now.clone())
+    }
+}
+
+test "an older file gets no words it does not have" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let id = "00000000-0000-4000-8000-000000000001"
+        let all = kicad_items()
+        std.sys.Fs.write("/b.kicad_pcb", std.bytes.of_str(board_with("").replace("20261031", "20240108")))?
+        let old = server("")
+        assert preload(mut old, "/b.kicad_pcb").is_none()
+        for (i, why) in [(1u64, "arrows that point inward, which the format of this file does not have"), (5u64, "a table in a file from before KiCad 9"), (6u64, "text cut out of a box, which the format of this file does not have"),
+            (8u64, "a barcode, which the format of this file does not have"), (10u64, "a point, which the format of this file does not have"), (12u64, "a constraint, which the format of this file does not have"), (0u64, "")] {
+            std.sys.Fs.write("/a.kicad_pcb", std.bytes.of_str(board_with(all[i])))?
+            let s = server("")
+            assert preload(mut s, "/a.kicad_pcb").is_none()
+            let (kind, m) = read_one(mut s, id)
+            let (code, said, _) = send_one(mut old, "CreateItems", kind, m.view_of())
+            assert said == (if why.is_empty() { "" } else { "this server cannot store this ${kind.replace("type.googleapis.com/", "").replace(BOARD_MESSAGES, "")}: $why" })
+            assert code == (if why.is_empty() { 1 } else { 7 })
+        }
+        let made = seen_by(old.docs[0], "", id) ?? ""
+        assert !made.contains("arrow_direction") && made.contains("keep_text_aligned") && !made.contains("(keep_text_aligned")
+    }
+}
+
+test "a footprint that is new on the board" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let id = "00000000-0000-4000-8000-000000000001"
+        let part_text = "(footprint \"L:R\" (layer \"B.Cu\") (uuid \"$id\") (transform (translate 50 40) (rotate 90) (scale 1 1)) (descr \"d\") (property \"Reference\" \"R1\" (at 0 -2 90) (layer \"B.SilkS\") (uuid \"00000000-0000-4000-8000-000000000002\") (effects (font (size 1 1) (thickness 0.15)) (justify mirror))) (property \"MPN\" \"x\" (at 1 2 0) (layer \"B.Fab\") (hide yes) (uuid \"00000000-0000-4000-8000-000000000003\") $FX) (path \"/00000000-0000-4000-8000-000000000009\") (sheetname \"/\") (sheetfile \"a.kicad_sch\") (clearance 0.3) (zone_connect 1) (attr smd) (fp_line (start -1 1) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"B.SilkS\") (uuid \"00000000-0000-4000-8000-000000000004\")) (pad \"1\" smd rect (at 1 0 90) (size 1 1) (layers \"B.Cu\" \"B.Mask\" \"B.Paste\") (uuid \"00000000-0000-4000-8000-000000000005\")) (variant (name \"v\") (dnp yes)))"
+        std.sys.Fs.write("/a.kicad_pcb", std.bytes.of_str(board_with(part_text)))?
+        let s = server("")
+        assert preload(mut s, "/a.kicad_pcb").is_none()
+        let (kind, m) = read_one(mut s, id)
+        std.sys.Fs.write("/b.kicad_pcb", std.bytes.of_str(board_with("")))?
+        let empty = server("")
+        assert preload(mut empty, "/b.kicad_pcb").is_none()
+        assert send_one(mut empty, "CreateItems", kind, m.view_of()) == (1, "", id.clone())
+        let made = seen_by(empty.docs[0], "", id) ?? ""
+        assert made.contains("(path ") && made.contains("(variant")
+        // It says all the first one does; the board is another one.
+        let (_, now) = read_one(mut empty, id)
+        assert not_stored(m.view_of(), now.view_of(), now.view_of(), [6, 7, 8, 9, 10, 17]) == ""
+        for n in [7u64, 8, 9, 10] { assert not_stored(part(part(m.view_of(), n), 3), part(part(now.view_of(), n), 3), part(part(now.view_of(), n), 3), [1]) == "" }
+        let (p, q) = (keyed_items(m.view_of()), keyed_items(now.view_of()))
+        assert p.len() == q.len()
+        for i in 0..p.len() { assert p[i].key.split(" ")[0] == q[i].key.split(" ")[0] && !made.contains(p[i].key.split(" ")[1]) || p[i].key.contains(".Field ") }
+    }
+}

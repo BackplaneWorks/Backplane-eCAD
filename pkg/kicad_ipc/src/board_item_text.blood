@@ -1,0 +1,473 @@
+/// The other way round from `board_item_message`: the dimensions, text boxes, tables, points, images, barcodes, groups and
+/// constraints a client sends, as KiCad writes them.
+namespace kicad_ipc
+
+/// The first format whose dimensions, text boxes and tables have all the words written here, that of KiCad 8.
+priv const SINCE_EIGHT: i64 = 20240108
+/// Before KiCad 9 the words of a dimension that are only there or not stood by themselves, and its arrows had one direction.
+priv const SINCE_NINE: i64 = 20241229
+
+// ---- dimensions ----
+
+priv fn unit_word(m: [u8], num: u64, most: u64) -> str { "${std.num.min(std.num.max(uint(m, num), 1), most) - 1}" }
+
+priv fn said_word(name: str, a: Around) -> kicad_sexpr.Tree { if a.version >= SINCE_NINE { yes_no(name, true) } else { kicad_sexpr.atom(name) } }
+
+/// `footprint` is whether the dimension is in one, where KiCad keeps its text upright.
+priv fn dimension_tree(m: [u8], a: Around, footprint: bool = false) -> kicad_sexpr.Tree fails { Unsupported } {
+    need(a.version >= SINCE_EIGHT, "a dimension in a file from before KiCad 8")?
+    let kind = if has(m, 5) { "aligned" } else if has(m, 6) { "orthogonal" } else if has(m, 7) { "radial" } else if has(m, 8) { "leader" } else if has(m, 9) { "center" } else { "" }
+    need(!kind.is_empty(), "a dimension of no known kind")?
+    let own = part(m, match kind { "aligned" => 5, "orthogonal" => 6, "radial" => 7, "leader" => 8, _ => 9 })
+    let bar = kind == "aligned" || kind == "orthogonal"
+    need(!layer_text(uint(m, 3)).is_empty(), "layer ${uint(m, 3)}")?
+    let id = kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()])
+    let layer = kicad_sexpr.strings("layer", [layer_text(uint(m, 3))])
+
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("dimension"), kicad_sexpr.atoms("type", [kind.clone()])]
+    if uint(m, 2) == 2 { out.push(yes_no("locked", true)) }
+    out.push(layer.clone())
+    out.push(id.clone())
+    out.push(.List([kicad_sexpr.atom("pts"), pair_tree("xy", spot_in(own, 1)), pair_tree("xy", spot_in(own, 2))]))
+    if bar { out.push(kicad_sexpr.atoms("height", [long_text(int(part(own, 3), 1))])) }
+    if kind == "orthogonal" { out.push(kicad_sexpr.atoms("orientation", [if uint(own, 5) == 2 { "1" } else { "0" }])) }
+    if kind == "radial" { out.push(kicad_sexpr.atoms("leader_length", [long_text(int(part(own, 3), 1))])) }
+
+    if kind != "center" {
+        let how: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("format"), kicad_sexpr.strings("prefix", [text(m, 12)]), kicad_sexpr.strings("suffix", [text(m, 13)]),
+            kicad_sexpr.atoms("units", [unit_word(m, 14, 4)]), kicad_sexpr.atoms("units_format", [unit_word(m, 15, 4)]), kicad_sexpr.atoms("precision", [unit_word(m, 17, 10)])]
+        if uint(m, 10) != 0 { how.push(kicad_sexpr.strings("override_value", [text(m, 11)])) }
+        if uint(m, 18) != 0 { how.push(said_word("suppress_zeroes", a)) }
+        out.push(.List(how))
+    }
+    let style: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("style"), kicad_sexpr.atoms("thickness", [long_text(int(part(m, 19), 1))]), kicad_sexpr.atoms("arrow_length", [long_text(int(part(m, 20), 1))]),
+        // The place a person gave the text has no number of its own in the message.
+        kicad_sexpr.atoms("text_position_mode", [if uint(m, 22) == 0 { if kind == "center" { "0" } else { "3" } } else { unit_word(m, 22, 4) }])]
+    need(!bar || a.version >= SINCE_NINE || uint(m, 16) != 1, "arrows that point inward, which the format of this file does not have")?
+    if bar && a.version >= SINCE_NINE { style.push(kicad_sexpr.atoms("arrow_direction", [if uint(m, 16) == 1 { "inward" } else { "outward" }])) }
+    if bar { style.push(kicad_sexpr.atoms("extension_height", [long_text(int(part(own, 4), 1))])) }
+    if kind == "leader" { style.push(kicad_sexpr.atoms("text_frame", [unit_word(own, 3, 4)])) }
+    style.push(kicad_sexpr.atoms("extension_offset", [long_text(int(part(m, 21), 1))]))
+    if kind != "center" && uint(m, 23) != 0 { style.push(said_word("keep_text_aligned", a)) }
+    out.push(.List(style))
+
+    if kind != "center" {
+        // Its words and where they stand follow from all this, as when KiCad loads it.
+        let l = looks_sent(part(m, 4), uint(m, 3), footprint)
+        let so_far: kicad_sexpr.Tree = .List(out.clone())
+        let full = measured_of(so_far)?.full
+        let pen = kicad_plot.text_pen(l.pen, l.wide, l.high, l.bold && (l.pen <= 1 || l.face.is_empty() || l.face == "KiCad Font"), 0)
+        let (at, deg) = pcbnew.dimension.settled(full, l.high, pen, as_point(l.at), l.angle)
+        // The units of `full` are the ones it is measured in, which the file leaves to the person.
+        let said = full.find("format") ?? item_tree("(none)")?
+        let shown = so_far.find("format") ?? item_tree("(none)")?
+        let named = so_far.with("format", shown.with("units", kicad_sexpr.atoms("units", [said.value("units", 0)])))
+        let words: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("gr_text"), kicad_sexpr.quoted(pcbnew.dimension.saying(named, ""))]
+        if uint(m, 2) == 2 { words.push(yes_no("locked", true)) }
+        words.push(kicad_sexpr.atoms("at", [long_text(at.x), long_text(at.y), angle_text(norm360(deg))]))
+        if footprint && !l.upright { words.push(yes_no("unlocked", true)) }
+        words.push(layer)
+        words.push(id)
+        words.push(effects_of(l, a))
+        put_customs_back(mut words, m, 25)
+        out.push(.List(words))
+    }
+    put_customs_back(mut out, m, 25)
+    .List(out)
+}
+
+/// How the text `words` of a message looks and where it is.
+priv fn looks_sent(words: [u8], layer: u64, upright: bool) -> Lettering {
+    let board = std.bytes.Bytes.new()
+    put_part(mut board, 2, words)
+    put_uint(mut board, 3, layer)
+    let field = std.bytes.Bytes.new()
+    put_message(mut field, 3, board)
+    put_bool(mut field, 4, true)
+    restyled(field.view_of(), Lettering { upright }, Lettering { upright })
+}
+
+// ---- tables ----
+
+priv fn lengths_tree(name: str, m: [u8], num: u64) -> (kicad_sexpr.Tree, u64) {
+    let words: Vec<str> = []
+    for n in uints(m, num) { words.push(long_text(signed(n))) }
+    (kicad_sexpr.atoms(name, words), words.len())
+}
+
+priv fn table_tree(m: [u8], home: Option<Standing>, a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    need(a.version >= 20240202, "a table in a file from before KiCad 9")?
+    need(!layer_text(uint(m, 5)).is_empty(), "layer ${uint(m, 5)}")?
+    let columns = uint(m, 2)
+    let cells = every(m, 7)
+    let (widths, wide) = lengths_tree("column_widths", m, 3)
+    let (heights, high) = lengths_tree("row_heights", m, 4)
+    need(columns > 0 && !cells.is_empty() && cells.len() % columns == 0, "${cells.len()} cells in $columns columns")?
+    need(wide == columns && high == cells.len() / columns, "a table with $wide widths and $high heights for ${cells.len()} cells in $columns columns")?
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("table"), kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()])]
+    if uint(m, 6) == 2 { out.push(yes_no("locked", true)) }
+    out.push(kicad_sexpr.strings("layer", [layer_text(uint(m, 5))]))
+    out.push(kicad_sexpr.atoms("column_count", ["$columns"]))
+    for (num, name, one, two) in [(8u64, "border", "external", "header"), (11u64, "separators", "rows", "cols")] {
+        let line: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(name), yes_no(one, uint(m, num) == 2), yes_no(two, uint(m, num + 1) == 2)]
+        if has(m, num + 2) && int(part(part(m, num + 2), 1), 1) >= 0 { line.push(stroke_tree(part(m, num + 2))) }
+        out.push(.List(line))
+    }
+    out.push(widths)
+    out.push(heights)
+    let all: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("cells")]
+    for f in cells {
+        let c = m[f.from..f.to]
+        let one = box_tree(part(c, 1), home, a, "table_cell", .Some(kicad_sexpr.atoms("span", ["${int(c, 2)}", "${int(c, 3)}"])))?.items()
+        put_customs_back(mut one, c, 4)
+        all.push(.List(one))
+    }
+    out.push(.List(all))
+    put_customs_back(mut out, m, 15)
+    .List(out)
+}
+
+// ---- images and barcodes ----
+
+priv fn image_tree(m: [u8], a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    need(a.version >= SINCE_EIGHT, "a picture in a file from before KiCad 8")?
+    need(!layer_text(uint(m, 2)).is_empty(), "layer ${uint(m, 2)}")?
+    let shift = spot_in(m, 4)
+    need(shift.x == 0 && shift.y == 0, "a picture that turns about another place than its middle")?
+    let raw = part(m, 6)
+    need(!raw.is_empty(), "a picture without its data")?
+    let scale = if has(part(m, 5), 1) { double(part(m, 5), 1) } else { 1.0 }
+    need(scale > 0.0, "a picture of no size")?
+    if a.version < 20260623 {
+        // Older files have the size by another measure, which the picture itself says.
+        if kicad_plot.png_facts(raw) is .Some(f) { if f.2 > 0 && f.3 > 0 && f.2 != f.3 { scale = scale * f.3.to_f64() / f.2.to_f64() } }
+    }
+    let turn = norm360(double(part(m, 10), 1))
+    let seen = if has(m, 11) { double(m, 11) } else { 1.0 }
+    need(a.version >= 20261025 || turn == 0.0 && seen == 1.0, "a turned or see-through picture, which the format of this file does not have")?
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("image"), pair_tree("at", spot_in(m, 3)), kicad_sexpr.strings("layer", [layer_text(uint(m, 2))])]
+    if turn != 0.0 { out.push(kicad_sexpr.atoms("rotate", [angle_text(turn)])) }
+    if scale != 1.0 { out.push(kicad_sexpr.atoms("scale", [ratio_text(scale)])) }
+    if seen != 1.0 { out.push(kicad_sexpr.atoms("opacity", [ratio_text(seen)])) }
+    if uint(m, 7) == 2 { out.push(yes_no("locked", true)) }
+    let packed = pcbnew.embedded_codec.base64(raw)
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < packed.len() {
+        let n = std.num.min(i + 76, packed.len())
+        lines.push(packed[i..n].clone())
+        i = n
+    }
+    out.push(kicad_sexpr.strings("data", lines))
+    out.push(kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()]))
+    put_customs_back(mut out, m, 9)
+    .List(out)
+}
+
+priv fn barcode_tree(m: [u8], a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    need(a.version >= 20250914, "a barcode, which the format of this file does not have")?
+    need(!layer_text(uint(m, 7)).is_empty(), "layer ${uint(m, 7)}")?
+    let (kind, level) = (uint(m, 3), uint(m, 4))
+    need(kind >= 1 && kind <= 5, "a barcode of kind $kind")?
+    let at = spot_in(m, 5)
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("barcode")]
+    if uint(m, 14) == 2 { out.push(yes_no("locked", true)) }
+    out.push(kicad_sexpr.atoms("at", [long_text(at.x), long_text(at.y), angle_text(norm360(double(part(m, 6), 1)))]))
+    out.push(kicad_sexpr.strings("layer", [layer_text(uint(m, 7))]))
+    out.push(kicad_sexpr.atoms("size", [long_text(int(part(m, 8), 1)), long_text(int(part(m, 9), 1))]))
+    out.push(kicad_sexpr.strings("text", [text(m, 2)]))
+    out.push(kicad_sexpr.atoms("text_height", [long_text(int(part(m, 11), 1))]))
+    out.push(kicad_sexpr.atoms("type", [match kind { 1 => "code39", 2 => "code128", 3 => "datamatrix", 5 => "microqr", _ => "qr" }]))
+    // Only the square ones mend errors by levels.
+    if kind >= 4 { out.push(kicad_sexpr.atoms("ecc_level", [match level { 2 => "M", 3 => "Q", 4 => "H", _ => "L" }])) }
+    out.push(yes_no("hide", uint(m, 10) == 0))
+    out.push(yes_no("knockout", uint(m, 12) != 0))
+    let gap = spot_in(m, 13)
+    if gap.x != 0 || gap.y != 0 { out.push(pair_tree("margins", gap)) }
+    out.push(kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()]))
+    put_customs_back(mut out, m, 16)
+    .List(out)
+}
+
+// ---- groups and constraints ----
+
+/// `known` holds the items there are; the others a client names are left out, as in KiCad.
+priv fn group_tree(m: [u8], known: Set<str>, a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    need(a.version >= SINCE_EIGHT, "a group in a file from before KiCad 8")?
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("group"), kicad_sexpr.quoted(text(m, 2)), kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()])]
+    if uint(m, 5) == 2 { out.push(yes_no("locked", true)) }
+    let lib = part(m, 6)
+    if !text(lib, 2).is_empty() {
+        need(a.version >= 20250513, "a group from a design block, which the format of this file does not have")?
+        out.push(kicad_sexpr.strings("lib_id", [if text(lib, 1).is_empty() { text(lib, 2) } else { "${text(lib, 1)}:${text(lib, 2)}" }]))
+    }
+    let ids = group_members(m, known)
+    // KiCad saves no group that holds nothing.
+    need(!ids.is_empty(), "a group without members")?
+    out.push(kicad_sexpr.strings("members", ids))
+    put_customs_back(mut out, m, 7)
+    .List(out)
+}
+
+priv fn group_members(m: [u8], known: Set<str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for f in every(m, 3) {
+        let id = text(m[f.from..f.to], 1).lower()
+        if known.contains(id) && !ids.contains(id) { ids.push(id) }
+    }
+    ids.sort()
+    ids
+}
+
+priv fn constraint_tree(m: [u8], a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    need(a.version >= 20260624, "a constraint, which the format of this file does not have")?
+    let kind = uint(m, 2)
+    need(kind >= 1 && kind <= CONSTRAINTS.len(), "a constraint of kind $kind")?
+    let name = CONSTRAINTS[kind - 1]
+    let all: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("members")]
+    for f in every(m, 3) {
+        let c = m[f.from..f.to]
+        let anchor = uint(c, 2)
+        need(anchor >= 1 && anchor <= ANCHORS.len(), "a constraint at anchor $anchor")?
+        let one: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("member"), kicad_sexpr.quoted(text(part(c, 1), 1).lower()), kicad_sexpr.atom(ANCHORS[anchor - 1])]
+        if anchor == 7 { one.push(kicad_sexpr.atom("${int(c, 3)}")) }
+        all.push(.List(one))
+    }
+    need(all.len() > 1, "a constraint of nothing")?
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("constraint"), kicad_sexpr.atoms("type", [name.clone()]), kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()]), .List(all)]
+    if has(m, 4) { out.push(kicad_sexpr.atoms("value", [if name == "fixed_length" || name == "fixed_radius" { long_text(pcbnew.geom.round(double(m, 4))) } else { ratio_text(double(m, 4)) }])) }
+    if uint(m, 5) == 0 { out.push(yes_no("driving", false)) }
+    put_customs_back(mut out, m, 6)
+    .List(out)
+}
+
+// ---- all of them on a board ----
+
+/// The word an item of the type `url` has in a board, or "" for what is not written here.
+priv fn other_word(url: str) -> str {
+    match cut_slash(url).replace(BOARD_MESSAGES, "") {
+        "Dimension" => "dimension", "BoardTextBox" => "gr_text_box", "Table" => "table", "ReferencePoint" => "point", "ReferenceImage" => "image", "Barcode" => "barcode", "Group" => "group", "Constraint" => "constraint",
+        _ => "",
+    }
+}
+
+/// The field with the board an item is on and, for a dimension, with the words that follow from the rest.
+priv fn not_for_client(word: str) -> Vec<u64> {
+    match word { "dimension" => [1, 4, 24], "gr_text_box" => [1, 5], "table" => [1, 7, 14], "point" => [1, 5, 6], "image" => [1, 8], "barcode" => [1, 15], "group" => [1, 3, 4], _ => [1] }
+}
+
+/// What of `sent` the message `now` lacks, or "".
+priv fn other_lost(word: str, sent: [u8], now: [u8]) -> str {
+    let skip = not_for_client(word)
+    let what = not_stored(sent, now, now, skip)
+    if !what.is_empty() { return what }
+    if word == "dimension" && !has(sent, 9) {
+        let deep = not_stored(part(part(sent, 4), 3), part(part(now, 4), 3), part(part(now, 4), 3), [4, 9, 10, 12])
+        if !deep.is_empty() { return "4.3.$deep" }
+    }
+    if word == "table" {
+        let (p, q) = (every(sent, 7), every(now, 7))
+        if p.len() != q.len() { return "7" }
+        for i in 0..p.len() {
+            let (x, y) = (sent[p[i].from..p[i].to], now[q[i].from..q[i].to])
+            let deep = not_stored(x, y, y, [1])
+            if deep.is_empty() { deep = not_stored(part(x, 1), part(y, 1), part(y, 1), [1, 5, 8]) }
+            if !deep.is_empty() { return "7.$deep" }
+        }
+    }
+    ""
+}
+
+/// An item as sent, `id` its own, as the text of the file and as its message. An `old` one that says the same keeps its bytes.
+priv fn write_other(d: Open, actor: str, url: str, sent: [u8], id: str, old: Option<str>, known: Set<str>, a: Around) -> Result<(str, Vec<u8>), str> {
+    try {
+        let word = other_word(url)
+        let whole = std.bytes.Bytes.with_capacity(sent.len() + 64)
+        whole.push_bytes(sent)
+        // The last of a field counts.
+        put_id(mut whole, 1, id)
+        let m = whole.view_of()
+        let t = if old is .Some(was) {
+            let before = other_text_message(d, actor, was, id, known, a)?
+            if other_lost(word, sent, before.view_of()).is_empty() && other_lost(word, before.view_of(), sent).is_empty() && (word != "group" || group_members(sent, known) == group_members(before.view_of(), known)) { return .Ok((was.clone(), before.into_vec())) }
+            // A box that is turned askew has its corners in the file only.
+            if word == "gr_text_box" && askew(m) { moved_box(was, m, before.view_of(), a)? } else { other_tree(word, m, known, a)? }
+        } else { need(word != "gr_text_box" || !askew(m), "a text box turned by ${angle_text(box_turn(m))} degrees, whose corners the message does not say")?; other_tree(word, m, known, a)? }
+        need(a.version >= 20260831 || t.find("custom_property").is_none(), "a custom property, which the format of this file does not have")?
+        let now = t.pretty_at(1).trim().clone()
+        let pb = other_text_message(d, actor, now, id, known, a)?
+        let lost = other_lost(word, sent, pb.view_of())
+        need(lost.is_empty(), "field $lost")?
+        .Ok((now, pb.into_vec()))
+    } catch { Unsupported { what } => .Err(move what) }
+}
+
+priv fn other_text_message(d: Open, actor: str, text: str, id: str, known: Set<str>, a: Around) -> std.bytes.Bytes fails { Unsupported } {
+    // Its members may come with it.
+    if opening(text) == "(group" { return group_message(item_tree(text)?, id, d.id, known) }
+    let .Some((_, m)) = other_message(d, actor, text, id, a)? else { fail Unsupported { what: "this item" } }
+    m
+}
+
+priv fn other_tree(word: str, m: [u8], known: Set<str>, a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    match word {
+        "dimension" => dimension_tree(m, a)?
+        "gr_text_box" => {
+            need(a.version >= SINCE_EIGHT, "a text box in a file from before KiCad 8")?
+            box_tree(m, .None, a, word)?
+        }
+        "table" => table_tree(m, .None, a)?
+        "point" => {
+            need(a.version >= 20250901, "a point, which the format of this file does not have")?
+            need(!layer_text(uint(m, 2)).is_empty(), "layer ${uint(m, 2)}")?
+            point_tree(m, .None, a)
+        }
+        "image" => image_tree(m, a)?
+        "barcode" => barcode_tree(m, a)?
+        "group" => group_tree(m, known, a)?
+        _ => constraint_tree(m, a)?
+    }
+}
+
+priv fn box_turn(m: [u8]) -> f64 { norm360(double(part(part(part(m, 2), 4), 4), 1)) }
+
+priv fn askew(m: [u8]) -> bool { let t = box_turn(m); t != 0.0 && t != 90.0 && t != 180.0 && t != 270.0 }
+
+/// The turned box `was` with everything as in `m`, its corners moved along with its first.
+priv fn moved_box(was: str, m: [u8], before: [u8], a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    let old = item_tree(was)?
+    let pts = old.find("pts")
+    need(pts.is_some() && close_enough(1, std.f64.to_bits(box_turn(m)), std.f64.to_bits(box_turn(before))), "a text box turned by ${angle_text(box_turn(m))} degrees, whose corners the message does not say")?
+    let (p, q) = (spot_in(part(m, 2), 2), spot_in(part(before, 2), 2))
+    let corners: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+    if pts is .Some(all) { for x in all.parts() { if x.is("xy") { let c = pair_at(x); corners.push(pair_tree("xy", Pos { x: c.x + p.x - q.x, y: c.y + p.y - q.y })) } } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in box_tree(m, .None, a, "gr_text_box")?.items() {
+        if x.is("start") { out.push(.List(corners.clone())) } else if !x.is("end") { out.push(x.clone()) }
+    }
+    .List(out)
+}
+
+/// The text of a new item with a new id for everything in it: what a client sends may be a copy of an item that is there. As in KiCad only `id` stays.
+priv fn parts_renamed(text: str, id: str) -> str needs { std.sys.Random } {
+    let nodes = kicad_sexpr.parse(text) catch { _ => return text.clone() }
+    let o = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let from: u64 = 0
+    for i in 0..nodes.len() {
+        if !nodes[i].list || head(text, nodes, i) != "uuid" || nodes[i].after != i + 3 || atom(text, nodes, i + 2).lower() == id { continue }
+        o.push_str(text[from..nodes[i + 2].start])
+        o.push_str(quoted(fresh_id()))
+        from = nodes[i + 2].end
+    }
+    o.push_str(text[from..text.len()])
+    o.to_str() ?? text.clone()
+}
+
+/// Takes `members` out of the groups other than `id`: an item is in one group only. `now` has the groups changed so far, none for one that is empty.
+priv fn leave_groups(d: Open, actor: str, id: str, members: [str], mut now: Vec<(str, Option<str>)>) {
+    for other in visible(d, actor) {
+        if other == id { continue }
+        let text = if now.find_index({ x => x.0 == other }) is .Some(i) { now[i].1.clone() ?? "" } else { seen_by(d, actor, other) ?? "" }
+        if opening(text) != "(group" { continue }
+        let t = kicad_sexpr.tree(text) catch { _ => continue }
+        let .Some(all) = t.find("members") else { continue }
+        let left: Vec<str> = []
+        let count = all.parts().len()
+        for i in 1..count {
+            let x = all.parts()[i].text()
+            if !members.any({ k => k == full_id(x) }) { left.push(x) }
+        }
+        if left.len() + 1 == count { continue }
+        now.retain({ x => x.0 != other })
+        now.push((other.clone(), if left.is_empty() { .None } else { .Some(t.with("members", kicad_sexpr.strings("members", left)).pretty_at(1).trim().clone()) }))
+    }
+}
+
+// ---- footprints ----
+
+/// A footprint that is new on the board: an empty one where it stands, which takes up what the message says as one that is there does.
+priv fn footprint_created(sent: [u8], id: str, parent: str, a: Around) -> Result<str, str> {
+    if a.version < SINCE_EIGHT { return .Err("a footprint in a file from before KiCad 8") }
+    let side = uint(sent, 4)
+    if side != F_CU && side != B_CU { return .Err("layer $side") }
+    let whole = std.bytes.Bytes.with_capacity(sent.len() + 64)
+    put_id(mut whole, 1, id)
+    for f in fields(sent) ?? [] {
+        if f.num == 1 { continue }
+        if f.wire == 0 { put_uint(mut whole, f.num, f.n); continue }
+        if f.wire != 2 { continue }
+        let body = sent[f.from..f.to]
+        if f.num < 7 || f.num > 10 { put_part(mut whole, f.num, body); continue }
+        // Its own fields belong to it, whatever footprint they were read from.
+        let field = std.bytes.Bytes.new()
+        for n in [1u64, 2, 5] { for g in every(body, n) { put_part(mut field, n, body[g.from..g.to]) } }
+        let words = std.bytes.Bytes.new()
+        let was = part(body, 3)
+        for n in [1u64, 2, 7] { for g in every(was, n) { put_part(mut words, n, was[g.from..g.to]) } }
+        for n in 3u64..6 { put_uint(mut words, n, uint(was, n)) }
+        put_message(mut field, 3, words)
+        put_uint(mut field, 4, uint(body, 4))
+        put_message(mut whole, f.num, field)
+    }
+    let m = whole.view_of()
+    let d = part(m, 6)
+    let (place, deg) = (spot_in(m, 2), norm180(double(part(m, 3), 1)))
+    let lib = part(d, 1)
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("footprint"), kicad_sexpr.quoted(if text(lib, 1).is_empty() { text(lib, 2) } else { "${text(lib, 1)}:${text(lib, 2)}" }),
+        kicad_sexpr.strings("layer", [layer_text(side)]), kicad_sexpr.strings("uuid", [id.clone()])]
+    if a.version >= LIBRARY_PLACES {
+        out.push(.List([kicad_sexpr.atom("transform"), pair_tree("translate", place), kicad_sexpr.atoms("rotate", [angle_text(deg)]), kicad_sexpr.atoms("scale", ["1", "1"])]))
+    } else { out.push(if deg == 0.0 { pair_tree("at", place) } else { kicad_sexpr.atoms("at", [long_text(place.x), long_text(place.y), angle_text(deg)]) }) }
+
+    let fields: Vec<(str, str, str)> = []
+    for k in [(7u64, "Reference"), (8u64, "Value"), (9u64, "Datasheet"), (10u64, "Description")] { fields.push((k.1.clone(), text(part(part(part(m, k.0), 3), 2), 5), text(part(part(part(m, k.0), 3), 1), 1))) }
+    for q in keyed_items(m) {
+        if !q.key.starts_with("kiapi.board.types.Field ") { continue }
+        let f = part(m[q.from..q.to], 2)
+        let name = text(f, 2)
+        if !fields.any({ x => x.0 == name }) { fields.push((name, text(part(part(f, 3), 2), 5), text(part(part(f, 3), 1), 1))) }
+    }
+    for f in fields {
+        let words: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property"), kicad_sexpr.quoted(f.0), kicad_sexpr.quoted(f.1), kicad_sexpr.atoms("at", ["0", "0", "0"]), kicad_sexpr.strings("layer", [if side == B_CU { "B.Fab" } else { "F.Fab" }]),
+            yes_no("hide", true), kicad_sexpr.strings("uuid", [if kicad_doc.valid_uuid(f.2.lower()) { f.2.lower() } else { endpoint_uuid("$id:${f.0}") }]),
+            .List([kicad_sexpr.atom("effects"), .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", ["1.27", "1.27"])])])]
+        out.push(.List(words))
+    }
+    if !text(m, 16).is_empty() { out.push(kicad_sexpr.strings("property", ["ki_fp_filters", text(m, 16)])) }
+
+    let steps = ""
+    for f in every(part(m, 13), 1) { steps.push("/${text(part(m, 13)[f.from..f.to], 1).lower()}") }
+    for k in [("path".clone(), steps), ("sheetname".clone(), text(m, 14)), ("sheetfile".clone(), text(m, 15))] { if !k.1.is_empty() { out.push(kicad_sexpr.strings(k.0, [k.1.clone()])) } }
+    if has(m, 21) {
+        let units: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("units")]
+        for f in every(m, 21) {
+            let u = m[f.from..f.to]
+            let pins: Vec<str> = []
+            for p in every(u, 2) { pins.push(std.bytes.to_str(u[p.from..p.to]) ?? "") }
+            units.push(.List([kicad_sexpr.atom("unit"), kicad_sexpr.strings("name", [text(u, 1)]), kicad_sexpr.strings("pins", pins)]))
+        }
+        if a.version >= 20250909 { out.push(.List(units)) }
+    }
+    let own = part(m, 12)
+    let paste = part(own, 2)
+    if has(own, 1) { out.push(kicad_sexpr.atoms("solder_mask_margin", [long_text(int(part(part(own, 1), 1), 1))])) }
+    if has(paste, 1) { out.push(kicad_sexpr.atoms("solder_paste_margin", [long_text(int(part(paste, 1), 1))])) }
+    if has(paste, 2) { out.push(kicad_sexpr.atoms("solder_paste_margin_ratio", [ratio_text(double(part(paste, 2), 1))])) }
+    if has(own, 3) { out.push(kicad_sexpr.atoms("clearance", [long_text(int(part(own, 3), 1))])) }
+    if uint(own, 4) >= 2 { out.push(kicad_sexpr.atoms("zone_connect", ["${uint(own, 4) - 2}"])) }
+    if has(m, 20) && a.version < 20260101 { return .Err("variants, which the format of this file does not have") }
+    for f in every(m, 20) {
+        let v = m[f.from..f.to]
+        let one: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("variant"), kicad_sexpr.strings("name", [text(v, 1)])]
+        // KiCad takes what is left out from the footprint itself.
+        for k in [(2u64, 7u64, "dnp"), (3u64, 5u64, "exclude_from_bom"), (4u64, 4u64, "exclude_from_pos_files"), (5u64, 10u64, "exclude_from_sim")] {
+            if (uint(v, k.0) != 0) != (uint(part(m, 11), k.1) != 0) { one.push(yes_no(k.2, uint(v, k.0) != 0)) }
+        }
+        for g in every(v, 6) { let x = v[g.from..g.to]; one.push(.List([kicad_sexpr.atom("field"), kicad_sexpr.strings("name", [text(x, 1)]), kicad_sexpr.strings("value", [text(x, 2)])])) }
+        out.push(.List(one))
+    }
+    if has(m, 19) && a.version < 20260831 { return .Err("a custom property, which the format of this file does not have") }
+    put_customs_back(mut out, m, 19)
+    let blank: kicad_sexpr.Tree = .List(out)
+    footprint_updated(blank.pretty_at(1).trim(), m, parent, a)
+}

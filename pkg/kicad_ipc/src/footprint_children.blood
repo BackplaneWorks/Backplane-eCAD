@@ -168,8 +168,8 @@ priv fn text_tree(m: [u8], home: Standing, a: Around) -> kicad_sexpr.Tree {
     .List(out)
 }
 
-/// A BoardTextBox as `(fp_text_box ...)`, its words in KiCad's order.
-priv fn box_tree(m: [u8], home: Standing, a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+/// A BoardTextBox as `(fp_text_box ...)`, or as the `word` with its `span`, its words in KiCad's order.
+priv fn box_tree(m: [u8], home: Option<Standing>, a: Around, word: str = "fp_text_box", span: Option<kicad_sexpr.Tree> = .None) -> kicad_sexpr.Tree fails { Unsupported } {
     let b = part(m, 2)
     let words = std.bytes.Bytes.new()
     if has(b, 4) { put_part(mut words, 3, part(b, 4)) }
@@ -183,25 +183,29 @@ priv fn box_tree(m: [u8], home: Standing, a: Around) -> kicad_sexpr.Tree fails {
     put_bool(mut field, 4, true)
     let l = restyled(field.view_of(), Lettering {}, Lettering {})
     need(!layer_text(l.layer).is_empty(), "layer ${l.layer}")?
-    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("fp_text_box"), kicad_sexpr.quoted(text(b, 6))]
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(word), kicad_sexpr.quoted(text(b, 6))]
+    let cell = span.is_some()
     if l.locked { out.push(yes_no("locked", true)) }
-    for k in [(2u64, "start"), (3u64, "end")] { out.push(pair_tree(k.1, own_place(spot_in(b, k.0), .Some(home)))) }
+    for k in [(2u64, "start"), (3u64, "end")] { out.push(pair_tree(k.1, own_place(spot_in(b, k.0), home))) }
     out.push(kicad_sexpr.atoms("margins", [long_text(int(part(b, 9), 1)), long_text(int(part(b, 10), 1)), long_text(int(part(b, 11), 1)), long_text(int(part(b, 12), 1))]))
-    let turn = norm360(l.angle - home.deg)
+    if span is .Some(x) { out.push(x.clone()) }
+    let turn = norm360(l.angle - (if home is .Some(h) { h.deg } else { 0.0 }))
     if turn != 0.0 { out.push(kicad_sexpr.atoms("angle", [angle_text(turn)])) }
     out.push(kicad_sexpr.strings("layer", [layer_text(l.layer)]))
     out.push(kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()]))
     out.push(effects_of(l, a))
-    out.push(yes_no("border", uint(b, 8) != 0))
-    if has(m, 8) { out.push(stroke_tree(part(m, 8))) }
-    out.push(yes_no("knockout", l.knockout))
+    if !cell {
+        out.push(yes_no("border", uint(b, 8) != 0))
+        if has(m, 8) { out.push(stroke_tree(part(m, 8))) }
+    }
+    if a.version >= (if cell { 20260603 } else { 20250210 }) { out.push(yes_no("knockout", l.knockout)) } else { need(!l.knockout, "text cut out of a box, which the format of this file does not have")? }
     put_customs_back(mut out, m, 7)
     .List(out)
 }
 
-priv fn point_tree(m: [u8], home: Standing, a: Around) -> kicad_sexpr.Tree {
+priv fn point_tree(m: [u8], home: Option<Standing>, a: Around) -> kicad_sexpr.Tree {
     let p = spot_in(m, 3)
-    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("point"), pair_tree("at", if a.version < LIBRARY_PLACES { p } else { own_place(p, .Some(home)) }), kicad_sexpr.atoms("size", [long_text(int(part(m, 4), 1))]),
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("point"), pair_tree("at", if a.version < LIBRARY_PLACES { p } else { own_place(p, home) }), kicad_sexpr.atoms("size", [long_text(int(part(m, 4), 1))]),
         kicad_sexpr.strings("layer", [layer_text(uint(m, 2))]), kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()])]
     put_customs_back(mut out, m, 7)
     .List(out)
@@ -432,10 +436,12 @@ priv fn child_tree(url: str, m: [u8], home: Standing, a: Around) -> kicad_sexpr.
     if url == BOARD_TEXT_TYPE { return text_tree(m, home, a) }
     if url == ZONE_TYPE { return zone_tree(m, home, a)? }
     match url {
-        "kiapi.board.types.ReferencePoint" => point_tree(m, home, a)
+        "kiapi.board.types.ReferencePoint" => point_tree(m, .Some(home), a)
         "kiapi.board.types.Footprint3DModel" => model_tree(m)
         "kiapi.board.types.Body3D" => body_tree(m)
-        "kiapi.board.types.BoardTextBox" => box_tree(m, home, a)?
+        "kiapi.board.types.BoardTextBox" => box_tree(m, .Some(home), a)?
+        "kiapi.board.types.Table" => table_tree(m, .Some(home), a)?
+        "kiapi.board.types.Dimension" => dimension_tree(m, a, true)?
         _ => fail Unsupported { what: "a new ${url.replace("kiapi.board.types.", "")}" }
     }
 }

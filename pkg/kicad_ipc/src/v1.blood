@@ -1255,6 +1255,7 @@ priv fn write_items(mut d: Open, root_path: str, c: Call, body: [u8], creating: 
     }
     if d.kind != DOC_PCB { return refuse(UNIMPLEMENTED, "items of this document kind are unsupported") }
     let about = around(d)
+    let regrouped: Vec<(str, Option<str>)> = []
     for f in every(body, 2) {
         let any = body[f.from..f.to]
         let url = text(any, 1)
@@ -1291,6 +1292,32 @@ priv fn write_items(mut d: Open, root_path: str, c: Call, body: [u8], creating: 
                     late.push(move e)
                 } else { edits.push(move e) }
                 if fp_to_proto(updated, d.id, about) is .Some(pb) { row.body = pb.into_vec() }
+            }
+            rows.push(move row)
+            continue
+        }
+        if creating && url.ends_with(FOOTPRINT_TYPE) {
+            let id = text(part(sent, 1), 1).lower()
+            if id.is_empty() { id = fresh_id() }
+            if !kicad_doc.valid_uuid(id) {
+                row.code = 7
+                row.words = "$id is not a UUID"
+            } else if seen_by(d, c.actor, id).is_some() || batch.contains(id) {
+                row.code = 3
+                row.words = "an item with UUID $id already exists"
+            } else {
+                match footprint_created(sent, id, d.id, about) {
+                    .Ok(whole) => {
+                        let made = parts_renamed(whole, id)
+                        let _ = batch.insert(id.clone())
+                        edits.push(edit(d, id, .Some(made.clone())))
+                        if fp_to_proto(made, d.id, about) is .Some(pb) { row.body = pb.into_vec() }
+                    },
+                    .Err(what) => {
+                        row.code = 7
+                        row.words = "this server cannot store this footprint: $what"
+                    },
+                }
             }
             rows.push(move row)
             continue
@@ -1406,6 +1433,55 @@ priv fn write_items(mut d: Open, root_path: str, c: Call, body: [u8], creating: 
             rows.push(move row)
             continue
         }
+        if !other_word(url).is_empty() {
+            let word = other_word(url)
+            let id = text(part(sent, 1), 1).lower()
+            if creating && id.is_empty() { id = fresh_id() }
+            let old = seen_by(d, c.actor, id)
+            if !kicad_doc.valid_uuid(id) {
+                row.code = 7
+                row.words = "$id is not a UUID"
+            } else if creating && (old.is_some() || batch.contains(id)) {
+                row.code = 3
+                row.words = "an item with UUID $id already exists"
+            } else if !creating && old.is_none() {
+                row.code = 4
+                row.words = "an item with UUID $id does not exist"
+            } else if !creating && opening(old ?? "") != "($word" {
+                row.code = 2
+                row.words = "item $id is of another type"
+            } else {
+                let known: Set<str> = Set.new()
+                if word == "group" {
+                    for x in visible(d, c.actor) { let _ = known.insert(x.clone()) }
+                    for e in edits { let _ = known.insert(e.id.clone()) }
+                    let _ = known.remove(id)
+                }
+                match write_other(d, c.actor, url, sent, id, old, known, about) {
+                    .Ok((written, said)) => {
+                        let (updated, pb) = (written.clone(), said.clone())
+                        if creating && word == "table" {
+                            updated = parts_renamed(written, id)
+                            pb = (other_text_message(d, c.actor, updated, id, known, about) catch { Unsupported { .. } => std.bytes.Bytes.new() }).into_vec()
+                        }
+                        let _ = batch.insert(id.clone())
+                        if word == "group" { leave_groups(d, c.actor, id, group_members(sent, known), mut regrouped) }
+                        let e = edit(d, id, .Some(updated))
+                        if !creating && held(d, c.actor, id, false) {
+                            row.code = 100
+                            late.push(move e)
+                        } else { edits.push(move e) }
+                        row.body = pb
+                    },
+                    .Err(what) => {
+                        row.code = 7
+                        row.words = "this server cannot store this ${cut_slash(url).replace(BOARD_MESSAGES, "")}: $what"
+                    },
+                }
+            }
+            rows.push(move row)
+            continue
+        }
         if kind == 0 {
             row.code = 2
             row.words = "Could not decode a valid type from $url"
@@ -1457,6 +1533,12 @@ priv fn write_items(mut d: Open, root_path: str, c: Call, body: [u8], creating: 
             }
         }
         rows.push(move row)
+    }
+    // The groups that lost a member to another one.
+    for (id, left) in regrouped {
+        if edits.any({ e => e.id == id }) || late.any({ e => e.id == id }) { continue }
+        let e = edit(d, id, left.clone())
+        if held(d, c.actor, id, false) { late.push(move e) } else { edits.push(move e) }
     }
     if claimed(d, c, late) is .Some(r) { return move r }
     if apply_edits(mut d, c, label, move edits) is .Some(r) { return move r }
