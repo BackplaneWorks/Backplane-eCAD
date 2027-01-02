@@ -119,3 +119,42 @@ fn a_board_with_a_text_or_a_table_without_an_id_opens() {
         assert_eq!(now.get("table").unwrap().get("uuid").is_some(), version == "20260206");
     }
 }
+
+/// Moving, undoing and redoing a table takes a time that grows with its cells, not with their square.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_large_table_is_edited_in_a_time_that_fits_it() {
+    let board = |count: usize| {
+        let cell = |i: usize| {
+            let (x, y) = (10 + i % 10 * 10, 10 + i / 10 * 5);
+            format!(r#"(table_cell "c{i}" (start {x} {y}) (end {} {}) (margins 1 1 1 1) (span 1 1) (layer "F.SilkS") (uuid "11111111-0000-4000-8000-{i:012}") (effects (font (size 1 1) (thickness 0.15))))"#, x + 10, y + 5)
+        };
+        let all = (0..count).map(cell).collect::<Vec<_>>().join("\n");
+        let heights = vec!["5"; count / 10].join(" ");
+        format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
+	(table (column_count 10) (uuid "22222222-0000-4000-8000-000000000001") (layer "F.SilkS") (border (external yes) (header yes) (stroke (width 0.1) (type solid))) (separators (rows yes) (cols yes) (stroke (width 0.1) (type solid))) (column_widths 10 10 10 10 10 10 10 10 10 10) (row_heights {heights}) (cells {all})))
+"#)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // The shortest of several times, which what else the computer does changes least.
+    let time = |count: usize| {
+        let file = dir.path().join(format!("{count}.kicad_pcb"));
+        fs::write(&file, board(count)).unwrap();
+        let mut doc = Document::open(&file).unwrap();
+        let scene = doc.scene().unwrap();
+        let cell = doc.hits_seen([15., 12.], 0.5, &scene).unwrap()[0];
+        let table = doc.owner(cell).unwrap();
+        doc.apply(&Edit::Move { ids: vec![table], delta: [1., 0.] }).unwrap();
+        let mut least = f64::MAX;
+        for _ in 0..4 {
+            let began = std::time::Instant::now();
+            doc.undo().unwrap();
+            doc.redo().unwrap();
+            least = least.min(began.elapsed().as_secs_f64());
+        }
+        least
+    };
+    let (small, large) = (time(300), time(2400));
+    println!("note: {small:.4} s with 300 cells, {large:.4} s with 2,400");
+    assert!(large < small * 24., "{small} s with 300 cells, {large} s with 2,400");
+}

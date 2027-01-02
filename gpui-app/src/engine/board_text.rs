@@ -61,9 +61,17 @@ pub(super) struct Fonts {
     brought: (u64, std::sync::Arc<str>),
     /// What the texts of one item say beside what a scene has, as their file does: of the last item asked
     /// for, since its texts follow each other.
-    parts: RefCell<Option<((u64, u64, u64), HashMap<(u64, u64), sexpr::Sexpr>)>>,
+    parts: RefCell<Option<((u64, u64, u64), Filed)>>,
     /// The file just opened has no text in another font.
     pub(super) none: bool,
+}
+
+/// The texts of one item of a board by their ids, and the cells of its tables that are drawn with words, in their
+/// order: to the engine, a table is one item with many texts.
+#[derive(Default, Clone)]
+struct Filed {
+    texts: HashMap<(u64, u64), sexpr::Sexpr>,
+    tables: HashMap<(u64, u64), Vec<sexpr::Sexpr>>,
 }
 
 impl Fonts {
@@ -122,38 +130,54 @@ fn sheet_angle(angle: f64) -> f64 {
 
 impl Doc {
     /// A text as the file has it, if there is more to it than usual. One of a footprint or a table is no
-    /// item to the engine, so it comes out of the whole.
-    fn as_filed(&self, t: Raw) -> Option<sexpr::Sexpr> {
+    /// item to the engine, so it comes out of the whole. `nth` says which text of its item it is.
+    fn as_filed(&self, t: Raw, nth: usize) -> Option<sexpr::Sexpr> {
         const MORE: [&str; 5] = ["(render_cache", "(face ", "unlocked", "(fp_text_box", "(table"];
         let mut top = t;
         while let Some(up) = self.items.get(top.parent as usize).filter(|_| top.parent != KB_NONE) {
             top = *up;
         }
-        if t.parent == KB_NONE {
-            return self.expression(t).ok();
-        }
         let key = (self.rev, top.uuid_hi, top.uuid_lo);
         let mut last = self.fonts.parts.borrow_mut();
         if last.as_ref().is_none_or(|l| l.0 != key) {
             let source = self.source(top).ok()?;
-            let mut found = HashMap::new();
-            if MORE.iter().any(|m| source.contains(m)) {
-                Self::texts_in(&sexpr::parse(&source).ok()?, &mut found);
+            let mut found = Filed::default();
+            if t.parent == KB_NONE {
+                let node = sexpr::parse(&source).ok()?;
+                if node.key() == "table" {
+                    found.tables.insert((t.uuid_hi, t.uuid_lo), Self::worded(&node, &[]));
+                } else {
+                    found.texts.insert((t.uuid_hi, t.uuid_lo), node);
+                }
+            } else if MORE.iter().any(|m| source.contains(m)) {
+                let node = sexpr::parse(&source).ok()?;
+                // The engine puts the fields of a footprint in the place of their names.
+                let blank: Vec<String> = node.all("property").filter(|p| p.arg(1).is_empty()).map(|p| format!("${{{}}}", if matches!(p.arg(0).as_str(), "Reference" | "Value") { p.arg(0).to_uppercase() } else { p.arg(0) })).collect();
+                Self::texts_in(&node, &blank, &mut found);
             }
             *last = Some((key, found));
         }
-        last.as_ref()?.1.get(&(t.uuid_hi, t.uuid_lo)).cloned()
+        let (found, id) = (&last.as_ref()?.1, (t.uuid_hi, t.uuid_lo));
+        found.tables.get(&id).map_or_else(|| found.texts.get(&id), |cells| cells.get(nth)).cloned()
     }
-    fn texts_in(n: &sexpr::Sexpr, found: &mut HashMap<(u64, u64), sexpr::Sexpr>) {
+    fn texts_in(n: &sexpr::Sexpr, blank: &[String], found: &mut Filed) {
         for c in n.items() {
+            let id = || board_edits::identity(c).and_then(|u| uuid_words(&u.arg(0)));
             match c.key() {
-                "fp_text" | "property" | "fp_text_box" | "table_cell" => {
-                    found.extend(board_edits::identity(c).and_then(|u| uuid_words(&u.arg(0))).map(|id| (id, c.clone())));
-                }
-                "table" | "cells" => Self::texts_in(c, found),
+                "fp_text" | "property" | "fp_text_box" => found.texts.extend(id().map(|id| (id, c.clone()))),
+                "table" => found.tables.extend(id().map(|id| (id, Self::worded(c, blank)))),
                 _ => {}
             }
         }
+    }
+    /// The cells of a table that the engine draws with words: not those that others cover, nor the empty ones. One
+    /// of nothing but the names in `blank` is empty too.
+    fn worded(table: &sexpr::Sexpr, blank: &[String]) -> Vec<sexpr::Sexpr> {
+        let shown = |c: &&sexpr::Sexpr| {
+            let covered = c.get("span").is_some_and(|s| [0, 1].iter().all(|&k| s.num(k).is_some_and(|n| n < 1.)));
+            !covered && !blank.iter().fold(c.arg(0), |words, name| words.replace(name, "")).is_empty()
+        };
+        table.get("cells").into_iter().flat_map(|c| c.all("table_cell")).filter(shown).cloned().collect()
     }
 
     /// A part's text is turned by half when it would stand on its head, unless it says `unlocked`. Boxes and
@@ -329,22 +353,23 @@ impl Doc {
 
     /// The shapes of one text. The second of each says that it is cut out of the one before.
     pub(super) fn lettering(&self, p: &kicad_scene_Prim, text: &str, body_face: Option<&str>) -> R<Vec<(Shape, bool)>> {
-        Ok(self.lettering_with_box(p, text, body_face)?.0)
+        Ok(self.lettering_with_box(p, 0, text, body_face)?.0)
     }
 
     /// Like `lettering`, also returning KiCad's laid-out rotated `level_box`
     /// `(origin, sin, cos, [x0, y0, x1, y1])` in local coordinates around `origin`
-    /// (`pkg/pcbnew/src/board.blood:3998-4033`).
+    /// (`pkg/pcbnew/src/board.blood:3998-4033`). `nth` says which text of its item it is.
     #[allow(clippy::type_complexity)]
     pub(super) fn lettering_with_box(
         &self,
         p: &kicad_scene_Prim,
+        nth: usize,
         text: &str,
         body_face: Option<&str>,
     ) -> R<(Vec<(Shape, bool)>, Option<(XY, f64, f64, [f64; 4])>)> {
         let t = self.items[p.item as usize];
         let mut key = DefaultHasher::new();
-        (t.uuid_hi, t.uuid_lo, text, p.x1, p.y1, p.width, p.flags).hash(&mut key);
+        (t.uuid_hi, t.uuid_lo, nth, text, p.x1, p.y1, p.width, p.flags).hash(&mut key);
         let key = key.finish();
         let plain = self.fonts.none || {
             let known = self.fonts.plain.borrow();
@@ -362,11 +387,11 @@ impl Doc {
         let turned = turn(None) != mm(p.x2);
         let sheet = self.kind == KB_DOC_SCHEMATIC;
         let known = self.kind == KB_DOC_BOARD && (t.uuid_hi, t.uuid_lo) != (0, 0);
-        let own = if known && (turned || !plain) { self.as_filed(t) } else { None };
+        let own = if known && (turned || !plain) { self.as_filed(t, nth) } else { None };
         let angle = turn(own.as_ref());
         let mut font = own.as_ref().and_then(|n| Self::outlines(n, text));
         let mut bars = vec![];
-        let face = if sheet { body_face.map(str::to_owned).or_else(|| self.sheet_face(t)) } else { own.as_ref().and_then(Self::face) };
+        let face = if sheet { body_face.map(str::to_owned).or_else(|| self.sheet_face(p)) } else { own.as_ref().and_then(Self::face) };
         let named = face.is_some();
         let mut laid_line_nm: Option<i64> = None;
         if let Some(face) = face.filter(|_| {

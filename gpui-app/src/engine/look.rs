@@ -145,7 +145,7 @@ impl TableStyle {
                 border_lines.insert(Self::segment([r, t], [r, b]));
                 border_lines.insert(Self::segment([l, b], [r, b]));
             }
-            if style.look != Look::default() {
+            if style.look != Look::default() || style.face.is_some() {
                 styles.push(style);
             }
         }
@@ -164,6 +164,15 @@ impl TableStyle {
         })
     }
 
+    /// The cell with the text `p`, if it has looks of its own. Without a margin its words start on the edge of two cells.
+    fn cell_of(&self, p: &kicad_scene_Prim) -> Option<&CellStyle> {
+        let to = |low: u32, high: u32| (f64::from(p.flags & low != 0) - f64::from(p.flags & high != 0)) * 1e-4;
+        let [along, down] = [to(KB_FLAG_LEFT, KB_FLAG_RIGHT), to(KB_FLAG_TOP, KB_FLAG_BOTTOM)];
+        let [x, y] = xy(p.x0, p.y0);
+        let at = if (mm(p.x2) / 90.).round() as i64 % 2 != 0 { [x + down, y - along] } else { [x + along, y + down] };
+        self.cells.iter().find(|c| c.contains(at))
+    }
+
     fn line(&self, a: XY, b: XY) -> Look {
         if self.border_lines.contains(&Self::segment(a, b)) { self.border } else { self.inner }
     }
@@ -176,6 +185,8 @@ struct CellStyle {
     min: XY,
     max: XY,
     look: Look,
+    /// The font of the computer that its words are in.
+    face: Option<String>,
 }
 
 impl CellStyle {
@@ -199,7 +210,7 @@ impl CellStyle {
             look.words = cell.at(&["effects", "font"]).and_then(raw_color);
         }
         (x < r && y < b).then_some(Self {
-            min: [x, y], max: [r, b], look,
+            min: [x, y], max: [r, b], look, face: Doc::face(cell),
         })
     }
 
@@ -707,7 +718,11 @@ impl Doc {
     }
 
     /// The font of the computer that a text of the sheet names.
-    pub(super) fn sheet_face(&self, t: Raw) -> Option<String> {
+    pub(super) fn sheet_face(&self, p: &kicad_scene_Prim) -> Option<String> {
+        let t = self.items[p.item as usize];
+        if t.kind == KB_ITEM_TEXT && let Some(table) = self.looks.tables.get(&(t.uuid_hi, t.uuid_lo)) {
+            return table.cell_of(p)?.face.clone();
+        }
         if self.looks.faces.is_empty() {
             return None;
         }
@@ -892,13 +907,15 @@ impl Doc {
                 let color = line.color.unwrap_or(layer);
                 return dashed(shape, style, self.looks.dash, self.looks.gap).into_iter().map(|s| (s, color)).collect();
             }
-            let anchor = match &shape {
-                Shape::Polygon(v, _) if v.len() >= 4 && p.flags & KB_FLAG_FILLED != 0 =>
-                    Some([(v[0][0] + v[2][0]) / 2., (v[0][1] + v[2][1]) / 2.]),
-                _ if shape.is_text() => Some(xy(p.x0, p.y0)),
+            let cell = match &shape {
+                Shape::Polygon(v, _) if v.len() >= 4 && p.flags & KB_FLAG_FILLED != 0 => {
+                    let middle = [(v[0][0] + v[2][0]) / 2., (v[0][1] + v[2][1]) / 2.];
+                    table.cells.iter().find(|c| c.contains(middle))
+                }
+                _ if shape.is_text() => table.cell_of(p),
                 _ => None,
             };
-            if let Some(cell) = anchor.and_then(|at| table.cells.iter().find(|c| c.contains(at))) {
+            if let Some(cell) = cell.filter(|c| c.look != Look::default()) {
                 let ink = cell.look.words.unwrap_or(layer);
                 let color = match (shape.is_text(), cell.look.fill) {
                     (true, Some(fill)) => cell_ink(ink, fill),

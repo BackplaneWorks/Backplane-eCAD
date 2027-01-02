@@ -820,7 +820,12 @@ impl Doc {
             self.text_boxes.clear();
         }
         let mut new_text_boxes: Vec<((u64, u64), (XY, f64, f64, [f64; 4]))> = Vec::new();
+        let (mut owner, mut texts) = (KB_NONE, 0);
         for p in fresh.map_or(&whole[..], |f| f).iter().flat_map(|r| &prims[r.clone()]).copied() {
+            if p.kind == KB_PRIM_TEXT {
+                texts = if p.item == owner { texts + 1 } else { 0 };
+                owner = p.item;
+            }
             if p.kind == KB_PRIM_TEXT && slice(&self.strings, p.first, p.count)?.windows(2).any(|w| w == b"${" || w == b"@{") {
                 let mut t = self.items[p.item as usize];
                 while t.parent != KB_NONE {
@@ -907,7 +912,7 @@ impl Doc {
                 if text.contains("${") || text.contains("@{") {
                     text = self.spelled_on(&text, layer, p.item, &vars);
                 }
-                let (shapes, level_box) = self.lettering_with_box(&p, &text, body_face)?;
+                let (shapes, level_box) = self.lettering_with_box(&p, texts, &text, body_face)?;
                 if let Some(tb) = level_box {
                     let raw = self.items[p.item as usize];
                     let key = if (raw.uuid_hi, raw.uuid_lo) != (0, 0) {

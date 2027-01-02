@@ -111,3 +111,86 @@ fn fonts_of_a_board_are_known_before_a_text_uses_them() {
     }
     std::fs::remove_file(&file).unwrap();
 }
+
+/// Each cell of a table is in its own font and as the file has it, also one after cells without words.
+#[test]
+#[ignore = "requires DejaVu Sans and the real Blood library"]
+fn a_cell_of_a_table_is_in_its_own_font() {
+    let cell = |n: u32, words: &str, [x, y]: [i32; 2], span: &str, face: &str| {
+        format!(r#"(table_cell "{words}" (start {x} {y}) (end {} {}) (margins 1 1 1 1) (span {span}) (layer "F.SilkS") (uuid "11111111-0000-4000-8000-{n:012}") (effects (font {face} (size 1 1) (thickness 0.15))))"#, x + 10, y + 5)
+    };
+    let table = |n: u32, [x, y]: [i32; 2], blank: &str| {
+        let own = r#"(face "DejaVu Sans")"#;
+        let cells = [
+            cell(n + 1, "AB", [x, y], "1 1", ""),
+            cell(n + 2, blank, [x + 10, y], "1 1", ""),
+            cell(n + 3, "AB", [x, y + 5], "1 1", own),
+            cell(n + 4, "hid", [x + 10, y + 5], "0 0", own),
+            cell(n + 5, "AB", [x, y + 10], "1 1", ""),
+            cell(n + 6, "AB", [x + 10, y + 10], "1 1", own),
+        ]
+        .join(" ");
+        format!(r#"(table (column_count 2) (uuid "22222222-0000-4000-8000-{n:012}") (layer "F.SilkS") (border (external no) (header no)) (separators (rows no) (cols no)) (column_widths 10 10) (row_heights 5 5 5) (cells {cells}))"#)
+    };
+    let text = format!(
+        r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user) (35 "F.Fab" user)) (setup (pad_to_mask_clearance 0))
+	{}
+	(footprint "L:A" (layer "F.Cu") (uuid "33333333-0000-4000-8000-000000000001") (at 50 50)
+		(property "MPN" "" (at 0 0 0) (layer "F.Fab") (hide yes) (uuid "33333333-0000-4000-8000-000000000002") (effects (font (size 1 1) (thickness 0.15))))
+		{}))
+"#,
+        table(100, [10, 10], ""),
+        table(200, [0, 0], "${MPN}")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.kicad_pcb");
+    fs::write(&file, text).unwrap();
+    let scene = Document::open(&file).unwrap().scene().unwrap();
+    for [x, y] in [[10., 10.], [50., 50.]] {
+        let drawn = |dx: f64, dy: f64| {
+            let mut kinds: Vec<_> = scene.items().iter().filter(|i| {
+                let b = i.bounds();
+                b[0] >= x + dx && b[2] <= x + dx + 10. && b[1] >= y + dy && b[3] <= y + dy + 5.
+            }).filter_map(|i| match &i.shape { Shape::Strokes(..) => Some("strokes"), Shape::Polygon(..) => Some("font"), _ => None }).collect();
+            kinds.dedup();
+            kinds
+        };
+        let all: Vec<_> = [[0., 0.], [0., 5.], [0., 10.], [10., 10.]].iter().map(|[a, b]| drawn(*a, *b)).collect();
+        assert_eq!(all, [["strokes"], ["font"], ["strokes"], ["font"]], "the table at {x}, {y}");
+    }
+}
+
+/// The same on a sheet, and with words that start on the edge between two cells.
+#[test]
+#[ignore = "requires DejaVu Sans and the real Blood library"]
+fn a_cell_of_a_table_on_a_sheet_is_in_its_own_font() {
+    let cell = |n: u32, [x, y]: [f64; 2], angle: u32, margin: u32, face: &str| {
+        format!(r#"(table_cell "AB" (exclude_from_sim no) (at {x} {y} {angle}) (size 12.7 7.62) (margins {margin} {margin} {margin} {margin}) (span 1 1) (fill (type none)) (effects (font {face} (size 1.27 1.27)) (justify left top)) (uuid "11111111-0000-4000-8000-{n:012}"))"#)
+    };
+    let own = r#"(face "DejaVu Sans")"#;
+    for (angle, margin) in [(0, 1), (0, 0), (90, 1), (90, 0)] {
+        let cells = [cell(1, [25.4, 25.4], angle, margin, ""), cell(2, [38.1, 25.4], angle, margin, own), cell(3, [25.4, 33.02], angle, margin, own), cell(4, [38.1, 33.02], angle, margin, "")].join(" ");
+        let text = format!(
+            r#"(kicad_sch (version 20260206) (generator "eeschema") (generator_version "10.0") (uuid "11111111-0000-4000-8000-0000000000ff") (paper "A4") (lib_symbols)
+	(table (column_count 2) (border (external no) (header no)) (separators (rows no) (cols no)) (column_widths 12.7 12.7) (row_heights 7.62 7.62) (uuid "22222222-0000-4000-8000-000000000001") (cells {cells}))
+	(sheet_instances (path "/" (page "1"))))
+"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.kicad_sch");
+        fs::write(&file, text).unwrap();
+        let scene = Document::open(&file).unwrap().scene().unwrap();
+        let drawn = |x: f64, y: f64| {
+            let inside = |i: &&Item| {
+                let b = i.bounds();
+                let middle = [(b[0] + b[2]) / 2., (b[1] + b[3]) / 2.];
+                middle[0] > x && middle[0] < x + 12.7 && middle[1] > y && middle[1] < y + 7.62
+            };
+            let mut kinds: Vec<_> = scene.items().iter().filter(inside).filter_map(|i| match &i.shape { Shape::Strokes(..) => Some("strokes"), Shape::Polygon(..) => Some("font"), _ => None }).collect();
+            kinds.dedup();
+            kinds
+        };
+        let all = [drawn(25.4, 25.4), drawn(38.1, 25.4), drawn(25.4, 33.02), drawn(38.1, 33.02)];
+        assert_eq!(all, [["strokes"], ["font"], ["font"], ["strokes"]], "turned by {angle}, margin {margin}");
+    }
+}
