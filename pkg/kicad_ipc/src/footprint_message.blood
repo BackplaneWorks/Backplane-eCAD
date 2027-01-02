@@ -203,10 +203,10 @@ priv fn looks_message(l: Lettering, visible: bool = true) -> std.bytes.Bytes {
     m
 }
 
-/// BoardText.
-priv fn Lettering.message(l: Lettering, parent: str) -> std.bytes.Bytes {
+/// BoardText. Fields the file does not have all sit at the same place with no text: `field`, the name, tells their ids apart.
+priv fn Lettering.message(l: Lettering, parent: str, field: str = "") -> std.bytes.Bytes {
     let o = std.bytes.Bytes.with_capacity(256)
-    put_id(mut o, 1, if l.id.is_empty() { endpoint_uuid("$parent:text:${l.layer}:${l.at.x},${l.at.y}:${l.text}") } else { l.id.clone() })
+    put_id(mut o, 1, if l.id.is_empty() { endpoint_uuid("$parent:text:$field:${l.layer}:${l.at.x},${l.at.y}:${l.text}") } else { l.id.clone() })
     let m = std.bytes.Bytes.new()
     put_pos(mut m, 2, l.at)
     put_message(mut m, 3, looks_message(l))
@@ -233,7 +233,7 @@ priv fn FieldRow.message(f: FieldRow, parent: str) -> std.bytes.Bytes {
     put_int(mut id, 1, f.number)
     put_message(mut o, 1, id)
     put_text(mut o, 2, f.name)
-    put_message(mut o, 3, f.text.message(parent))
+    put_message(mut o, 3, f.text.message(parent, f.name))
     put_bool(mut o, 4, f.text.seen)
     for c in f.text.customs {
         let k = std.bytes.Bytes.new()
@@ -818,7 +818,9 @@ priv fn definition_message(t: kicad_sexpr.Tree, id: str, home: Standing, rows: V
             "fp_text_box" => put_any(mut o, 11, "kiapi.board.types.BoardTextBox", text_box_message(x, id, a, .Some(home)).view_of()),
             // Its points are where they are on the board, whatever the footprint.
             "dimension" => put_any(mut o, 11, "kiapi.board.types.Dimension", dimension_message(x, own_id(x, id), id, a, true)?.view_of()),
-            "image" | "barcode" => fail Unsupported { what: "(${x.head()} ...)" }
+            // As in the file, which has them in no footprint's frame either.
+            "image" => put_any(mut o, 11, "kiapi.board.types.ReferenceImage", image_message(x, own_id(x, id), id, a)?.view_of()),
+            "barcode" => put_any(mut o, 11, "kiapi.board.types.Barcode", barcode_message(x, own_id(x, id), id).view_of()),
             _ => {}
         }
     }

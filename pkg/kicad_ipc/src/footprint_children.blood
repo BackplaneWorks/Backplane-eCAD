@@ -437,6 +437,8 @@ priv fn child_tree(url: str, m: [u8], home: Standing, a: Around) -> kicad_sexpr.
     if url == ZONE_TYPE { return zone_tree(m, home, a)? }
     match url {
         "kiapi.board.types.ReferencePoint" => point_tree(m, .Some(home), a)
+        "kiapi.board.types.ReferenceImage" => image_tree(m, a)?
+        "kiapi.board.types.Barcode" => barcode_tree(m, a)?
         "kiapi.board.types.Footprint3DModel" => model_tree(m)
         "kiapi.board.types.Body3D" => body_tree(m)
         "kiapi.board.types.BoardTextBox" => box_tree(m, .Some(home), a)?

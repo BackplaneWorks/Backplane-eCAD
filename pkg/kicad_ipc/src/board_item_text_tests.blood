@@ -146,7 +146,7 @@ test "an older file gets no words it does not have" {
 test "a footprint that is new on the board" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
         let id = "00000000-0000-4000-8000-000000000001"
-        let part_text = "(footprint \"L:R\" (layer \"B.Cu\") (uuid \"$id\") (transform (translate 50 40) (rotate 90) (scale 1 1)) (descr \"d\") (property \"Reference\" \"R1\" (at 0 -2 90) (layer \"B.SilkS\") (uuid \"00000000-0000-4000-8000-000000000002\") (effects (font (size 1 1) (thickness 0.15)) (justify mirror))) (property \"MPN\" \"x\" (at 1 2 0) (layer \"B.Fab\") (hide yes) (uuid \"00000000-0000-4000-8000-000000000003\") $FX) (path \"/00000000-0000-4000-8000-000000000009\") (sheetname \"/\") (sheetfile \"a.kicad_sch\") (clearance 0.3) (zone_connect 1) (attr smd) (fp_line (start -1 1) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"B.SilkS\") (uuid \"00000000-0000-4000-8000-000000000004\")) (pad \"1\" smd rect (at 1 0 90) (size 1 1) (layers \"B.Cu\" \"B.Mask\" \"B.Paste\") (uuid \"00000000-0000-4000-8000-000000000005\")) (variant (name \"v\") (dnp yes)))"
+        let part_text = "(footprint \"L:R\" (layer \"B.Cu\") (uuid \"$id\") (transform (translate 50 40) (rotate 90) (scale 1 1)) (descr \"d\") (property \"Reference\" \"R1\" (at 0 -2 90) (layer \"B.SilkS\") (uuid \"00000000-0000-4000-8000-000000000002\") (effects (font (size 1 1) (thickness 0.15)) (justify mirror))) (property \"MPN\" \"x\" (at 1 2 0) (layer \"B.Fab\") (hide yes) (uuid \"00000000-0000-4000-8000-000000000003\") $FX) (path \"/00000000-0000-4000-8000-000000000009\") (sheetname \"/\") (sheetfile \"a.kicad_sch\") (clearance 0.3) (zone_connect 1) (attr smd) (fp_line (start -1 1) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"B.SilkS\") (uuid \"00000000-0000-4000-8000-000000000004\")) (pad \"1\" smd rect (at 1 0 90) (size 1 1) (layers \"B.Cu\" \"B.Mask\" \"B.Paste\") (uuid \"00000000-0000-4000-8000-000000000005\")) (variant (name \"v\") (dnp yes)) (image (at 3 4) (layer \"B.SilkS\") (rotate 90) (scale 2.5) (opacity 0.5) (data \"iVBORw0KGgo=\") (uuid \"00000000-0000-4000-8000-000000000006\")) (barcode (at 5 6 30) (layer \"B.SilkS\") (size 10 10) (text \"abc\") (text_height 1.5) (type qr) (ecc_level L) (hide no) (knockout no) (uuid \"00000000-0000-4000-8000-000000000007\")))"
         std.sys.Fs.write("/a.kicad_pcb", std.bytes.of_str(board_with(part_text)))?
         let s = server("")
         assert preload(mut s, "/a.kicad_pcb").is_none()
@@ -157,6 +157,11 @@ test "a footprint that is new on the board" {
         assert send_one(mut empty, "CreateItems", kind, m.view_of()) == (1, "", id.clone())
         let made = seen_by(empty.docs[0], "", id) ?? ""
         assert made.contains("(path ") && made.contains("(variant")
+        assert made.contains("(image") && made.contains("(data \"iVBORw0KGgo=\")") && made.contains("(barcode") && made.contains("(text \"abc\")")
+        // Fields that are not in the file have ids of their own.
+        let ids: Vec<str> = []
+        for n in [7u64, 8, 9, 10] { ids.push(text(part(part(part(m.view_of(), n), 3), 1), 1)) }
+        for i in 0..4 { for j in 0..i { assert !ids[i].is_empty() && ids[i] != ids[j] } }
         // It says all the first one does; the board is another one.
         let (_, now) = read_one(mut empty, id)
         assert not_stored(m.view_of(), now.view_of(), now.view_of(), [6, 7, 8, 9, 10, 17]) == ""

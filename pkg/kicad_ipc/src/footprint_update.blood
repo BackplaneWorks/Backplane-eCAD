@@ -382,7 +382,7 @@ priv fn stands(text: str) -> str {
 /// Where a child stands among the words of a footprint.
 priv fn child_rank(word: str) -> u64 {
     let n = FOOTPRINT_WORDS.len()
-    if is_drawing(word) || word == "fp_text" || word == "fp_text_box" || word == "table" || word == "dimension" { return n }
+    if is_drawing(word) || word == "fp_text" || word == "fp_text_box" || word == "table" || word == "dimension" || word == "image" || word == "barcode" { return n }
     match word { "point" => n + 1, "pad" => n + 2, "zone" => n + 3, "group" => n + 4, "constraint" => n + 5, "variant" => n + 6, "embedded_fonts" => n + 7, "embedded_files" => n + 8, "model" => n + 9, "custom_property" => n + 10,
         _ => place_in(FOOTPRINT_WORDS, word) }
 }
@@ -395,6 +395,7 @@ priv fn child_kind(x: kicad_sexpr.Tree) -> str {
     if is_drawing(word) { return BOARD_SHAPE_TYPE }
     match word {
         "point" => "kiapi.board.types.ReferencePoint", "table" => "kiapi.board.types.Table", "fp_text_box" => "kiapi.board.types.BoardTextBox", "dimension" => "kiapi.board.types.Dimension",
+        "image" => "kiapi.board.types.ReferenceImage", "barcode" => "kiapi.board.types.Barcode",
         "model" => if x.value("type", 0) != "extruded" { "kiapi.board.types.Footprint3DModel" } else if (kicad_sexpr.fixed(x.value("overall_height", 0), 6) ?? 0) > 0 { "kiapi.board.types.Body3D" } else { "" }
         _ => "",
     }
@@ -440,7 +441,7 @@ priv fn child_keys(t: kicad_sexpr.Tree, home: Standing, all: [Keyed], a: Around)
 
 /// The field of a message with the parent of an item, which is not a client's to set; for a field its number.
 priv fn parent_field(key: str) -> u64 {
-    match key.split(" ")[0] { "kiapi.board.types.Pad" => 13, "kiapi.board.types.Field" => 1, "kiapi.board.types.Body3D" => 2, "kiapi.board.types.Zone" => 14, "kiapi.board.types.BoardTextBox" => 5, "kiapi.board.types.Table" => 14, "kiapi.board.types.Dimension" => 24, _ => 6 }
+    match key.split(" ")[0] { "kiapi.board.types.Pad" => 13, "kiapi.board.types.Field" => 1, "kiapi.board.types.Body3D" => 2, "kiapi.board.types.Zone" => 14, "kiapi.board.types.BoardTextBox" => 5, "kiapi.board.types.Table" => 14, "kiapi.board.types.Dimension" => 24, "kiapi.board.types.ReferenceImage" => 8, "kiapi.board.types.Barcode" => 15, _ => 6 }
 }
 
 /// `not_stored` of a field, whose text has the parent, and an id that is made up where the file has none.
