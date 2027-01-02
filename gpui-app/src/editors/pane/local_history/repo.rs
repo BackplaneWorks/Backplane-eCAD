@@ -351,6 +351,14 @@ impl History {
     pub fn unanswered(&self) -> Option<Oid> {
         self.open().ok()?.refname_to_id(UNANSWERED).ok()
     }
+    /// The files have what was asked about.
+    pub fn end_unanswered(&self) -> R<()> {
+        let _lock = Lock::take(&self.folder)?;
+        match self.open()?.find_reference(UNANSWERED) {
+            Ok(mut tag) => tag.delete().map_err(why),
+            Err(_) => Ok(()),
+        }
+    }
     pub fn set_unanswered(&self, id: Oid) -> R<()> {
         let _lock = Lock::take(&self.folder)?;
         self.open()?.reference(UNANSWERED, id, true, "").map(drop).map_err(why)

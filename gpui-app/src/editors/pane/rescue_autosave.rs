@@ -8,6 +8,11 @@ use std::sync::{Arc, Mutex};
 
 /// The title of the version that says no to what was kept before it, as in KiCad.
 const DECLINED: &str = "Declined restore";
+/// So does the title of the version that they were put back in. KiCad may move the tags of both later on.
+const RESTORED: &str = "Restored from ";
+/// The title of a version that KiCad makes of files which something else has written. It asks nobody about what was kept
+/// before, and calls them saved.
+const WRITTEN: &str = "Project files newer than history";
 /// The ending of a name that says the same when backups are archives. No program takes such a file for a board.
 const ASIDE: &str = "bak";
 
@@ -203,7 +208,10 @@ fn in_history(document: &Path, project: &Project, settings: &Settings) -> Result
     let Some(newest) = versions.first().map(|v| v.id) else { return Ok(Default::default()) };
     let of_all = history.last_save("project");
     // What else writes the file, such as another program, is no answer to a question that stands.
-    let unanswered = history.unanswered();
+    let asked = history.unanswered().and_then(|id| versions.iter().position(|v| v.id == id));
+    // Where a question is open: an answer to it is above it, by its title.
+    let asked = asked.filter(|at| !versions[..=*at].iter().any(|v| v.title == DECLINED || v.title.starts_with(RESTORED)));
+    let put_by = if asked.is_some() { history.all_put_by()? } else { vec![] };
     let last = |kind: &str| history.last_save(kind);
     let (pcb, sch) = (last("pcb"), last("sch"));
     let (mut files, mut from, mut declined): (_, Option<usize>, _) = (vec![], None, true);
@@ -218,29 +226,42 @@ fn in_history(document: &Path, project: &Project, settings: &Settings) -> Result
             _ => true,
         };
         let disk = std::fs::read(&file).ok();
-        let (mut refused, mut found, mut settled, mut stands) = (false, None, false, false);
+        let stands = asked.is_some_and(|at| !versions[..=at].iter().any(|v| ends(v.id)));
+        let (mut refused, mut found, mut settled, mut end) = (false, None, false, versions.len());
         let mut saved = None;
         for (i, v) in versions.iter().enumerate() {
-            stands |= unanswered == Some(v.id) && !refused && !ends(v.id) && of_all != Some(v.id);
+            // KiCad says that all is saved without having asked.
+            let all_saved = of_all == Some(v.id) && !(stands && asked.is_some_and(|at| i <= at));
             if v.title == DECLINED {
                 // What is as the file by now says nothing about what was before.
-                found = found.filter(|f: &(Vec<u8>, _, _, _)| disk.as_ref() != Some(&f.0));
+                found = found.filter(|f: &(Vec<u8>, _, _, _, _)| disk.as_ref() != Some(&f.0));
                 refused = true;
-            } else if ends(v.id) || of_all == Some(v.id) {
-                saved = history.file(v.id, &name)?;
+            } else if ends(v.id) || all_saved || v.title.starts_with(RESTORED) {
+                (saved, end) = (history.file(v.id, &name)?, i);
                 break;
             } else if !settled {
                 let text = history.file(v.id, &name)?;
                 match &mut found {
                     // A save of the other kind of document may be on top of it.
-                    None => found = text.map(|text| (text, i, refused, v.at)),
+                    None => found = text.map(|text| (text, i, refused, v.at, i)),
                     // A version of something else has it along. It is as old as the first that has it.
-                    Some(f) if text.as_ref() == Some(&f.0) => f.3 = v.at,
+                    Some(f) if text.as_ref() == Some(&f.0) => (f.3, f.4) = (v.at, i),
+                    // It is what something else wrote, and no work of theirs.
+                    Some(f) if stands && versions[f.4].title.starts_with(WRITTEN) => found = text.map(|text| (text, i, refused, v.at, i)),
                     Some(_) => settled = true,
                 }
             }
         }
-        let Some((text, i, refused, at)) = found else { continue };
+        if stands && found.as_ref().is_none_or(|f| disk.as_ref() == Some(&f.0) || versions[f.4].title.starts_with(WRITTEN)) {
+            for (v, _) in put_by.iter().filter(|p| p.1 == name) {
+                let Some(i) = versions[..end].iter().position(|o| o.id == v.id) else { continue };
+                if let Some(text) = history.file(v.id, &name)?.filter(|t| disk.as_ref() != Some(t)) {
+                    found = Some((text, i, false, v.at, i));
+                    break;
+                }
+            }
+        }
+        let Some((text, i, refused, at, _)) = found else { continue };
         // The file is still what was last saved, or something else wrote it: then the newer of the two counts.
         let other = saved != disk;
         if disk.as_ref() == Some(&text) || saved.as_ref() == Some(&text) || (other && (refused || !stands) && written(&file) >= Some(at)) {
@@ -363,7 +384,7 @@ fn take_back(rescue: &Rescue, open: &[(PathBuf, String)], settings: &Settings) -
             let _ = history.let_go(Some((name, text)));
         }
         // The files are there by now. Without this version they are only offered once more.
-        let _ = record(&history, &now, &format!("Restored from {}", rescue.from), Some("project"));
+        let _ = record(&history, &now, &format!("{RESTORED}{}", rescue.from), Some("project"));
     }
     Ok(folder)
 }
@@ -469,6 +490,10 @@ pub(super) fn look(files: &[PathBuf]) {
             Ok(found) => {
                 if !found.broken.is_empty() {
                     super::local_history::tell(found.broken.join("\n"));
+                }
+                if found.rescue.is_none() && found.broken.is_empty() && let Some((history, _)) = history_of(file, &settings()) {
+                    // Else it would come back with the next change.
+                    let _ = history.end_unanswered();
                 }
                 if let Some(rescue) = found.rescue {
                     if !rescue.declined {
@@ -1035,6 +1060,44 @@ mod tests {
             assert_eq!(m.rescue().files.iter().map(|k| k.file.clone()).collect::<Vec<_>>(), [m.sch.clone()]);
             given_up(&[m.sch.clone()], &m.settings);
             assert!(m.found().rescue.is_none());
+        }
+    }
+    /// KiCad 17.6 opens a project that an agent wrote while nobody had answered: it asks nothing, and calls all saved.
+    #[test]
+    fn kicad_does_not_answer_for_the_person() {
+        let m = Made::new(false);
+        keep_saved(&[m.pcb.clone()], &m.settings).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        m.keep(&m.pcb, board("lost"));
+        m.rescue().stand(&m.settings);
+        let title = format!("{WRITTEN}: a.kicad_pcb");
+        for i in 0..2 {
+            std::thread::sleep(Duration::from_millis(1100));
+            let text = board(&format!("agent {i}"));
+            std::fs::write(&m.pcb, &text).unwrap();
+            record(&m.history(), &[("a.kicad_pcb".into(), text.into_bytes())], &title, Some("project")).unwrap();
+            for asked in [m.rescue(), { std::fs::write(&m.pcb, board("later")).unwrap(); m.rescue() }] {
+                assert!(!asked.declined && asked.files[0].text == board("lost").into_bytes(), "{i}");
+            }
+        }
+        // Once the file has it, it is over, whatever is changed next.
+        std::fs::write(&m.pcb, board("lost")).unwrap();
+        assert!(m.found().rescue.is_none());
+        m.history().end_unanswered().unwrap();
+        assert!(m.history().unanswered().is_none() && !m.history().all_put_by().unwrap().is_empty());
+        std::fs::write(&m.pcb, board("next")).unwrap();
+        assert!(m.found().rescue.is_none());
+    }
+    /// The same with histories that KiCad 17.6 has handled. The name of a folder says whether it must ask.
+    #[test]
+    #[ignore = "requires KICAD_QUESTIONS and cp"]
+    fn questions_stand_in_histories_that_kicad_has_handled() {
+        for from in std::fs::read_dir(std::env::var_os("KICAD_QUESTIONS").unwrap()).unwrap().map(|f| f.unwrap().path()) {
+            let pcb = std::fs::read_dir(&from).unwrap().map(|f| f.unwrap().path()).find(|f| f.extension().is_some_and(|e| e == "kicad_pro")).unwrap().with_extension("kicad_pcb");
+            let found = newer(&pcb, &Settings::default()).unwrap();
+            let asks = found.rescue.as_ref().is_some_and(|r| !r.declined);
+            println!("{from:?}: asks {asks}, {:?}", found.rescue.map(|r| r.names()));
+            assert_eq!(asks, from.to_string_lossy().ends_with("-asks"), "{from:?}");
         }
     }
     /// Projects as KiCad left them, some with unsaved changes at the top of their history.
