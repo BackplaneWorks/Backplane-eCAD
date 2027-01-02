@@ -45,15 +45,13 @@ fn meet(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
-type Prims = (Vec<kicad_scene_Prim>, Vec<kicad_scene_Pt>);
+type Prims = super::super::pair::board_index::Shapes;
 /// The board as it is drawn, read once, and what was taken apart of it so far.
 #[derive(Clone)]
 struct Drawn {
     revision: u64,
-    all: std::rc::Rc<Prims>,
+    all: std::sync::Arc<Prims>,
     near: RefCell<HashMap<u32, std::rc::Rc<Vec<Stroke>>>>,
-    /// Where each item with a UUID is, those inside of footprints too.
-    named: std::rc::Rc<HashMap<(u64, u64), u32>>,
     /// The same shapes with the bores of plated holes.
     bored: RefCell<HashMap<u32, std::rc::Rc<Vec<Stroke>>>>,
     /// How far pairs that are too close were apart from the start: copper and holes, each with each.
@@ -129,7 +127,7 @@ impl Held {
     }
     #[cfg(test)]
     pub fn block_of(moved: Vec<u64>) -> Self {
-        let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default(), named: Default::default(), bored: RefCell::default(), apart: RefCell::default() };
+        let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default(), bored: RefCell::default(), apart: RefCell::default() };
         let block = Block { at: [0.; 2], moved, goes: vec![], solid: vec![], lines: vec![], drawn, gaps: RefCell::default(), stays: 0, rigid: None };
         Held { net: String::new(), runs: vec![], grip: Grip::Block(block), own: vec![], gaps: HashMap::new(), free: false, stack: false, trail: vec![], pair: Pair::AsPicked }
     }
@@ -153,7 +151,7 @@ struct Web {
 }
 impl Web {
     fn new(copper: &NetCopper, layer: &str, selected: &HashSet<u64>) -> Self {
-        let (pieces, mut stops) = copper.pieces(layer);
+        let (pieces, mut stops) = copper.cut(layer).as_ref().clone();
         let mut links: Vec<Link> = pieces.into_iter().map(|p| Link { id: p.id, ends: p.ends, mid: None, width: p.width }).collect();
         let mut bent = HashSet::new();
         for t in copper.tracks.iter().filter(|t| t.layer == layer && t.mid.is_some()) {
@@ -208,20 +206,13 @@ fn filled(points: &[XY], layers: u64) -> Vec<Stroke> {
 
 impl Doc {
     fn locked(&self, id: u64) -> R<bool> {
-        Ok(self.expression(self.get(id)?)?.get("locked").is_some_and(|l| l.arg(0) != "no"))
+        Ok(self.parsed_once(self.get(id)?)?.get("locked").is_some_and(|l| l.arg(0) != "no"))
     }
     /// Tracks, vias and pads of these nets, looked for once.
-    fn copper_of_all(&self, nets: &std::collections::BTreeSet<String>) -> R<HashMap<String, NetCopper>> {
-        let mut found: HashMap<&str, Vec<(u64, Raw)>> = nets.iter().map(|n| (n.as_str(), vec![])).collect();
-        for (t, &id) in self.items.iter().zip(&self.ids) {
-            if matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_PAD)
-                && let Some(all) = found.get_mut(self.text_at(t.net_off, t.net_len)?)
-            {
-                all.push((id, *t));
-            }
-        }
-        let far = if found.values().flatten().filter(|t| t.1.kind == KB_ITEM_PAD).count() > 100 { self.pads_on_last()? } else { None };
-        found.into_iter().map(|(net, all)| Ok((net.to_owned(), self.copper_among(net, all, &far)?))).collect()
+    fn copper_of_all(&self, nets: &std::collections::BTreeSet<String>) -> R<HashMap<String, std::sync::Arc<NetCopper>>> {
+        let board = self.looked_up()?;
+        let whole = nets.iter().flat_map(|n| board.of_net(n)).filter(|i| self.items[**i as usize].kind == KB_ITEM_PAD).count() > 100;
+        nets.iter().map(|net| Ok((net.clone(), self.copper_read(net, whole)?))).collect()
     }
     /// Pads and vias of `net` that are right here: whether one of the block is, and whether another.
     fn landed(&self, net: &str, layer: &str, p: XY, moved: &HashSet<u64>) -> R<[bool; 2]> {
@@ -259,7 +250,8 @@ impl Doc {
         // The pads and vias that move, by their net.
         let mut lands: HashMap<String, Vec<Land>> = HashMap::new();
         let mut nets = std::collections::BTreeSet::new();
-        for (t, id) in self.items.iter().zip(&self.ids) {
+        for i in self.of_ids(rigid.iter().chain(&selected))? {
+            let (t, id) = (&self.items[i as usize], &self.ids[i as usize]);
             let net = || self.text_at(t.net_off, t.net_len);
             if rigid.contains(id) && matches!(t.kind, KB_ITEM_PAD | KB_ITEM_VIA) && t.net_len > 0 {
                 nets.insert(net()?.to_owned());
@@ -385,7 +377,8 @@ impl Doc {
         let all: HashSet<u64> = moved.iter().copied().collect();
         // Nothing of it is in its own way: pads and footprints, tracks and vias.
         let mut own = vec![];
-        for (t, _) in self.items.iter().zip(&self.ids).filter(|(t, id)| all.contains(id) && (t.uuid_hi, t.uuid_lo) != (0, 0)) {
+        let parts = self.of_ids(&all)?;
+        for t in parts.iter().map(|i| &self.items[*i as usize]).filter(|t| (t.uuid_hi, t.uuid_lo) != (0, 0)) {
             own.push(uuid_text(t.uuid_hi, t.uuid_lo));
         }
         for id in runs.iter().flat_map(|r: &Run| &r.from) {
@@ -407,7 +400,7 @@ impl Doc {
             let _ = self.ask_route("route.board_hits", &run.net, &[leg], 0.);
         }
         let named = |i: usize| Some(&self.items[i]).filter(|t| (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|t| uuid_text(t.uuid_hi, t.uuid_lo));
-        let rigid: Option<Vec<String>> = (0..self.items.len()).filter(|i| all.contains(&self.ids[*i]) && matches!(self.items[*i].kind, KB_ITEM_PAD | KB_ITEM_VIA | KB_ITEM_TRACK)).map(named).collect();
+        let rigid: Option<Vec<String>> = parts.iter().map(|i| *i as usize).filter(|i| matches!(self.items[*i].kind, KB_ITEM_PAD | KB_ITEM_VIA | KB_ITEM_TRACK)).map(named).collect();
         let going = runs.iter().flat_map(|r| &r.from).map(|id| self.uuid(*id)).collect::<R<Vec<_>>>()?;
         let mut rigid = rigid.map(|moved| Rigid { moved, going, before: HashSet::new(), stuck: Default::default(), rules: rules.clone() });
         rigid = match rigid {
@@ -419,15 +412,12 @@ impl Doc {
         Ok(Some(Held { net, runs, grip: Grip::Block(block), own, gaps: HashMap::new(), free, stack: false, trail: vec![], pair: Pair::AsPicked }))
     }
     fn drawn(&self) -> R<Drawn> {
-        let prims = read(1 << 16, |p, n, want| unsafe { api().kb_scene_prims(self.h, p, n, want) })?;
-        let points = read(1 << 16, |p, n, want| unsafe { api().kb_scene_points(self.h, p, n, want) })?;
-        let named = self.items.iter().enumerate().filter(|(_, t)| (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|(i, t)| ((t.uuid_hi, t.uuid_lo), i as u32)).collect();
-        Ok(Drawn { revision: self.rev, all: std::rc::Rc::new((prims, points)), near: RefCell::default(), named: std::rc::Rc::new(named), bored: RefCell::default(), apart: RefCell::default() })
+        Ok(Drawn { revision: self.rev, all: self.shapes()?, near: RefCell::default(), bored: RefCell::default(), apart: RefCell::default() })
     }
     /// The copper of these items, taken apart, by its net.
     fn taken_apart(&self, drawn: &Drawn, ids: &HashSet<u64>, kinds: &[u32]) -> R<Vec<(String, Vec<Stroke>)>> {
         let mut out: BTreeMap<&str, Vec<Stroke>> = BTreeMap::new();
-        for (t, _) in self.items.iter().zip(&self.ids).filter(|(t, id)| ids.contains(id) && kinds.contains(&t.kind)) {
+        for t in self.of_ids(ids)?.into_iter().map(|i| &self.items[i as usize]).filter(|t| kinds.contains(&t.kind)) {
             out.entry(self.text_at(t.net_off, t.net_len)?).or_default().extend(self.apart_of(&drawn.all, t)?);
         }
         Ok(out.into_iter().map(|(n, s)| (n.to_owned(), s)).collect())
@@ -537,13 +527,13 @@ impl Doc {
         for pair in pairs {
             let (ours, theirs) = pair;
             let of = |uuid: &str| -> R<std::rc::Rc<Vec<Stroke>>> {
-                let Some(i) = uuid_words(uuid).and_then(|k| block.drawn.named.get(&k)) else { return Ok(Default::default()) };
-                if let Some(known) = block.drawn.bored.borrow().get(i) {
+                let Some(i) = uuid_words(uuid).map(|k| self.place_of(k)).transpose()?.flatten() else { return Ok(Default::default()) };
+                if let Some(known) = block.drawn.bored.borrow().get(&i) {
                     return Ok(known.clone());
                 }
-                let t = self.items[*i as usize];
+                let t = self.items[i as usize];
                 let made = std::rc::Rc::new(if t.kind == KB_ITEM_ZONE { vec![] } else { self.shapes_of(&block.drawn.all, &t, true)? });
-                block.drawn.bored.borrow_mut().insert(*i, made.clone());
+                block.drawn.bored.borrow_mut().insert(i, made.clone());
                 Ok(made)
             };
             let (ours, theirs) = (of(ours)?, of(theirs)?);

@@ -1580,7 +1580,8 @@ impl Tools {
     }
     /// Take what is under the cursor when nothing is selected, as KiCad's hotkeys do.
     fn ensure_selection(&mut self, doc: &mut dyn Picker) -> bool {
-        if !self.selection.is_empty() {
+        // Whole items stay what they are, and the selection the same: all that is drawn of a new one is made again.
+        if self.selection.iter().any(|id| crate::engine::is_piece(*id)) {
             self.selection = doc.workable(self.ids()).into_iter().collect();
         }
         if self.selection.is_empty() {

@@ -161,7 +161,7 @@ fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
 fn a_pad_holds_a_track_that_only_passes_over_its_edge() {
     let strip = |id, a, b| Strip { id, layer: "F.Cu".into(), ends: [a, b], mid: None, width: 0.3 };
     let pad = |layer: &str| Land { at: [0.8, 1.], area: [50_000, 900_000, 1_550_000, 1_100_000], layers: vec![layer.into()] };
-    let mut net = NetCopper { name: "A".into(), tracks: vec![strip(1, [0., 0.], [0., 3.])], lands: vec![pad("F.Cu")] };
+    let mut net = NetCopper { name: "A".into(), tracks: vec![strip(1, [0., 0.], [0., 3.])], lands: vec![pad("F.Cu")], cuts: Cuts::default() };
     let (pieces, stops) = net.pieces("F.Cu");
     assert_eq!(pieces.iter().map(|p| p.ends).collect::<Vec<_>>(), [[[0., 0.], [0., 1.]], [[0., 1.], [0., 3.]]]);
     assert!(stops.contains(&key([0., 1.])));
@@ -917,4 +917,19 @@ fn a_via_holds_only_on_its_layers() {
         wrong.extend(found.iter().filter(|f| f.1 != holds).map(|f| format!("{kind} {ends}: {}", f.0)));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn what_is_far_above_a_track_does_not_cut_it() {
+    let strip = |id: u64, a: XY, b: XY| Strip { id, layer: "F.Cu".into(), ends: [a, b], mid: None, width: 0.2 };
+    let few = vec![strip(1, [0., 0.], [10., 0.]), strip(2, [5., 0.05], [5., 3.])];
+    let cut = |tracks: Vec<Strip>| {
+        let net = NetCopper { name: "A".into(), tracks, lands: vec![], cuts: Cuts::default() };
+        let all = net.cut("F.Cu");
+        assert!(std::sync::Arc::ptr_eq(&all, &net.cut("F.Cu")));
+        all.0.iter().filter(|p| p.id < 3).map(|p| (p.id, p.ends)).collect::<Vec<_>>()
+    };
+    let parts = [(1, [[0., 0.], [5., 0.]]), (1, [[5., 0.], [10., 0.]]), (2, [[5., 0.05], [5., 3.]])];
+    assert_eq!(cut(few.clone()), parts);
+    assert_eq!(cut(few.into_iter().chain((3..40).map(|i| strip(i, [0., i as f64 + 1.], [10., i as f64 + 1.]))).collect()), parts);
 }

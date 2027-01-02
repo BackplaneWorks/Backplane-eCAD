@@ -1,6 +1,7 @@
 //! Prepare additions off-document. Blood validates UUID ownership, claims
 //! and the commit as one transaction, with one undo entry per tool gesture.
 use super::*;
+use super::clipboard::excerpt::Excerpt;
 use crate::editors::{
     library::uuid,
     sexpr::{Sexpr, atom, list, num, quote},
@@ -73,6 +74,18 @@ pub(super) fn wire(points: &[XY], bus: bool) -> R<Vec<Sexpr>> {
 }
 
 impl Doc {
+    /// What is on the way of this copper, as Blood takes it.
+    fn way_cut(&self, path: &[Value]) -> R<Excerpt> {
+        /// Beyond the copper, in nanometres.
+        const MORE: i64 = 1_000_000;
+        let places = path.iter().map(|p| {
+            let at = |end: &str, axis: &str| p[end][axis].as_i64().ok_or("Missing route point");
+            let more = p["trace"]["width"].as_i64().ok_or("Missing route width")? / 2 + MORE;
+            let (a, b) = ([at("a", "x")?, at("a", "y")?], [at("b", "x")?, at("b", "y")?]);
+            Ok([a[0].min(b[0]) - more, a[1].min(b[1]) - more, a[0].max(b[0]) + more, a[1].max(b[1]) + more])
+        }).collect::<R<Vec<_>>>()?;
+        self.excerpt(&self.near(&places, None), false, &[])
+    }
     pub(super) fn route(
         &mut self,
         legs: &[Leg],
@@ -173,10 +186,13 @@ impl Doc {
         // Reject direct foreign-copper intersections. A full project DRC is
         // still needed for clearance classes and manufacturing constraints.
         let collisions = if check {
-            self.zone_read(
-                "route.board_hits",
-                &json!({"net":net,"path":path,"copper":0,"edge":0,"hole":0,"cached_pours":false}),
-            )?
+            let question = json!({"net":net,"path":path,"copper":0,"edge":0,"hole":0,"cached_pours":false});
+            // Blood reads the whole board for this after every edit, and only what is there can be in the way.
+            let small = self.way_cut(&path).and_then(|mut small| small.doc.zone_read("route.board_hits", &question));
+            match small {
+                Ok(found) => found,
+                Err(_) => self.zone_read("route.board_hits", &question)?,
+            }
         } else {
             "[]".into()
         };

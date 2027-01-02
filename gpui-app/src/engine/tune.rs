@@ -1,9 +1,10 @@
 //! Length tuning on a real board: how long a net is, as KiCad counts it, and where a tuning pattern may start.
 //! What comes of one is in `tuning.rs`.
 use super::*;
+use super::clipboard::excerpt::{Excerpt, area_of};
 use super::review::Copper;
 use crate::editors::pair::{dot, partner, plus, span, toward};
-use crate::editors::sexpr::{self, Sexpr};
+use crate::editors::sexpr::Sexpr;
 use crate::editors::tune::{Kind, Placed, TuneSpec, Tuned};
 
 /// What was measured of the way over a track, until the board changes.
@@ -13,6 +14,75 @@ pub(super) struct Measured {
     now: f64,
     why: Option<String>,
 }
+
+/// How far from a track its meanders may look for room, apart from the clearances, in millimetres.
+fn room(spec: &TuneSpec) -> f64 {
+    spec.now().most.abs()
+}
+/// A net, its other half and all that is around them on one layer, as a board of its own. Blood goes through a whole
+/// board each time it is asked about a pattern, so what is only shown is worked out on this. The edit is
+/// made on the board itself.
+struct Beside {
+    of: std::sync::Weak<Open>,
+    h: u64,
+    rev: u64,
+    net: String,
+    layer: String,
+    room: f64,
+    small: Excerpt,
+}
+static BESIDE: std::sync::Mutex<Vec<Beside>> = std::sync::Mutex::new(vec![]);
+struct Small(std::sync::MutexGuard<'static, Vec<Beside>>);
+impl Beside {
+    /// The last one asked for, when it still is of the board as it is and has enough around it.
+    fn find(h: u64, rev: u64, net: &str, layer: &str, room: f64) -> Option<Small> {
+        let mut all = BESIDE.lock().unwrap_or_else(|e| e.into_inner());
+        // Of a closed board its handle may be another's by now.
+        all.retain(|b| b.of.strong_count() > 0);
+        let at = all.iter().position(|b| (b.h, b.rev) == (h, rev) && b.net == net && b.layer == layer && room <= b.room)?;
+        let found = all.remove(at);
+        all.push(found);
+        Some(Small(all))
+    }
+}
+impl Small {
+    fn doc(&mut self) -> Option<&mut Doc> {
+        self.0.last_mut().map(|b| &mut b.small.doc)
+    }
+    fn now(mut self, track: (u64, u64), at: XY, spec: &TuneSpec) -> Option<(f64, Option<String>)> {
+        let doc = self.doc()?;
+        let track = doc.known(track);
+        doc.tune_now(track, at, spec).ok()
+    }
+    fn lead(mut self, start: &Tuned, track: (u64, u64), pattern: &Sexpr) -> Option<Tuned> {
+        let doc = self.doc()?;
+        let there = Tuned { track: doc.known(track), ..start.clone() };
+        doc.tune_lead(&there, pattern).ok().map(|t| Tuned { track: start.track, ..t })
+    }
+}
+/// The widest clearance that the rules can ask for. Every length in the custom rules counts as one.
+fn widest(project: &str, dru: &str) -> f64 {
+    fn each(v: &serde_json::Value, most: &mut f64) {
+        match v {
+            serde_json::Value::Object(all) => for (k, v) in all {
+                if let Some(v) = v.as_f64().filter(|_| k.contains("clearance")) { *most = most.max(v) }
+                each(v, most);
+            },
+            serde_json::Value::Array(all) => all.iter().for_each(|v| each(v, most)),
+            _ => {}
+        }
+    }
+    let mut most = 0.2;
+    each(&serde_json::from_str(project).unwrap_or_default(), &mut most);
+    for word in dru.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"')) {
+        let (number, unit) = word.split_at(word.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(word.len()));
+        let each = match unit { "mm" => 1., "mil" | "mils" => 0.0254, "in" => 25.4, "um" => 0.001, _ => continue };
+        most = number.parse::<f64>().map_or(most, |v| most.max(v * each));
+    }
+    most.min(WIDE)
+}
+/// No clearance of tracks is wider than this, in millimetres.
+const WIDE: f64 = 10.;
 
 fn ends(s: &Sexpr) -> Option<[XY; 2]> {
     let end = |k: &str| s.get(k).and_then(|p| Some([p.num(0)?, p.num(1)?]));
@@ -33,29 +103,8 @@ impl Doc {
     /// Where each copper layer begins and ends, from the top of the board, from the stackup or spread over the thickness.
     pub(super) fn depths(&mut self) -> R<Vec<(i32, f64, f64)>> {
         let copper: Vec<(i32, String)> = self.layers.iter().filter(|l| l.copper).map(|l| (l.id, l.name.clone())).collect();
-        let text = crate::engine::decode_snapshot(self.render()?)?;
-        let list = |key: &str| -> Option<Sexpr> {
-            let from = text.find(&format!("({key}"))?;
-            let (mut open, mut quoted, mut escaped) = (0, false, false);
-            for (i, c) in text[from..].char_indices() {
-                match c {
-                    _ if escaped => escaped = false,
-                    '\\' if quoted => escaped = true,
-                    '"' => quoted = !quoted,
-                    '(' if !quoted => open += 1,
-                    ')' if !quoted => {
-                        open -= 1;
-                        if open == 0 {
-                            return sexpr::parse(&text[from..from + i + 1]).ok();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
-        };
         let mut out = vec![];
-        if let Some(stack) = list("stackup") {
+        if let Some(stack) = self.section("setup").ok().and_then(|s| s.get("stackup").cloned()) {
             let mut at = 0.;
             for l in stack.all("layer") {
                 let thick = l.all("thickness").filter_map(|t| t.num(0)).sum::<f64>();
@@ -68,7 +117,7 @@ impl Doc {
             }
         }
         if out.len() != copper.len() {
-            let thick = list("general").and_then(|g| g.get("thickness")?.num(0)).unwrap_or(1.6);
+            let thick = self.section("general").ok().and_then(|g| g.get("thickness")?.num(0)).unwrap_or(1.6);
             // F.Cu, the inner layers, then B.Cu.
             let mut order: Vec<i32> = copper.iter().map(|c| c.0).collect();
             order.sort_by_key(|&id| if id == 2 { i32::MAX } else { id });
@@ -146,6 +195,49 @@ impl Doc {
         Ok(None)
     }
 
+    /// The surroundings of a net, kept for the next question. `None` leaves it to the board itself.
+    fn beside(&mut self, net: &str, layer: i32, room: f64) -> Option<Small> {
+        let of = self.whose()?;
+        let name = self.layers.iter().find(|l| l.id == layer)?.name.clone();
+        if let Some(small) = Beside::find(self.h, self.rev, net, &name, room) {
+            return Some(small);
+        }
+        // Somewhat more, for settings that change on the way.
+        let room = room + room.max(1.);
+        let small = self.cut_beside(net, layer, room).ok()?;
+        let mut all = BESIDE.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() > 1 {
+            all.remove(0);
+        }
+        all.push(Beside { of, h: self.h, rev: self.rev, net: net.to_owned(), layer: name, room, small });
+        Some(Small(all))
+    }
+    fn cut_beside(&self, net: &str, layer: i32, room: f64) -> R<Excerpt> {
+        let mate = partner(net).map(|p| p.0);
+        let (project, dru) = self.rules.texts();
+        let more = units(room + widest(project, dru) + 1.)?;
+        let mut own = vec![false; self.items.len()];
+        let (mut places, mut ids) = (vec![], vec![]);
+        for (i, t) in self.items.iter().enumerate().filter(|(_, t)| t.net_len > 0 && t.kind != KB_ITEM_ZONE) {
+            let name = self.text_at(t.net_off, t.net_len)?;
+            if name != net && Some(name) != mate.as_deref() {
+                continue;
+            }
+            own[i] = true;
+            if t.kind == KB_ITEM_TRACK {
+                ids.extend(self.ids.get(i).copied());
+                if t.layer == layer {
+                    places.push(area_of(t, more));
+                }
+            }
+        }
+        let around = self.near(&places, Some(layer));
+        own.iter_mut().zip(around).for_each(|(a, b)| *a |= b);
+        // Which of its tracks are of a pattern already.
+        let made: Vec<String> = self.tunings_of(&ids, true)?.iter().map(|(_, n)| n.compact()).collect();
+        self.excerpt(&own, dru.contains("Area"), &made)
+    }
+
     /// The track under `at` and how long its net is, to start a tuning pattern there.
     pub(super) fn tune_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> R<Option<Tuned>> {
         let Some(track) = self.track_at(at, layer, reach)? else { return Ok(None) };
@@ -155,7 +247,11 @@ impl Doc {
         if self.measured.key != key {
             // The rules of this net's class, too.
             self.load_rules(path, &net)?;
-            let (now, why) = self.tune_now(id, xy(track.at_x, track.at_y), spec)?;
+            let on = xy(track.at_x, track.at_y);
+            let (now, why) = match self.beside(&net, track.layer, room(spec)).and_then(|small| small.now((track.uuid_hi, track.uuid_lo), on, spec)) {
+                Some(found) => found,
+                None => self.tune_now(id, on, spec)?,
+            };
             self.measured = Measured { key, now, why };
         }
         let s = self.expression(track)?;
@@ -186,7 +282,13 @@ impl Document {
     /// What the meanders from there to `to` come to.
     pub fn tune_lead(&mut self, start: &Tuned, to: XY, spec: &TuneSpec) -> Result<Tuned, String> {
         let _turn = agents::person();
-        self.engine.tune_lead(start, &spec.pattern(tuning::DRAFT, start.from, to))
+        let pattern = spec.pattern(tuning::DRAFT, start.from, to);
+        let key = self.engine.uuid(start.track).ok().and_then(|u| uuid_words(&u));
+        let near = Beside::find(self.engine.handle(), self.engine.revision(), &start.net, &start.layer, room(spec));
+        match near.zip(key).and_then(|(small, key)| small.lead(start, key, &pattern)) {
+            Some(out) => Ok(out),
+            None => self.engine.tune_lead(start, &pattern),
+        }
     }
     /// The same for one that is on the board, with other settings or ends.
     pub fn retune_lead(&mut self, ids: &[u64], pattern: &str) -> Result<Tuned, String> {

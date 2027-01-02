@@ -7,6 +7,9 @@ use super::*;
 use crate::editors::pair::*;
 use crate::editors::tools::{Half, Pushed, Span, Way, elbow45};
 
+#[path = "board_index.rs"]
+pub(super) mod board_index;
+
 /// A way off two pads that clears the board: where the traces are side by side, heading `dir`.
 #[derive(Clone, Debug)]
 struct Fan {
@@ -15,9 +18,24 @@ struct Fan {
     /// Without pushing anything.
     clear: bool,
 }
-/// The ways off the pads last asked about, so the cursor can move freely.
+/// The ways off the pads last asked about, so the cursor can move freely, and what was looked up on the board.
 #[derive(Default)]
-pub(super) struct Fans(Vec<(String, Vec<Fan>)>, Option<(String, PairLead)>, PadCache);
+pub(super) struct Fans(Vec<(String, Vec<Fan>)>, Option<(String, PairLead)>, PadCache, board_index::Lookup, Legs);
+
+/// Whether single legs of the traces are clear, so that what many ways have in common is asked about once. By their net,
+/// layer, width, drill and ends, for one revision and one set of rules.
+#[derive(Default)]
+struct Legs {
+    about: u64,
+    clear: std::collections::HashMap<(String, String, [i64; 6]), bool>,
+    /// How long the questions would have taken whose answers were known without asking. A search that ends after
+    /// some time counts it, and so looks at as many ways as when it asks them all.
+    saved: std::time::Duration,
+    /// How long the last one took.
+    one: std::time::Duration,
+}
+/// When a search began, and what was saved up to then.
+type Watch = (std::time::Instant, std::time::Duration);
 
 /// How far a line runs straight before it bends.
 const STUBS: [f64; 3] = [0., 1., 2.];
@@ -102,11 +120,10 @@ impl Doc {
         let radius = span.size + between_vias(&ask.sizes, ask.holes) / 2.;
         let clearance = self.rules.clearance();
         Ok(pushed_head(at, |pos| {
-            for (i, t) in self.items.iter().enumerate() {
-                if t.kind != KB_ITEM_PAD {
-                    continue;
-                }
-                let margin = radius + clearance;
+            let margin = radius + clearance;
+            let near = self.pads_about(pos.map(|v| (v * 1e6).round() as i64), (margin * 1e6).ceil() as i64 + 1).unwrap_or_default();
+            for i in near.into_iter().map(|i| i as usize) {
+                let t = &self.items[i];
                 if pos[0] < mm(t.x0) - margin || pos[0] > mm(t.x1) + margin ||
                    pos[1] < mm(t.y0) - margin || pos[1] > mm(t.y1) + margin {
                     continue;
@@ -199,10 +216,7 @@ impl Doc {
             None => None,
         };
         let Some([own, mate]) = found else {
-            let known = (0..self.items.len()).any(|i| {
-                let t = self.items[i];
-                t.net_len > 0 && self.text_at(t.net_off, t.net_len).is_ok_and(|n| n == other)
-            });
+            let known = !self.looked_up()?.of_net(&other).is_empty();
             return Err(if known {
                 format!("{other} has nothing to start from together with this. Start both at a pad, a via or a loose end, or on a straight track that has the other beside it")
             } else {
@@ -382,6 +396,7 @@ impl Doc {
         // Vias of another kind have a size of their own.
         let sizes = vias.map_or(sizes, |s| PairSizes { via: s.size, drill: s.drill, ..sizes });
         let holes = self.via_rules(nets, &leg.layer, vias, to)?;
+        self.follow_legs();
         let lead = self.pair_lead_to(nets, leg, sizes, to, raw, straight, way, reach, vias, holes)?;
         if lead.clear || way == Way::Free {
             return Ok(lead);
@@ -431,46 +446,82 @@ impl Doc {
         Ok(lead)
     }
 
+    /// Whether no rule of the project's own is about the shape of tracks. What is clear is then so leg by leg, and not
+    /// where any part of it is not.
+    fn plain_rules(&self) -> bool {
+        self.rules.texts().1.trim().is_empty()
+    }
+    /// Forget which legs are clear if the board or the rules are others than they were.
+    fn follow_legs(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut all = std::collections::hash_map::DefaultHasher::new();
+        (self.h, self.rev, self.rules.texts(), self.rules.clearance().to_bits()).hash(&mut all);
+        let now = all.finish();
+        if self.fans.4.about != now {
+            self.fans.4 = Legs { about: now, ..Legs::default() };
+        }
+    }
+    fn watch(&self) -> Watch {
+        (std::time::Instant::now(), self.fans.4.saved)
+    }
+    fn spent(&self, began: &Watch) -> std::time::Duration {
+        began.0.elapsed() + self.fans.4.saved.saturating_sub(began.1)
+    }
+    /// `clear` for one of many questions of the same sort.
+    fn clear_timed(&mut self, net: &str, path: &[Value], drill: f64) -> R<bool> {
+        let began = std::time::Instant::now();
+        let clear = self.clear(net, path, drill);
+        self.fans.4.one = began.elapsed();
+        clear
+    }
+    /// Whether this one leg of the trace on `net` is clear.
+    fn leg_clear(&mut self, ask: &Ask, net: &str, a: XY, b: XY, mask: u64) -> R<bool> {
+        let PairSizes { width, drill, .. } = ask.sizes;
+        let key = (net.to_owned(), ask.layer.to_owned(), [units(width)?, units(drill)?, units(a[0])?, units(a[1])?, units(b[0])?, units(b[1])?]);
+        if let Some(known) = self.fans.4.clear.get(&key).copied() {
+            if !known {
+                self.fans.4.saved += self.fans.4.one;
+            }
+            return Ok(known);
+        }
+        let clear = self.clear_timed(net, &self.legs(&[a, b], width, mask)?, drill)?;
+        self.fans.4.clear.insert(key, clear);
+        Ok(clear)
+    }
+
     /// Each trace on its own between its pad and its side of the pair, which goes on along `on`
     /// from there. The shortest two that keep off each other.
     fn alone(&mut self, ask: &Ask, pads: Two, sides: Two, on: XY) -> R<Option<Two<Vec<XY>>>> {
         let mask = self.mask(ask.layer)?;
         let mut ways: Two<Vec<Vec<XY>>> = Default::default();
+        let plain = self.plain_rules();
+        for i in (0..2).filter(|_| plain) {
+            let side = sides[i];
+            // A dot within the round end of whatever arrives there: no way does if that has no room.
+            let spot = self.legs(&[side, plus(side, [1., 0.], 1e-6)], ask.sizes.width - 2e-6, mask)?;
+            if !self.clear_timed(&ask.nets[i], &spot, ask.sizes.drill)? {
+                let ways = 2 + ways_beside(pads[i], side, on).len() as u32;
+                self.fans.4.saved += self.fans.4.one * ways;
+                return Ok(None);
+            }
+        }
         for i in 0..2 {
-            let arrives = |run: &[XY]| match run {
-                [.., a, b] => toward(*a, *b).is_some_and(|d| dot(d, on) > -1e-3),
-                _ => false,
-            };
             for turn in [true, false] {
                 let mut run = vec![pads[i]];
                 run.extend(elbow45(pads[i], sides[i], turn));
-                if arrives(&run) && self.clear(&ask.nets[i], &self.legs(&run, ask.sizes.width, mask)?, ask.sizes.drill)? {
+                if arrives(&run, on) && self.clear(&ask.nets[i], &self.legs(&run, ask.sizes.width, mask)?, ask.sizes.drill)? {
                     ways[i].push(run);
                 }
             }
             if ways[i].is_empty() {
                 // Clear of its neighbours first, then over.
-                let mut runs: Vec<(f64, Vec<XY>)> = vec![];
-                for k in 0..8 {
-                    let angle = f64::from(k) * std::f64::consts::FRAC_PI_4;
-                    for off in [0.4, 0.7, 1., 1.4, 1.9] {
-                        let out = plus(pads[i], [angle.cos(), angle.sin()], off);
-                        for turn in [true, false] {
-                            let mut run = vec![pads[i], out];
-                            run.extend(elbow45(out, sides[i], turn));
-                            let kinks = run.windows(3).any(|w| match (toward(w[0], w[1]), toward(w[1], w[2])) {
-                                (Some(a), Some(b)) => dot(a, b) < -1e-3,
-                                _ => false,
-                            });
-                            if arrives(&run) && !kinks {
-                                runs.push((span(&run), run));
-                            }
-                        }
+                for run in ways_beside(pads[i], sides[i], on) {
+                    // Many of them leave the pad in the same way.
+                    let rest = if plain { &run[1..] } else { &run[..] };
+                    if plain && !self.leg_clear(ask, &ask.nets[i], run[0], run[1], mask)? {
+                        continue;
                     }
-                }
-                runs.sort_by(|a, b| a.0.total_cmp(&b.0));
-                for (_, run) in runs {
-                    if self.clear(&ask.nets[i], &self.legs(&run, ask.sizes.width, mask)?, ask.sizes.drill)? {
+                    if self.clear(&ask.nets[i], &self.legs(rest, ask.sizes.width, mask)?, ask.sizes.drill)? {
                         ways[i].push(run);
                         if ways[i].len() == 3 {
                             break;
@@ -483,7 +534,7 @@ impl Doc {
                 if let Some(way) = self.walk(&ask.nets[i], &whole, ask.sizes.drill, Some((3., 128)))? {
                     let mut run = vec![pads[i]];
                     run.extend(way);
-                    if arrives(&run) && run.last().is_some_and(|l| far(*l, sides[i]) < 2e-6) {
+                    if arrives(&run, on) && run.last().is_some_and(|l| far(*l, sides[i]) < 2e-6) {
                         run.pop();
                         run.push(sides[i]);
                         ways[i].push(run);
@@ -522,9 +573,9 @@ impl Doc {
             return Ok(Some(lead.clone()).filter(|l| l.clear));
         }
         let mut lead = self.start_from(ask, pads, to, PATIENCE * 4)?;
-        let began = std::time::Instant::now();
+        let began = self.watch();
         for near in ring(to, 0.25).chain(ring(to, 0.5)) {
-            if lead.is_some() || began.elapsed() > PATIENCE * 8 {
+            if lead.is_some() || self.spent(&began) > PATIENCE * 8 {
                 break;
             }
             lead = self.start_from(ask, pads, near, PATIENCE * 2)?;
@@ -539,7 +590,7 @@ impl Doc {
         let mut ways: Vec<XY> = (0..8).map(|i| f64::from(i) * std::f64::consts::FRAC_PI_4).map(|a| [a.cos(), a.sin()]).collect();
         ways.retain(|d| dot(*d, ahead) > 0.3);
         ways.sort_by(|a, b| dot(*b, ahead).total_cmp(&dot(*a, ahead)));
-        let began = std::time::Instant::now();
+        let began = self.watch();
         let mut best: Option<(f64, PairLead)> = None;
         for d in ways {
             if best.is_some() {
@@ -547,7 +598,7 @@ impl Doc {
             }
             let n = plus([0.; 2], left(d), ask.sizes.pitch() / 2.);
             for side in [1., -1.] {
-                if began.elapsed() > patience {
+                if self.spent(&began) > patience {
                     break;
                 }
                 let at = [plus(to, n, side), plus(to, n, -side)];
@@ -595,9 +646,9 @@ impl Doc {
         }
         let mut lead = self.finish_from(ask, leg, pads, PATIENCE * 6)?;
         if lead.is_none() {
-            let began = std::time::Instant::now();
+            let began = self.watch();
             for moved in self.given_way(ask, leg)? {
-                if began.elapsed() > PATIENCE * 15 {
+                if self.spent(&began) > PATIENCE * 15 {
                     break;
                 }
                 lead = self.finish_from(ask, &moved, pads, PATIENCE * 3)?;
@@ -629,7 +680,7 @@ impl Doc {
         let Some(last) = bases.first().and_then(|b| b.last()).copied() else {
             return Ok(None);
         };
-        let began = std::time::Instant::now();
+        let began = self.watch();
         let mut best: Option<(f64, PairLead)> = None;
         // From where it is now, then from nearer and nearer the pads' edge outwards.
         let mut rings: Vec<Vec<XY>> = vec![];
@@ -646,7 +697,7 @@ impl Doc {
         for ring in rings {
             let mut walked = false;
             for at in ring {
-                if began.elapsed() > patience {
+                if self.spent(&began) > patience {
                     break;
                 }
                 let mut lines: Vec<Vec<XY>> = vec![];
@@ -710,12 +761,14 @@ impl Doc {
         }
         let mask = self.layers.iter().find(|l| l.name == ask.layer).map(|l| l.id);
         let mut found = [None; 2];
+        let board = self.looked_up()?;
         for (half, net) in ask.nets.iter().enumerate() {
             let p = at[half];
             // A pad or a via before a track, and the end of a track before a place along one.
             let mut best: Option<(u8, gates::Prim)> = None;
-            for (i, t) in self.items.iter().enumerate() {
-                if p[0] < t.x0 - 2 || p[0] > t.x1 + 2 || p[1] < t.y0 - 2 || p[1] > t.y1 + 2 || !self.text_at(t.net_off, t.net_len).is_ok_and(|n| n == net) {
+            for i in board.of_net(net).iter().map(|i| *i as usize) {
+                let t = &self.items[i];
+                if p[0] < t.x0 - 2 || p[0] > t.x1 + 2 || p[1] < t.y0 - 2 || p[1] > t.y1 + 2 {
                     continue;
                 }
                 let new = match t.kind {
@@ -1095,19 +1148,21 @@ impl Doc {
     /// its rules check then finds them.
     fn holes_fit(&self, ask: &Ask, vias: Option<Two>) -> R<bool> {
         let (Some(at), Some(span)) = (vias, ask.span) else { return Ok(true) };
-        for (i, t) in self.items.iter().enumerate() {
+        let board = self.looked_up()?;
+        for i in ask.nets.iter().flat_map(|n| board.of_net(n)).map(|i| *i as usize) {
+            let t = &self.items[i];
             let reach = ((span.drill + ask.holes[1]) * 1e6) as i64;
             let near = |p: &XY| {
                 let [x, y] = p.map(|v| (v * 1e6).round() as i64);
                 x > t.x0 - reach && x < t.x1 + reach && y > t.y0 - reach && y < t.y1 + reach
             };
-            if !matches!(t.kind, KB_ITEM_PAD | KB_ITEM_VIA) || !at.iter().any(near) || !self.text_at(t.net_off, t.net_len).is_ok_and(|n| ask.nets.iter().any(|o| o == n)) {
+            if !matches!(t.kind, KB_ITEM_PAD | KB_ITEM_VIA) || !at.iter().any(near) {
                 continue;
             }
             let there = xy(t.at_x, t.at_y);
             let hole = |s: &crate::editors::sexpr::Sexpr| s.get("drill").and_then(|d| d.num(0).or_else(|| d.num(1)));
             let drill = if t.kind == KB_ITEM_VIA {
-                hole(&self.expression(*t)?)
+                hole(&*self.parsed_once(*t)?)
             } else {
                 let (_, n, fp) = self.pad_in_file(i)?;
                 fp.all("pad").nth(n).and_then(hole)
@@ -1168,6 +1223,36 @@ fn between_vias(sizes: &PairSizes, [off, holes, copper]: [f64; 3]) -> f64 {
     // Up to the nanometre, so that rounding does not eat into it.
     let turned = if off > 0. { 2. * (reach * reach / 2. - beside * beside).max(0.).sqrt() - sizes.via + 4e-6 } else { 0. };
     sizes.gap.max(copper).max(holes - 2. * ring).max(off - ring).max(turned)
+}
+/// Whether it comes in without turning back from where the pair goes on, along `on`.
+fn arrives(run: &[XY], on: XY) -> bool {
+    match run {
+        [.., a, b] => toward(*a, *b).is_some_and(|d| dot(d, on) > -1e-3),
+        _ => false,
+    }
+}
+/// Ways from a pad to this side of the pair that come clear of its neighbours first, the shortest first.
+fn ways_beside(pad: XY, side: XY, on: XY) -> Vec<Vec<XY>> {
+    let mut runs: Vec<(f64, Vec<XY>)> = vec![];
+    for k in 0..8 {
+        let angle = f64::from(k) * std::f64::consts::FRAC_PI_4;
+        for off in [0.4, 0.7, 1., 1.4, 1.9] {
+            let out = plus(pad, [angle.cos(), angle.sin()], off);
+            for turn in [true, false] {
+                let mut run = vec![pad, out];
+                run.extend(elbow45(out, side, turn));
+                let kinks = run.windows(3).any(|w| match (toward(w[0], w[1]), toward(w[1], w[2])) {
+                    (Some(a), Some(b)) => dot(a, b) < -1e-3,
+                    _ => false,
+                });
+                if arrives(&run, on) && !kinks {
+                    runs.push((span(&run), run));
+                }
+            }
+        }
+    }
+    runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    runs.into_iter().map(|r| r.1).collect()
 }
 /// Places near `at`, the nearest first.
 fn around(at: XY) -> impl Iterator<Item = XY> {

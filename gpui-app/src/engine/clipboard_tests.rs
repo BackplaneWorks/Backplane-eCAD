@@ -352,6 +352,12 @@ fn part_of_a_group_is_cut_and_the_rest_stays_one() {
     }
 }
 
+/// As a copy takes groups along, with everything found in this text.
+fn with_groups(board: &Sexpr, items: &mut Vec<Sexpr>) {
+    let groups: Vec<_> = board.all("group").chain(board.all("generated")).cloned().collect();
+    include_groups(&groups, items, |name| Ok(board.items().iter().find(|n| identity(n).is_some_and(|u| u.arg(0) == name)).cloned())).unwrap();
+}
+
 #[test]
 fn nested_groups_follow_a_complete_selection_only() {
     let board = sexpr::parse(r#"(kicad_pcb
@@ -360,7 +366,7 @@ fn nested_groups_follow_a_complete_selection_only() {
         (group "child" (uuid "g") (members "a" "b")))"#).unwrap();
     let ids = |indexes: &[usize]| {
         let mut items: Vec<_> = indexes.iter().map(|&i| board.items()[i].clone()).collect();
-        include_groups(&board, &mut items).unwrap();
+        with_groups(&board, &mut items);
         let mut names: Vec<_> = items.iter().map(|i| i.get("uuid").unwrap().arg(0)).collect();
         names.sort();
         names.join("")
@@ -375,7 +381,7 @@ fn nested_groups_follow_a_complete_selection_only() {
         (generated (uuid "t") (type tuning_pattern) (members "a"))
         (group "all" (uuid "g") (members "a" "b" "t")))"#).unwrap();
     let mut items: Vec<_> = [1, 2].map(|i| board.items()[i].clone()).to_vec();
-    include_groups(&board, &mut items).unwrap();
+    with_groups(&board, &mut items);
     assert_eq!(items.len(), 4);
 }
 
@@ -1046,4 +1052,71 @@ fn duplicate_arrange_and_copy_zone_deduplicate_top_level_zone_names_in_one_undo_
     assert_eq!(doc.text().unwrap(), before);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_the_boards_own_groups_are_found_in_its_text() {
+    let of = |step: &str, head: &str| format!("(kicad_pcb{head}{step}(layers\n{step}{step}(0 \"F.Cu\" signal)\n{step})\n\
+        {step}(footprint \"a\"\n{step}{step}(group \"in a part\"\n{step}{step}{step}(members \"x\")\n{step}{step})\n{step})\n\
+        {step}(generated\n{step}{step}(type tuning_pattern)\n{step}{step}(members \"b\")\n{step})\n\
+        {step}(gr_text \"(group (x)\")\n{step}(group \"one) \\\"(\"\n{step}{step}(members \"a\" \"b\")\n{step})\n{step}(grouped 1)\n)");
+    for text in [of("\t", "\n"), of("  ", "\n"), of(" ", "\n"), of("\t", " ").replace('\n', " ")] {
+        let whole = sexpr::parse(&text).unwrap();
+        let want: Vec<_> = whole.all("group").chain(whole.all("generated")).cloned().collect();
+        assert_eq!(want.len(), 2);
+        assert_eq!(groups_in(&text).unwrap(), want, "{text}");
+    }
+    assert!(groups_in("(kicad_pcb (version 1))").unwrap().is_empty());
+}
+
+/// What is read of a board piece by piece is what its text has as a whole, also after edits.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn a_copy_has_what_the_whole_board_says() {
+    let mut doc = open_doc(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let mut made = vec![];
+    for round in 0..4 {
+        let began = std::time::Instant::now();
+        let groups = doc.board_groups().unwrap();
+        println!("round {round}: {} groups in {:?}", groups.len(), began.elapsed());
+        let text = decode_snapshot(doc.render().unwrap()).unwrap();
+        let whole = sexpr::parse(&text).unwrap();
+        assert_eq!(*groups, whole.all("group").chain(whole.all("generated")).cloned().collect::<Vec<_>>());
+        assert_eq!(doc.board_head().unwrap(), ["version", "layers"].map(|k| whole.get(k).cloned().unwrap()));
+        let table: HashMap<String, String> = whole.all("net").map(|n| (n.arg(0), n.arg(1))).collect();
+        let numbers: HashMap<String, u32> = table.iter().map(|(code, name)| (name.clone(), code.parse().unwrap())).collect();
+        let ids: Vec<u64> = doc.items.iter().zip(&doc.ids).filter(|(t, _)| t.parent == KB_NONE && matches!(t.kind, KB_ITEM_FOOTPRINT | KB_ITEM_TRACK | KB_ITEM_VIA)).map(|(_, id)| *id).collect();
+        for &id in ids.iter().step_by((ids.len() / 300).max(1)) {
+            let mut n = doc.expression(doc.get(id).unwrap()).unwrap();
+            let nets = doc.nets_of(std::slice::from_ref(&n)).unwrap();
+            assert!(nets.iter().all(|(code, name)| table.get(code) == Some(name)), "{nets:?}");
+            let mut slow = n.clone();
+            name_nets(&mut n, &nets);
+            name_nets(&mut slow, &table);
+            assert_eq!(n, slow);
+            if let Some(codes) = doc.codes_of(std::slice::from_ref(&n)).unwrap() {
+                assert!(codes.iter().all(|(name, code)| numbers.get(name) == Some(code)), "{codes:?}");
+            }
+        }
+        // Everything of a group, or of what is generated, takes that along.
+        for g in groups.iter() {
+            let m = g.get("members").unwrap();
+            let Some(own) = (1..m.items().len()).map(|i| doc.stable.get(&uuid_words(&m.arg(i - 1))?).copied()).collect::<Option<Vec<u64>>>() else { continue };
+            if own.iter().any(|id| doc.get(*id).is_err()) { continue }
+            let out = sexpr::parse(&doc.copy_out(&own, [0.; 2]).unwrap()).unwrap();
+            assert!(out.items().iter().any(|n| identity(n).map(|u| u.arg(0)) == identity(g).map(|u| u.arg(0))));
+            doc.refresh().unwrap();
+        }
+        if round == 0 {
+            // Pasted, and a part of a group is moved.
+            let text = doc.copy_out(&ids[..1], [0.; 2]).unwrap();
+            made = doc.paste("", &text, [500., 0.], None).unwrap();
+        } else if round == 1 {
+            Session::undo(&mut doc, "").unwrap();
+            made.clear();
+        } else if let Some(id) = groups.iter().find_map(|g| doc.stable.get(&uuid_words(&g.get("members")?.arg(0))?).copied()).filter(|_| round == 2) {
+            Session::apply(&mut doc, "", &Edit::Move { ids: vec![id], delta: [0.5, 0.] }).unwrap();
+        }
+    }
+    assert!(made.is_empty());
 }

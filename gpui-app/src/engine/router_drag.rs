@@ -55,8 +55,9 @@ impl Doc {
     pub(super) fn in_stack(&self, via: Raw, micro: bool) -> R<bool> {
         let net = self.text_at(via.net_off, via.net_len)?;
         let on = self.via_layers(via)?;
-        for t in self.items.iter().filter(|t| t.kind == KB_ITEM_VIA && (t.at_x, t.at_y) == (via.at_x, via.at_y)) {
-            if (t.uuid_hi, t.uuid_lo) != (via.uuid_hi, via.uuid_lo) && self.text_at(t.net_off, t.net_len)? == net {
+        let board = self.looked_up()?;
+        for t in board.of_net(net).iter().map(|i| &self.items[*i as usize]).filter(|t| t.kind == KB_ITEM_VIA && (t.at_x, t.at_y) == (via.at_x, via.at_y)) {
+            if (t.uuid_hi, t.uuid_lo) != (via.uuid_hi, via.uuid_lo) {
                 // One that shares no copper with it stays where it is.
                 let its = self.via_layers(*t)?;
                 if on.is_empty() || its.is_empty() || on.iter().any(|l| its.contains(l)) {
@@ -116,7 +117,7 @@ impl Doc {
             if v["uuid"].as_str() == Some(held.seed()) {
                 out.to = xy(at.0, at.1);
             }
-            let size = self.expression(self.get(*id)?)?.get("size").and_then(|s| s.num(0)).unwrap_or(0.);
+            let size = self.parsed_once(self.get(*id)?)?.get("size").and_then(|s| s.num(0)).unwrap_or(0.);
             out.vias.push((xy(at.0, at.1), size));
         }
         out.clear = true;

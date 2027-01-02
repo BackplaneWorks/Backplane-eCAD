@@ -66,7 +66,7 @@ impl Doc {
         for _ in 0..STEPS {
             let mut first = None;
             for id in self.via_touches(net, pos, sizes, span)? {
-                let i = (!id.is_empty()).then(|| self.items.iter().position(|t| uuid_text(t.uuid_hi, t.uuid_lo) == id)).flatten();
+                let i = uuid_words(&id).and_then(|(hi, lo)| self.items.iter().position(|t| t.uuid_hi == hi && t.uuid_lo == lo));
                 if firm && i.is_some_and(|i| matches!(self.items[i].kind, KB_ITEM_TRACK | KB_ITEM_VIA)) {
                     continue;
                 }

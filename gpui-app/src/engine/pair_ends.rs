@@ -132,7 +132,7 @@ struct Spot {
 }
 
 /// The copper of one net as KiCad's router has it.
-struct Net {
+pub(super) struct Net {
     tracks: Vec<Track>,
     spots: Vec<Spot>,
     /// Which tracks end where, and which pads and vias are there.
@@ -299,7 +299,10 @@ enum Half {
 }
 
 impl Doc {
-    fn routed(&self, net: &str) -> R<Net> {
+    fn routed(&self, net: &str) -> R<std::sync::Arc<Net>> {
+        self.kept_net(net, || self.read_net(net))
+    }
+    fn read_net(&self, net: &str) -> R<Net> {
         let id = |name: &String| self.layers.iter().find(|l| l.copper && l.name == *name).map(|l| l.id);
         let mut tracks = vec![];
         for (_, t) in self.on_net(net, &[KB_ITEM_TRACK])? {
@@ -328,6 +331,21 @@ impl Doc {
         };
         Ok(half.and_then(|h| two_places(&own, &other, h, at)).map(|p| Places { at: p.at.map(|p| p.map(mm)), alike: p.alike }))
     }
+    /// How far a track, pad or via is from `at` in nanometres. Of a pad that is its box.
+    fn about_as_far(&self, t: Raw, at: XY) -> R<f64> {
+        let off = |p: XY| (at[0] - p[0]).hypot(at[1] - p[1]);
+        let far = match t.kind {
+            KB_ITEM_TRACK => self.ends_of(t)?.map(|r| {
+                let d = [r.b[0] - r.a[0], r.b[1] - r.a[1]];
+                let k = ((at[0] - r.a[0]) * d[0] + (at[1] - r.a[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-18);
+                let k = k.clamp(0., 1.);
+                off([r.a[0] + d[0] * k, r.a[1] + d[1] * k]) - r.width / 2.
+            }),
+            KB_ITEM_VIA => Some(off(xy(t.at_x, t.at_y)) - mm(t.x1 - t.x0) / 2.),
+            _ => Some(off([at[0].clamp(mm(t.x0), mm(t.x1)), at[1].clamp(mm(t.y0), mm(t.y1))])),
+        };
+        Ok(far.map_or(f64::MAX, |v| (v * 1e6).ceil().max(0.)))
+    }
     /// `ROUTER::QueryHoverItems` while a pair is drawn: what is right under the pointer, or else what is nearest, if copper of
     /// both halves of a pair is nearer than the gap. With `any`, where vias come, copper of other layers will do as well.
     #[allow(clippy::too_many_arguments)]
@@ -340,12 +358,15 @@ impl Doc {
         }
         let ids: Vec<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
         let (x, y) = (units(at[0])?, units(at[1])?);
+        // About how far off the nearest copper of a pair is, in nanometres.
+        let guess = std::cell::Cell::new(f64::MAX);
         let mut known: HashMap<String, Option<bool>> = HashMap::new();
+        let board = self.looked_up()?;
         // Whether copper of either half of any pair is within this many nanometres.
         let mut within = |far: i64| -> R<[Option<String>; 2]> {
-            let hits = read(64, |p, n, want| unsafe { api().kb_hit_test(self.h, x, y, far, ids.as_ptr(), ids.len(), p, n, want) })?;
+            let hits = self.hits_at([x, y], far, &ids)?;
             let mut out = [None, None];
-            for i in hits {
+            for &i in hits.iter() {
                 let t = self.items[i as usize];
                 if t.net_len == 0 || !matches!(t.kind, KB_ITEM_PAD | KB_ITEM_TRACK | KB_ITEM_VIA) {
                     continue;
@@ -354,13 +375,13 @@ impl Doc {
                 let sort = match known.get(net) {
                     Some(k) => *k,
                     None => {
-                        let there = |o: &str| self.items.iter().any(|i| i.net_len > 0 && self.text_at(i.net_off, i.net_len).is_ok_and(|n| n == o));
-                        let k = partner(net).filter(|(o, _)| there(o)).map(|p| p.1);
+                        let k = partner(net).filter(|(o, _)| !board.of_net(o).is_empty()).map(|p| p.1);
                         known.insert(net.to_owned(), k);
                         k
                     }
                 };
                 if let Some(positive) = sort {
+                    guess.set(guess.get().min(self.about_as_far(t, at)?));
                     let half: &mut Option<String> = &mut out[usize::from(!positive)];
                     // Of the pair in hand first.
                     if half.as_ref().is_none_or(|h| !nets.contains(h)) {
@@ -374,9 +395,16 @@ impl Doc {
         if high < 1 || within(high)?.iter().any(Option::is_none) {
             return Ok(None);
         }
+        // It is where a guess is right or nearly so: that saves most of the steps.
+        let mut next = (guess.get() as i64).clamp(1, high);
+        let mut step = 2;
         while high - low > 1 {
-            let half = (low + high) / 2;
-            if within(half)?.iter().any(Option::is_some) { high = half } else { low = half }
+            let half = if step > 0 { next.clamp(low + 1, high - 1) } else { (low + high) / 2 };
+            let found = within(half)?.iter().any(Option::is_some);
+            if found { high = half } else { low = half }
+            // Out from there in longer and longer steps, until it is passed.
+            next = if found { high - step } else { low + step };
+            step = if step == 0 || step > 1 << 20 { 0 } else { step * 8 };
         }
         // Of two as near it is the negative one.
         let [p, n] = within(high)?;

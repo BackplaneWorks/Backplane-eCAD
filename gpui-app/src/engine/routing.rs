@@ -270,14 +270,16 @@ impl Doc {
         let apart = reach.apart && net == Some("");
         let net = net.filter(|n| !n.is_empty());
         let (x, y) = (units(at[0])?, units(at[1])?);
-        for near in [0, units(reach.step)?] {
-            let hits = |on: &[i32]| read(16, |p, n, want| unsafe { api().kb_hit_test(self.h, x, y, near, on.as_ptr(), on.len(), p, n, want) });
+        let step = units(reach.step)?;
+        // Without a reach there is nothing more to see the second time.
+        for near in [0, step].into_iter().take(if step == 0 { 1 } else { 2 }) {
+            let hits = |on: &[i32]| self.hits_at([x, y], near, on);
             let high = hits(&above)?;
             // By rank and then by distance. Of two that are as near KiCad takes the one at the lower address in memory. Here a
             // straight track goes before an arc, which a pair cannot start from, and then it is the first.
             let mut best: Option<(usize, f64, Raw, Option<XY>)> = None;
             let mut on_arc = false;
-            for i in hits(&all)? {
+            for &i in hits(&all)?.iter() {
                 let t = self.items[i as usize];
                 if t.net_len == 0 && !bare || !matches!(t.kind, KB_ITEM_PAD | KB_ITEM_TRACK | KB_ITEM_VIA) {
                     continue;
@@ -330,7 +332,7 @@ impl Doc {
         if t.kind != KB_ITEM_TRACK {
             return Ok(None);
         }
-        let s = self.expression(t)?;
+        let s = self.parsed_once(t)?;
         let spot = |k: &str| s.get(k).and_then(|p| Some([p.num(0)?, p.num(1)?]));
         let (Some(a), Some(b)) = (spot("start"), spot("end")) else { return Ok(None) };
         let mid = if s.key() == "arc" { spot("mid") } else { None };
@@ -346,9 +348,9 @@ impl Doc {
             return Ok(out);
         }
         for (p, other) in [(run.a, run.b), (run.b, run.a)] {
-            let hits = read(16, |q, n, want| unsafe { api().kb_hit_test(self.h, units(p[0]).unwrap_or(0), units(p[1]).unwrap_or(0), 0, &t.layer, 1, q, n, want) })?;
+            let hits = self.hits_at([units(p[0]).unwrap_or(0), units(p[1]).unwrap_or(0)], 0, &[t.layer])?;
             let (mut wide, mut changes, mut held) = (run.width, false, false);
-            for i in hits {
+            for &i in hits.iter() {
                 let near = self.items[i as usize];
                 match near.kind {
                     KB_ITEM_PAD | KB_ITEM_VIA => held |= away(p, xy(near.at_x, near.at_y)) < 1e-6,
@@ -441,9 +443,7 @@ impl Doc {
         let mut rules = Rules { project: beside("kicad_pro"), dru: beside("kicad_dru"), clearance: 0.2, ..Rules::default() };
         let mut class = Value::Null;
         if !rules.project.is_empty() {
-            let set: Value = serde_json::from_str(&rules.project).unwrap_or_default();
-            rules.least_width = set.pointer("/board/design_settings/rules/min_track_width").and_then(Value::as_f64).and_then(|w| units(w).ok()).unwrap_or(0);
-            class = dispatch("pcb.query_netclass", &json!({ "project": path.with_extension("kicad_pro"), "net": net }))?;
+            (rules.least_width, class) = self.class_of(path.with_extension("kicad_pro"), &rules.project, net)?;
             rules.clearance = class["clearance_nm"].as_i64().filter(|&v| v > 0).map_or(rules.clearance, mm);
         }
         self.rules = rules;

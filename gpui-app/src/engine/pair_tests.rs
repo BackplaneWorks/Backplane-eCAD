@@ -621,3 +621,45 @@ fn shove_moves_both_vias_away_from_a_back_pad() {
         assert_eq!(doc.via_head(&own, &span, at).unwrap(), at);
     }
 }
+
+/// What `alone` leaves out because of one leg or a dot is not clear as a whole either.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn a_way_is_clear_if_every_leg_is() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    let mut doc = open_doc(&path).unwrap();
+    let pads: Vec<Raw> = doc.items.iter().filter(|t| t.kind == KB_ITEM_PAD && t.net_len > 0).copied().collect();
+    let nets = ["", ""].map(String::from);
+    let (mut whole, mut blocked) = (0, 0);
+    for t in pads.iter().step_by((pads.len() / 40).max(1)) {
+        let net = doc.text_at(t.net_off, t.net_len).unwrap().to_owned();
+        doc.load_rules(&path, &net).unwrap();
+        doc.follow_legs();
+        let Some(layer) = doc.layers.iter().find(|l| l.id == t.layer && l.copper).map(|l| l.name.clone()) else { continue };
+        let sizes = PairSizes { width: 0.15, gap: 0.15, via: 0.5, drill: 0.3 };
+        let before = Before::default();
+        let ask = Ask { nets: &nets, layer: &layer, sizes, span: None, before: &before, holes: [0.; 3] };
+        let (mask, pad) = (doc.mask(&layer).unwrap(), xy(t.at_x, t.at_y));
+        for side in [[pad[0] + 3., pad[1] + 1.1], [pad[0] - 1.3, pad[1] - 2.]].map(snapped) {
+            let dot = doc.legs(&[side, plus(side, [1., 0.], 1e-6)], sizes.width - 2e-6, mask).unwrap();
+            let dot = doc.clear(&net, &dot, sizes.drill).unwrap();
+            for run in ways_beside(pad, side, [1., 0.]) {
+                let all = doc.legs(&run, sizes.width, mask).unwrap();
+                let clear = doc.clear(&net, &all, sizes.drill).unwrap();
+                let mut legs = true;
+                for w in run.windows(2) {
+                    // Asked twice, the second time from memory.
+                    let one = doc.leg_clear(&ask, &net, w[0], w[1], mask).unwrap();
+                    assert_eq!(doc.leg_clear(&ask, &net, w[0], w[1], mask).unwrap(), one);
+                    legs &= one;
+                }
+                assert_eq!(clear, legs, "{net} {run:?}");
+                assert!(dot || !clear, "{net} {run:?}");
+                whole += 1;
+                blocked += usize::from(!clear);
+            }
+        }
+    }
+    println!("{whole} ways, {blocked} of them blocked");
+    assert!(blocked > 0 && blocked < whole);
+}

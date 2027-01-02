@@ -121,3 +121,58 @@ fn nets_and_pairs_are_made_longer() {
         assert!(doc.text().unwrap() == before);
     }
 }
+
+/// What is shown of a pattern is worked out on what is around it, and is what the board itself gives, also after an edit.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn what_is_shown_is_what_the_board_gives() {
+    let mut doc = open_doc(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let path = doc.file.clone();
+    let whole = sexpr::parse(&decode_snapshot(doc.render().unwrap()).unwrap()).unwrap();
+    for kind in [Kind::Single, Kind::Pair, Kind::Skew] {
+        let all = runs(&whole, kind != Kind::Single);
+        let (mut same, mut times) = (0, [vec![], vec![], vec![]]);
+        // Some from all lengths.
+        for (net, (_, [a, b], layer)) in all.iter().step_by((all.len() / 12).max(1)) {
+            let mut spec = TuneSpec { kind, ..TuneSpec::default() };
+            let began = Instant::now();
+            let start = Doc::tune_start(&mut doc, &path, *a, layer, 0.01, &spec).unwrap().unwrap();
+            times[0].push(began.elapsed().as_secs_f64() * 1e3);
+            let on = doc.stable.iter().find(|s| *s.1 == start.track).map(|s| *s.0).unwrap();
+            let at = xy(doc.get(start.track).unwrap().at_x, doc.get(start.track).unwrap().at_y);
+            assert_eq!((start.now, start.why.clone()), doc.tune_now(start.track, at, &spec).unwrap(), "{net}");
+            (spec.now_mut().target, spec.now_mut().over) = (start.now + 2.5, true);
+            for part in [0.3, 0.7, 1.] {
+                let to = [a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part];
+                let pattern = spec.pattern(tuning::DRAFT, start.from, to);
+                let began = Instant::now();
+                let small = Beside::find(doc.h, doc.rev, net, layer, room(&spec)).expect("kept since the start").lead(&start, on, &pattern).unwrap();
+                times[1].push(began.elapsed().as_secs_f64() * 1e3);
+                let began = Instant::now();
+                assert_eq!(small, doc.tune_lead(&start, &pattern).unwrap(), "{net}");
+                times[2].push(began.elapsed().as_secs_f64() * 1e3);
+                same += usize::from(small.bends > 0);
+            }
+        }
+        for (what, t) in ["hover", "shown", "on the board"].iter().zip(&mut times) {
+            t.sort_by(f64::total_cmp);
+            println!("{kind:?} {what}: ms {:.1} middle, {:.1} most", t.get(t.len() / 2).unwrap_or(&0.), t.last().unwrap_or(&0.));
+        }
+        println!("{kind:?}: {same} with meanders of {}", times[1].len());
+    }
+    // Another revision has other surroundings.
+    let id = doc.ids[doc.items.iter().position(|t| t.kind == KB_ITEM_VIA).unwrap()];
+    let rev = doc.rev;
+    Session::apply(&mut doc, "", &Edit::Move { ids: vec![id], delta: [1., 0.] }).unwrap();
+    assert!(doc.rev > rev && BESIDE.lock().unwrap().iter().all(|b| b.rev <= rev));
+}
+
+#[test]
+fn the_widest_clearance_is_of_classes_and_rules() {
+    assert_eq!(widest("", ""), 0.2);
+    let project = r#"{"net_settings":{"classes":[{"clearance":0.1},{"clearance":0.6,"track_width":3.0}]}}"#;
+    assert_eq!(widest(project, ""), 0.6);
+    assert_eq!(widest(project, "(rule hv (constraint clearance (min 1.5mm)))"), 1.5);
+    assert!((widest(project, "(rule hv (constraint clearance (min 100mil)))") - 2.54).abs() < 1e-9);
+    assert_eq!(widest("", "(min 80mm)"), WIDE);
+}

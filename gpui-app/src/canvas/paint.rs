@@ -150,6 +150,8 @@ pub(super) struct Batch {
     /// With these, what has one colour is kept apart by where it is: in `open`, and then with its cell in `cells`.
     tiles: Option<Tiles>,
     open: Vec<(u16, Path<Pixels>)>,
+    /// Where each cell is in `open`, counted from 1.
+    places: Vec<u16>,
     cells: Vec<u16>,
 }
 
@@ -179,6 +181,9 @@ impl Batch {
             self.fills.push(self.fill);
             self.owns.push(self.own);
             self.cells.push(cell);
+            if let Some(place) = self.places.get_mut(usize::from(cell)) {
+                *place = 0;
+            }
         }
     }
     /// Ends what was drawn so far unless something of this colour can go on with it.
@@ -199,10 +204,15 @@ impl Batch {
     fn slot(&mut self, around: impl FnOnce() -> Rect, start: impl FnOnce() -> Path<Pixels>) -> &mut Path<Pixels> {
         let Some(tiles) = &self.tiles else { return self.path.get_or_insert_with(start) };
         let cell = tiles.cell(around());
-        let i = self.open.iter().rposition(|o| o.0 == cell).unwrap_or_else(|| {
+        if self.places.is_empty() {
+            self.places.resize(usize::from(tiles::WIDE) + 1, 0);
+        }
+        let place = &mut self.places[usize::from(cell)];
+        if *place == 0 {
             self.open.push((cell, start()));
-            self.open.len() - 1
-        });
+            *place = self.open.len() as u16;
+        }
+        let i = usize::from(*place) - 1;
         &mut self.open[i].1
     }
     /// Adds triangles made elsewhere. Every path costs time in every frame, so those of one colour share theirs.
@@ -803,15 +813,20 @@ fn build_parallel_overlay_batch(
         // Split by polygon vertex budget / item count so large pours balance cleanly across cores.
         let mut chunks: Vec<&[(usize, bool, bool)]> = Vec::new();
         let mut order: Vec<(usize, usize)> = Vec::new();
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 16);
+        let work = |e: &(usize, bool, bool)| match &scene.items[e.0].shape {
+            Shape::Polygon(v, _) => v.len(),
+            // Every line of a letter has round ends.
+            Shape::Strokes(lines, ..) => lines.iter().map(|l| l.len() * 6).sum(),
+            _ => 4,
+        };
+        // Enough parts that no thread waits long for the others.
+        let part = (entries.iter().map(work).sum::<usize>() / (workers * 8)).clamp(8192, 32768);
         let mut start = 0usize;
         let mut points = 0usize;
-        for (idx, &(item_i, _, _)) in entries.iter().enumerate() {
-            if let Shape::Polygon(v, _) = &scene.items[item_i].shape {
-                points += v.len();
-            } else {
-                points += 4;
-            }
-            if points >= 8192 || idx + 1 == entries.len() {
+        for (idx, entry) in entries.iter().enumerate() {
+            points += work(entry);
+            if points >= part || idx + 1 == entries.len() {
                 order.push((points, chunks.len()));
                 chunks.push(&entries[start..=idx]);
                 start = idx + 1;
@@ -820,10 +835,7 @@ fn build_parallel_overlay_batch(
         }
         // One large pour can take as long as all the rest, so those come first.
         order.sort_unstable_by_key(|o| std::cmp::Reverse(o.0));
-        let workers = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .clamp(1, 16)
-            .min(chunks.len());
+        let workers = workers.min(chunks.len());
         if workers <= 1 {
             assemble([&build_slice(entries)], 1)
         } else {
@@ -2158,7 +2170,70 @@ fn fill(pts: &[XY], mut each: impl FnMut([lyon::math::Point; 3])) {
     }
 }
 
+/// The triangles of a pour about a point within it, in micrometres: a tenth of one is as near as Lyon tells points apart.
+struct Pour {
+    about: XY,
+    triangles: Vec<[[f32; 2]; 3]>,
+}
+/// From this many points on, the triangles of a pour are kept: they take longer to find than to draw, and the same are
+/// drawn with the board, when it is selected, and when its net is lit.
+const POUR: usize = 512;
+/// No more triangles than this are kept for all pours together, which is 96 MB.
+const POURED: usize = 4 << 20;
+/// By the place of the points in memory, which is not another's while there is a reference to them.
+type Pours = std::collections::HashMap<usize, (std::sync::Weak<[XY]>, Arc<Pour>)>;
+static POURS: std::sync::LazyLock<Mutex<Pours>> = std::sync::LazyLock::new(Mutex::default);
+
+fn pour(points: &Arc<[XY]>) -> Arc<Pour> {
+    let key = Arc::as_ptr(points) as *const XY as usize;
+    let kept = || POURS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, pour)) = kept().get(&key).filter(|p| p.0.strong_count() > 0) {
+        return pour.clone();
+    }
+    let made = Arc::new(pour_of(points));
+    let mut all = kept();
+    all.retain(|_, p| p.0.strong_count() > 0);
+    if all.values().map(|p| p.1.triangles.len()).sum::<usize>() + made.triangles.len() <= POURED {
+        all.insert(key, (Arc::downgrade(points), made.clone()));
+    }
+    made
+}
+fn pour_of(points: &[XY]) -> Pour {
+    use lyon::tessellation::{BuffersBuilder, FillOptions, FillTessellator, FillVertex, VertexBuffers};
+    let about = points[0];
+    let near = |p: XY| lyon::math::point(((p[0] - about[0]) * 1e3) as f32, ((p[1] - about[1]) * 1e3) as f32);
+    let mut path = lyon::path::Path::builder();
+    path.begin(near(points[0]));
+    for &p in &points[1..] {
+        path.line_to(near(p));
+    }
+    path.end(true);
+    // A pour over a large board has more corners than 16 bits can tell apart.
+    let mut all: VertexBuffers<[f32; 2], u32> = VertexBuffers::new();
+    let done = FillTessellator::new().tessellate_path(&path.build(), &FillOptions::default(), &mut BuffersBuilder::new(&mut all, |v: FillVertex| v.position().to_array()));
+    let triangles = match done {
+        Ok(()) => all.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]].map(|i| all.vertices[i as usize])).collect(),
+        Err(_) => vec![],
+    };
+    Pour { about, triangles }
+}
+
 impl Batch {
+    /// A pour whose triangles are known. Those that no view of this picture reaches go nowhere.
+    fn pour(&mut self, color: u32, pour: &Pour, t: Transform) {
+        self.go_on(color);
+        let [x, y] = t.project(pour.about);
+        let (sx, sy) = (if t.flipped { -t.scale } else { t.scale } * 1e-3, t.scale * 1e-3);
+        for corners in &pour.triangles {
+            let [a, b, c] = corners.map(|[u, v]| [x + f64::from(u) * sx, y + f64::from(v) * sy]);
+            let around = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1])];
+            if self.tiles.is_none_or(|tiles| tiles.keeps(around)) {
+                let [a, b, c] = [a, b, c].map(screen);
+                let st = point(0., 1.);
+                self.slot(|| around, || Path::new(a)).push_triangle((a, b, c), (st, st, st));
+            }
+        }
+    }
     /// Fills any contour, even-odd.
     pub(super) fn area(&mut self, color: u32, pts: &[XY]) {
         if pts.len() < 2 {
@@ -2938,6 +3013,9 @@ fn shapes<'a>(
                     batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), pen);
                 } else if item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0) {
                     match scene.zone_display {
+                        super::ZoneDisplayMode::Filled if v.len() > POUR && batch.capture.is_none() => {
+                            batch.pour(color, &pour(v), t);
+                        }
                         super::ZoneDisplayMode::Filled => {
                             let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
                             batch.area(color, &pts);
@@ -4873,4 +4951,41 @@ fn a_pour_goes_in_cells_triangle_by_triangle() {
     // Near by, what no view of it reaches is left out.
     let near = made(Tiles::over(&scene, t, [0., 0., 500., 1500.], usize::MAX));
     assert!(near.vertices() > 0 && near.vertices() * 3 < whole.vertices(), "{} of {}", near.vertices(), whole.vertices());
+}
+
+#[test]
+fn a_pour_is_taken_apart_once_and_covers_what_it_did() {
+    // A comb, which has a concave corner at every tooth, with more points than 16 bits can count.
+    let comb = |teeth: usize| -> Arc<[XY]> {
+        let side = (0..teeth).flat_map(|i| { let x = 20. + i as f64 * 0.01; [[x, 10.], [x + 0.005, 10.], [x + 0.005, 30.], [x + 0.01, 30.]] });
+        side.chain([[20. + teeth as f64 * 0.01, 50.], [20., 50.]]).collect()
+    };
+    let size = |p: &Pour| p.triangles.iter().map(|[a, b, c]| f64::from((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2e6).sum::<f64>();
+    for teeth in [200, 20_000] {
+        let points = comb(teeth);
+        let first = pour(&points);
+        let want = teeth as f64 * (0.01 * 20. + 0.005 * 20.);
+        assert!((size(&first) / want - 1.).abs() < 1e-3, "{} of {want} mm2", size(&first));
+        assert!(Arc::ptr_eq(&first, &pour(&points)));
+        // Other points are another pour, though they look the same.
+        assert!(!Arc::ptr_eq(&first, &pour(&comb(teeth))));
+    }
+    // It lies where what is taken apart on the screen does.
+    let points = comb(200);
+    for flipped in [false, true] {
+        let t = Transform { offset: [if flipped { 900. } else { -100. }, -50.], scale: 20., flipped };
+        let clip = [0., 0., 1000., 1000.];
+        let tiles = Tiles::over(&Scene::new(vec![]), t, clip, 1_000_000);
+        let around = |batch: &mut Batch| -> Rect {
+            batch.flush();
+            let all = batch.paths.iter().map(|(p, _)| p.bounds()).reduce(|a, b| a.union(&b)).unwrap();
+            [all.left(), all.top(), all.right(), all.bottom()].map(f64::from)
+        };
+        let Some(tiles) = tiles else { continue };
+        let (mut kept, mut drawn) = (Batch::tiled(Some(tiles)), Batch::tiled(Some(tiles)));
+        kept.pour(0xffe26aff, &pour(&points), t);
+        drawn.area(0xffe26aff, &points.iter().map(|&p| t.project(p)).collect::<Vec<_>>());
+        let (a, b) = (around(&mut kept), around(&mut drawn));
+        assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1), "{a:?} {b:?}");
+    }
 }

@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 pub(crate) mod append_board;
 #[path = "import_sheet.rs"]
 pub(crate) mod import_sheet;
+#[path = "excerpt.rs"]
+pub(super) mod excerpt;
 
 /// What a clipboard holds.
 #[derive(Debug, Default)]
@@ -170,6 +172,15 @@ fn number_nets(item: &mut Sexpr, codes: &HashMap<String, u32>) -> R<()> {
     Ok(())
 }
 
+/// A pasted zone of an older board, which has its net by number and by name.
+fn number_zone(zone: &mut Sexpr, codes: &HashMap<String, u32>) {
+    let name = zone.get("net").filter(|n| n.num(0).is_none()).map(|n| n.arg(0)).unwrap_or_default();
+    let Some(code) = codes.get(&name).filter(|_| !name.is_empty()) else { return };
+    zone.items_mut().retain(|c| !matches!(c.key(), "net" | "net_name"));
+    zone.items_mut().insert(1, list("net", [atom(&code.to_string())]));
+    zone.items_mut().insert(2, list("net_name", [quote(&name)]));
+}
+
 /// A footprint's place as KiCad 10.99 writes it, or as KiCad 10 does. Beside it only the outlines of its zones and its points differ.
 pub(super) fn placed_as(n: &mut Sexpr, newer: bool) -> R<()> {
     let Some(i) = n.items().iter().position(|c| matches!(c.key(), "at" | "transform")) else {
@@ -202,7 +213,10 @@ pub(super) fn placed_as(n: &mut Sexpr, newer: bool) -> R<()> {
 /// The part of the schematic that a footprint belongs to, in one spelling: as KiCad reads a path, without empty steps,
 /// with ids in either case and those of old files short.
 fn link_of(footprint: &Sexpr) -> Option<String> {
-    let path = footprint.get("path")?.arg(0).to_ascii_lowercase();
+    link_at(&footprint.get("path")?.arg(0))
+}
+fn link_at(path: &str) -> Option<String> {
+    let path = path.to_ascii_lowercase();
     let short = |step: &str| step.len() <= 8 && step.bytes().all(|b| b.is_ascii_hexdigit());
     let steps: Vec<String> = path.split('/').filter(|s| !s.is_empty())
         .map(|s| if short(s) { format!("00000000-0000-0000-0000-{s:0>12}") } else { s.to_owned() }).collect();
@@ -701,26 +715,24 @@ pub(super) fn renamed(def: &Sexpr, name: &str) -> Sexpr {
 /// Include descendants of selected groups and the metadata of every completely
 /// selected group or tuning pattern. A partial selection never pulls in an unselected sibling.
 /// The vias of a stitching area are chosen one by one, so all of them are still not the area.
-fn include_groups(board: &Sexpr, items: &mut Vec<Sexpr>) -> R<()> {
+fn include_groups(groups: &[Sexpr], items: &mut Vec<Sexpr>, find: impl Fn(&str) -> R<Option<Sexpr>>) -> R<()> {
     let uuid = |n: &Sexpr| identity(n).map(|u| u.arg(0));
-    let groups: Vec<_> = board.all("group").chain(board.all("generated")).filter_map(|g| {
+    let groups: Vec<_> = groups.iter().filter_map(|g| {
         let members = g.get("members")?;
         let names: Vec<_> = (1..members.items().len()).map(|i| members.arg(i-1)).collect();
         Some((uuid(g)?, g, names))
     }).collect();
     if groups.is_empty() { return Ok(()); }
     let mut selected: HashSet<_> = items.iter().filter_map(uuid).collect();
-    let mut lookup = None;
     loop {
         let before = selected.len();
         for (id, group, members) in &groups {
             if selected.contains(id) {
                 for name in members {
                     if selected.insert(name.clone()) {
-                        let nodes = lookup.get_or_insert_with(|| board.items().iter()
-                            .filter_map(|n| Some((uuid(n)?, n))).collect::<HashMap<_, _>>());
-                        let node = nodes.get(name).ok_or_else(|| format!("Missing group member {name}"))?;
-                        items.push((*node).clone());
+                        // Most are groups themselves or were asked for by name.
+                        let node = groups.iter().find(|g| g.0 == *name).map(|g| g.1.clone());
+                        items.push(node.map_or_else(|| find(name), |n| Ok(Some(n)))?.ok_or_else(|| format!("Missing group member {name}"))?);
                     }
                 }
             } else if !members.is_empty() && !stitching::is(group) && members.iter().all(|m| selected.contains(m)) {
@@ -730,6 +742,51 @@ fn include_groups(board: &Sexpr, items: &mut Vec<Sexpr>) -> R<()> {
         }
         if before == selected.len() { return Ok(()); }
     }
+}
+
+/// The groups and all that is generated on a board at one revision, groups first, in the order of the file.
+struct Grouped {
+    of: std::sync::Weak<Open>,
+    rev: u64,
+    groups: std::sync::Arc<Vec<Sexpr>>,
+}
+static GROUPED: std::sync::Mutex<Vec<Grouped>> = std::sync::Mutex::new(vec![]);
+
+/// The groups and generated items at the top of a board's text.
+fn groups_in(text: &str) -> R<Vec<Sexpr>> {
+    let mut out = [vec![], vec![]];
+    let found = |key: &str| text.match_indices(key).filter(|(i, k)| text.as_bytes().get(i + k.len()).is_some_and(|c| c.is_ascii_whitespace() || *c == b'(')).map(|(i, _)| i).collect::<Vec<_>>();
+    let at = [found("(group"), found("(generated")];
+    if at.iter().all(Vec::is_empty) {
+        return Ok(vec![]);
+    }
+    // The items of a board stand one step in, and what is in them further. Without lines like that all of it is read.
+    let before = |i: usize| text[..i].rfind('\n').map(|n| &text[n + 1..i]);
+    let step = text.find("(layers").and_then(before).filter(|s| matches!(*s, "\t" | "  "));
+    for (kind, i) in at.iter().enumerate().flat_map(|(k, all)| all.iter().map(move |i| (k, *i))) {
+        let blank = before(i).filter(|s| !s.is_empty() && s.bytes().all(|b| b == b'\t') | s.bytes().all(|b| b == b' '));
+        let (Some(_), Some(blank)) = (step, blank) else {
+            let whole = sexpr::parse(text).map_err(|e| e.to_string())?;
+            return Ok(whole.all("group").chain(whole.all("generated")).cloned().collect());
+        };
+        if !matches!(blank, "\t" | "  ") {
+            continue;
+        }
+        let (mut depth, mut quoted, mut escaped) = (0, false, false);
+        let end = text[i..].bytes().position(|c| {
+            match c {
+                _ if escaped => { escaped = false; return false }
+                b'\\' if quoted => escaped = true,
+                b'"' => quoted = !quoted,
+                b'(' if !quoted => depth += 1,
+                b')' if !quoted => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        }).ok_or("The board ends within a group")?;
+        out[kind].push(sexpr::parse(&text[i..=i + end]).map_err(|e| e.to_string())?);
+    }
+    Ok(out.into_iter().flatten().collect())
 }
 
 impl crate::engine::Document {
@@ -824,10 +881,11 @@ impl Doc {
                 clip.definitions.extend(definition.map(|d| d.0));
             }
         }
-        let whole = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
         if board {
-            (clip.version, clip.layers) = (whole.get("version").cloned(), whole.get("layers").cloned());
+            let [version, layers] = self.board_head()?;
+            (clip.version, clip.layers) = (Some(version), Some(layers));
         } else if clip.definitions.is_empty() {
+            let whole = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
             let used: HashSet<String> = clip.items.iter().filter_map(name_of).collect();
             clip.definitions = whole.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).filter(|d| used.contains(&d.arg(0))).cloned().collect();
         }
@@ -932,6 +990,170 @@ impl Doc {
         Ok(lines.join("\n"))
     }
 
+    /// The version and the layers of a board, as its text has them.
+    fn board_head(&mut self) -> R<[Sexpr; 2]> {
+        let layers = match self.section("layers") {
+            Ok(layers) => layers,
+            Err(_) => {
+                let whole = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+                whole.get("layers").cloned().ok_or("The board has no layers")?
+            }
+        };
+        Ok([list("version", [atom(&self.file_version()?.to_string())]), layers])
+    }
+    /// The groups and generated items of the board, groups first. Blood lists only some of them, so the text of the
+    /// board is gone through, and again once one of them or something in one was changed.
+    fn board_groups(&mut self) -> R<std::sync::Arc<Vec<Sexpr>>> {
+        let whose = self.whose();
+        let last = whose.as_ref().and_then(|own| {
+            let mut all = GROUPED.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|g| g.of.strong_count() > 0);
+            all.iter().find(|g| g.of.ptr_eq(own)).map(|g| (g.rev, g.groups.clone()))
+        });
+        let groups = match last {
+            Some((rev, groups)) if rev == self.rev || self.left_groups(rev, &groups) => groups,
+            _ => std::sync::Arc::new(groups_in(&decode_snapshot(self.render()?)?)?),
+        };
+        if let Some(of) = whose {
+            let mut all = GROUPED.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|g| !g.of.ptr_eq(&of));
+            if all.len() > 1 {
+                all.remove(0);
+            }
+            all.push(Grouped { of, rev: self.rev, groups: groups.clone() });
+        }
+        Ok(groups)
+    }
+    /// Whether nothing since `rev` has to do with these groups, or may have made another.
+    fn left_groups(&mut self, rev: u64, groups: &[Sexpr]) -> bool {
+        let Ok(log) = self.changes(rev, 4096) else { return false };
+        let Some(all) = log["changes"].as_array() else { return false };
+        // One after the other, with none left out.
+        let steps = all.iter().map(|c| c["revision"].as_u64());
+        if rev > self.rev || !steps.eq((rev + 1..=self.rev).map(Some)) {
+            return false;
+        }
+        let members = groups.iter().filter_map(|g| g.get("members")).flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1)));
+        let own: HashSet<(u64, u64)> = groups.iter().filter_map(|g| Some(identity(g)?.arg(0))).chain(members).filter_map(|u| uuid_words(&u)).collect();
+        // What was made and is gone again does not count.
+        let mut made = HashSet::new();
+        for c in all {
+            for (kind, there) in [("created", true), ("modified", true), ("deleted", false)] {
+                for u in c[kind].as_array().into_iter().flatten() {
+                    let Some(key) = u.as_str().and_then(uuid_words) else { return false };
+                    if own.contains(&key) {
+                        return false;
+                    }
+                    if there { made.insert(key); } else { made.remove(&key); }
+                }
+            }
+        }
+        made.iter().all(|k| {
+            let t = self.stable.get(k).and_then(|id| self.index.get(id)).and_then(|i| self.items.get(*i));
+            t.is_some_and(|t| t.kind != 0 && !matches!(t.kind, KB_ITEM_GROUP | KB_ITEM_STITCHING))
+        })
+    }
+    /// The names of the nets that these items have by number, as on older boards.
+    fn nets_of(&mut self, items: &[Sexpr]) -> R<HashMap<String, String>> {
+        fn bare(n: &Sexpr, out: &mut Vec<String>) {
+            for c in n.items() {
+                match c {
+                    Sexpr::List(_) if c.key() == "net" => if c.items().len() == 2 && matches!(&c.items()[1], Sexpr::Atom(a) if !a.starts_with('"')) { out.push(c.arg(0)) },
+                    Sexpr::List(_) => bare(c, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut nets: HashMap<String, String> = HashMap::new();
+        for n in items {
+            let mut codes = vec![];
+            bare(n, &mut codes);
+            codes.sort();
+            codes.dedup();
+            if codes.is_empty() {
+                continue;
+            }
+            // An item with one net has its name in the list. Only the board's table tells any others.
+            let named = (|| {
+                let t = self.items.get(*self.index.get(self.stable.get(&uuid_words(&identity(n)?.arg(0))?)?)?)?;
+                let name = self.text_at(t.net_off, t.net_len).ok()?.to_owned();
+                let fits = codes.len() == 1 && !matches!(t.kind, KB_ITEM_FOOTPRINT) && (codes[0] == "0") == name.is_empty();
+                (fits && nets.get(&codes[0]).is_none_or(|n| *n == name)).then_some(name)
+            })();
+            let Some(name) = named else {
+                let whole = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+                return Ok(whole.all("net").map(|n| (n.arg(0), n.arg(1))).collect());
+            };
+            nets.insert(codes.remove(0), name);
+        }
+        Ok(nets)
+    }
+    /// The numbers that an older board has for the nets of these items, from what is on them. `None` when that does not tell.
+    fn codes_of(&self, items: &[Sexpr]) -> R<Option<HashMap<String, u32>>> {
+        fn names(n: &Sexpr, out: &mut HashSet<String>) {
+            for c in n.items().iter().filter(|c| matches!(c, Sexpr::List(_))) {
+                if c.key() == "net" { out.insert(c.arg(0)); } else { names(c, out) }
+            }
+        }
+        let mut wanted = HashSet::new();
+        items.iter().filter(|n| n.key() != "zone").for_each(|n| names(n, &mut wanted));
+        if wanted.contains("") {
+            return Ok(None);
+        }
+        items.iter().filter(|n| n.key() == "zone").for_each(|n| names(n, &mut wanted));
+        wanted.remove("");
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        let mut codes = HashMap::new();
+        for pads in [false, true] {
+            for t in self.items.iter().filter(|t| t.net_len > 0 && if pads { t.kind == KB_ITEM_PAD } else { matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA) }) {
+                if wanted.is_empty() {
+                    break;
+                }
+                let name = self.text_at(t.net_off, t.net_len)?;
+                if !wanted.contains(name) {
+                    continue;
+                }
+                let found: Vec<(String, u32)> = if pads {
+                    let Some(owner) = self.items.get(t.parent as usize) else { continue };
+                    excerpt::net_codes(&self.source(*owner)?).into_iter().filter_map(|(code, name)| Some((name?, code))).collect()
+                } else {
+                    excerpt::net_codes(&self.source(*t)?).into_iter().map(|(code, _)| (name.to_owned(), code)).collect()
+                };
+                for (name, code) in found {
+                    if wanted.remove(&name) {
+                        codes.insert(name, code);
+                    }
+                }
+            }
+        }
+        codes.insert(String::new(), 0);
+        Ok(wanted.is_empty().then_some(codes))
+    }
+    /// Which of these links to the schematic a footprint of the board has. `first` are likely ones.
+    fn taken_links(&self, mut wanted: HashSet<String>, first: &[(u64, u64)]) -> R<HashSet<String>> {
+        let mut taken = HashSet::new();
+        let likely = first.iter().filter_map(|k| self.items.get(*self.index.get(self.stable.get(k)?)?));
+        for t in likely.chain(&self.items).filter(|t| t.kind == KB_ITEM_FOOTPRINT) {
+            if wanted.is_empty() {
+                break;
+            }
+            let text = self.source(*t)?;
+            // Nearly always the one path in it is plain to see, and not all of the footprint has to be taken apart.
+            let mut paths = text.match_indices("(path").map(|(i, k)| &text[i + k.len()..]);
+            let link = match (paths.next(), paths.next()) {
+                (None, _) => None,
+                (Some(rest), None) if let Some((path, _)) = rest.strip_prefix(" \"").and_then(|r| r.split_once('"')).filter(|p| !p.0.contains('\\')) => link_at(path),
+                _ => link_of(&sexpr::parse(&text).map_err(|e| format!("Item parse: {e:?}"))?),
+            };
+            if let Some(link) = link && wanted.remove(&link) {
+                taken.insert(link);
+            }
+        }
+        Ok(taken)
+    }
+
     pub(super) fn copy_out(&mut self, ids: &[u64], from: XY) -> R<String> {
         if ids.is_empty() {
             return Err("No items selected".into());
@@ -977,12 +1199,11 @@ impl Doc {
             items.push(n);
         }
         let used: HashSet<String> = items.iter().filter_map(name_of).collect();
-        // Without symbols there is nothing on the sheet to look up.
-        let whole = if self.kind != KB_DOC_BOARD && used.is_empty() { list("kicad_sch", []) } else {
-            sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?
-        };
         if self.kind == KB_DOC_BOARD {
-            include_groups(&whole, &mut items)?;
+            include_groups(&self.board_groups()?, &mut items, |name| match uuid_words(name) {
+                Some((uuid_hi, uuid_lo)) => Ok(self.expression(Raw { uuid_hi, uuid_lo, ..Raw::default() }).ok()),
+                None => Err(format!("Missing group member {name}")),
+            })?;
             // Older Blood scenes omit non-drawing group owners. Index only
             // copied groups, until the next refresh, so Cut can delete by UUID.
             for group in items.iter_mut().filter(|n| matches!(n.key(), "group" | "generated")) {
@@ -993,14 +1214,17 @@ impl Doc {
             for n in &mut items {
                 board_edits::shift(n, [-from[0], -from[1]]);
             }
-            let nets = whole.all("net").map(|n| (n.arg(0), n.arg(1))).collect();
+            let nets = self.nets_of(&items)?;
             items.iter_mut().for_each(|n| name_nets(n, &nets));
-            let head = ["version", "layers"].map(|k| whole.get(k).cloned().ok_or(format!("The board has no {k}")));
-            let [version, layers] = head;
-            let mut n = vec![version?, list("generator", [quote("kicad-blood")]), layers?];
+            let [version, layers] = self.board_head()?;
+            let mut n = vec![version, list("generator", [quote("kicad-blood")]), layers];
             n.extend(items);
             return Ok(list("kicad_pcb", n).to_file());
         }
+        // Without symbols there is nothing on the sheet to look up.
+        let whole = if used.is_empty() { list("kicad_sch", []) } else {
+            sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?
+        };
         let own = whole.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).filter(|d| used.contains(&d.arg(0)));
         let mut out = list("lib_symbols", own.cloned()).to_file();
         items.iter().for_each(|n| out.push_str(&n.to_file()));
@@ -1252,7 +1476,9 @@ impl Doc {
             convert_clip_items_for_version(&mut clip.items, clip_from, version);
             let grown = self.grown_for(&clip)?;
             let layers = clip.layers.as_ref().filter(|_| clip.appended);
-            self.fit_board(&mut clip.items, layers, !clip.appended)?;
+            // What was copied here is often still here, and tells at once that its link is taken.
+            let before: Vec<_> = renewed.keys().filter_map(|k| uuid_words(k)).collect();
+            self.fit_board(&mut clip.items, layers, !clip.appended, &before)?;
             for n in grown {
                 keys.push(sections::section_id(n.key())?);
                 batch.put.push(n);
@@ -1300,7 +1526,7 @@ impl Doc {
         let mut out = Vec::new();
         for (t, &id) in self.items.iter().zip(&self.ids) {
             if t.kind == KB_ITEM_ZONE && t.parent == KB_NONE && (t.uuid_hi | t.uuid_lo) != 0 {
-                let n = self.expression(*t)?;
+                let n = sexpr::parse(&figures::without_fills(&self.source(*t)?)).map_err(|e| format!("Item parse: {e:?}"))?;
                 let name = n.get("name").map(|nm| nm.arg(0)).unwrap_or_default();
                 out.push((id, name));
             }
@@ -1322,7 +1548,8 @@ impl Doc {
     /// `coming` are the layers that this paste brings.
     /// `unique_zone_names` is true for normal board paste (`isNew` in KiCad's
     /// `placeBoardItems`, `pcb_control.cpp:1978,2068`) and false for Append Board / design blocks.
-    fn fit_board(&mut self, items: &mut [Sexpr], coming: Option<&Sexpr>, unique_zone_names: bool) -> R<()> {
+    /// `before` are the UUIDs that the items had.
+    fn fit_board(&mut self, items: &mut [Sexpr], coming: Option<&Sexpr>, unique_zone_names: bool, before: &[(u64, u64)]) -> R<()> {
         for n in items.iter().filter(|n| n.key() != "footprint") {
             for layer in n.all("layer").map(|l| l.arg(0)).chain(n.all("layers").flat_map(|l| (0..l.items().len() - 1).map(|i| l.arg(i)))) {
                 if !layer.contains(['*', '&']) && !coming.is_some_and(|c| c.items().iter().skip(1).any(|l| l.arg(0) == layer)) {
@@ -1334,7 +1561,12 @@ impl Doc {
             // A board with only pads can still use a numbered net table.
             let legacy = self.named_nets().is_err() || !self.items.iter().any(|t|
                 t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE));
-            if legacy {
+            let known = if legacy { self.codes_of(items)? } else { None };
+            if let Some(codes) = known {
+                for item in items.iter_mut() {
+                    if item.key() == "zone" { number_zone(item, &codes) } else { number_nets(item, &codes)? }
+                }
+            } else if legacy {
                 let board = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
                 let codes: HashMap<_, _> = board.all("net").filter_map(|n| Some((n.arg(1), n.arg(0).parse::<u32>().ok()?))).collect();
                 if !codes.is_empty() {
@@ -1343,15 +1575,17 @@ impl Doc {
                 }
             }
         }
+        let named_zone = |n: &Sexpr| n.key() == "zone" && n.get("net").is_some_and(|net| net.num(0).is_none() && !net.arg(0).is_empty());
+        if self.file_version()? < fill::NAMED_NETS_SINCE && items.iter().any(named_zone) && let Some(codes) = self.codes_of(items)? {
+            items.iter_mut().filter(|n| n.key() == "zone").for_each(|n| number_zone(n, &codes));
+        }
         // One part of the schematic is one footprint: the link goes along only where it is free.
-        let place = |n: &Sexpr| n.get("transform").is_some();
         let (mut linked, mut moved) = (HashSet::new(), None);
         if items.iter().any(|n| n.key() == "footprint") {
-            for t in self.items.clone().into_iter().filter(|t| t.kind == KB_ITEM_FOOTPRINT) {
-                let n = self.expression(t)?;
-                moved = moved.or(Some(place(&n)));
-                linked.extend(link_of(&n));
+            if let Some(t) = self.items.iter().find(|t| t.kind == KB_ITEM_FOOTPRINT) {
+                moved = Some(self.expression(*t)?.get("transform").is_some());
             }
+            linked = self.taken_links(items.iter().filter(|n| n.key() == "footprint").filter_map(link_of).collect(), before)?;
         }
         // A board without any goes by its version.
         const TRANSFORMED_SINCE: i64 = 20260616;
@@ -1367,7 +1601,8 @@ impl Doc {
                 n.items_mut().retain(|c| !matches!(c.key(), "path" | "sheetname" | "sheetfile"));
             }
         }
-        if unique_zone_names && items.iter().any(|n| n.key() == "zone") {
+        let named = |n: &Sexpr| n.key() == "zone" && n.get("name").is_some_and(|name| !name.arg(0).is_empty());
+        if unique_zone_names && items.iter().any(named) {
             let mut used_zones = self.board_zone_names()?;
             for n in items.iter_mut() {
                 deduplicate_zone_name(n, &mut used_zones);

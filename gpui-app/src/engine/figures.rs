@@ -79,8 +79,19 @@ impl ZoneLines {
     }
 }
 
+/// Blood gives a zone by its UUID, and some tools write boards where all zones have the nil one. Such a zone is
+/// left out, so that the rest can still be had.
+fn told(line: R<Option<ZoneLine>>) -> R<Option<ZoneLine>> {
+    match line {
+        Err(e) if e.ends_with(NOT_FOUND) => Ok(None),
+        line => line,
+    }
+}
+/// As `blood::status` has it.
+const NOT_FOUND: &str = "item or history entry not found";
+
 /// A zone without the points of its copper, which are nearly all of it. That it has some can still be told.
-fn without_fills(source: &str) -> String {
+pub(super) fn without_fills(source: &str) -> String {
     const FILL: &str = "(filled_polygon";
     let (mut out, mut kept) = (String::new(), 0);
     let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
@@ -391,8 +402,8 @@ impl Doc {
             if self.kind != KB_DOC_BOARD || t.kind != KB_ITEM_ZONE || t.parent != KB_NONE {
                 continue;
             }
-            let line = known.line(self.rev, (t.uuid_hi, t.uuid_lo), || self.zone_line(*t, id))?;
-            if let Some(line) = line && !out.iter().any(|z| z.id == id) {
+            let line = known.line(self.rev, (t.uuid_hi, t.uuid_lo), || self.zone_line(*t, id));
+            if let Some(line) = told(line)? && !out.iter().any(|z| z.id == id) {
                 out.push(line);
             }
         }
@@ -482,6 +493,34 @@ mod tests {
         for plain in ["(zone)", "(zone (polygon (pts (xy 1 2))))", ""] {
             assert_eq!(without_fills(plain), plain);
         }
+    }
+
+    #[test]
+    fn a_zone_that_cannot_be_asked_for_is_left_out() {
+        let zone = ZoneLine { id: 1, priority: 0, layers: vec![], outline: vec![], rule: false, filled: true };
+        let gone = status("read", kicad_blood_sys::KB_E_NOT_FOUND).unwrap_err();
+        assert!(matches!(told(Err(gone)), Ok(None)));
+        assert!(matches!(told(Ok(Some(zone))), Ok(Some(z)) if z.id == 1));
+        // Anything else that is wrong is still said.
+        for other in [kicad_blood_sys::KB_E_BUSY, kicad_blood_sys::KB_E_PARSE] {
+            assert!(told(Err(status("read", other).unwrap_err())).is_err());
+        }
+    }
+    /// A board whose zones all have the nil UUID, beside one that has its own.
+    #[test]
+    #[ignore = "requires the real Blood library"]
+    fn zones_with_the_nil_uuid_do_not_hide_the_others() {
+        let path = std::env::temp_dir().join(format!("nil-zones-{}.kicad_pcb", std::process::id()));
+        let zone = |id: &str, x: f64| format!(r#"(zone (net "GND") (net_name "GND") (layer "F.Cu") (uuid "{id}") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))
+            (polygon (pts (xy {x} 0) (xy {} 0) (xy {x} 9))))"#, x + 9.);
+        let nil = "00000000-0000-0000-0000-000000000000";
+        std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4")
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup) {} {} {})"#,
+            zone(nil, 0.), zone("11111111-0000-4000-8000-000000000001", 20.), zone(nil, 40.))).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let zones = doc.zones().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(zones.iter().any(|z| z.outline[0][0] == [20., 0.]), "{zones:?}");
     }
 
     #[test]
