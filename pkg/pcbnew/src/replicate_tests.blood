@@ -449,3 +449,36 @@ test "rule areas that the board's format does not have are refused before anythi
     for version in ["20241229", "20260206", "20261017"] { assert repeat_answer(version, SHEET, true, false).contains("format $version, which cannot hold links between rule areas") }
     assert repeat_answer("20261018", SHEET, true, false) == "" && repeat_answer("20261031", GROUP, true, true) == ""
 }
+
+/// A footprint as KiCad 7 writes it: its reference and value are texts, with `hide` and `unlocked` as plain words.
+priv fn seven_part(n: u64, x: str, reference: str, value: str, user: str) -> str {
+    let font = "(effects (font (size 1 1) (thickness 0.15)))"
+    let end = "000000-0000-4000-8000-00000000000$n)"
+    "(footprint \"R:R\" (layer \"F.Cu\") (tstamp 50$end (at $x 10) (attr smd) (fp_text reference \"R$n\" $reference $font (tstamp 51$end) (fp_text value \"R$n\" $value $font (tstamp 52$end) (fp_text user \"note\" $user $font (tstamp 53$end) (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (tstamp 54$end))"
+}
+
+test "a layout repeated in the format of KiCad 7 has every text's place first and its hidden and unlocked words" {
+    let from = seven_part(1, "10", "(at 1 -2 90 unlocked) (layer \"F.SilkS\")", "(at 0 3) (layer \"F.Fab\") hide", "(at 0 4) (layer \"F.Fab\")")
+    let to = seven_part(2, "40", "(at 0 0) (layer \"F.SilkS\") hide", "(at 0 0) (layer \"F.Fab\")", "(at 0 0) (layer \"F.Fab\") hide")
+    let board = "(kicad_pcb (version 20221018) (generator pcbnew) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (37 \"F.SilkS\" user) (49 \"F.Fab\" user)) $from $to (group \"G1\" (id 60000000-0000-4000-8000-000000000001) (members 50000000-0000-4000-8000-000000000001)) (group \"G2\" (id 60000000-0000-4000-8000-000000000002) (members 50000000-0000-4000-8000-000000000002)))"
+    let r = replicate(Request { board, source: "G1", source_kind: GROUP, targets: [Target { name: "G2", kind: GROUP }], anchor_reference: "R1", seed: "t" })?
+    assert r.all_succeeded
+    let seen: u64 = 0
+    for fp in kicad_sexpr.tree(r.board)?.items() {
+        if fp.head() != "footprint" || fp.value("tstamp", 0) != "50000000-0000-4000-8000-000000000002" { continue }
+        for t in fp.items() {
+            if t.head() != "fp_text" { continue }
+            seen += 1
+            let words = t.items()
+            assert words[3].head() == "at" && t.find("tstamp") is .Some(_)
+            let hidden = false
+            for w in words { if w is .Atom(_) && w.raw() == "hide" { hidden = true } }
+            let kind = t.arg(0)
+            assert hidden == (kind == "value")
+            if kind == "reference" { assert t.arg(1) == "R2" && words[3].arg(0) == "1" && words[3].arg(1) == "-2" && words[3].arg(2) == "90" && words[3].arg(3) == "unlocked" }
+            if kind == "value" { assert t.arg(1) == "R2" && words[3].arg(1) == "3" }
+            if kind == "user" { assert words[3].arg(1) == "4" }
+        }
+    }
+    assert seen == 3
+}

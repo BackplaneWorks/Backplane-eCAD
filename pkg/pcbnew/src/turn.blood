@@ -364,14 +364,21 @@ priv fn is_text(t: kicad_sexpr.Tree) -> bool {
     h == "fp_text" || (h == "property" && t.find("at") is .Some(_))
 }
 
-/// Text `to` standing and drawn like `from`, turned with the footprint. Its words and identity stay.
+/// Text `to` standing and drawn like `from`, turned with the footprint. Its words and identity stay. The place comes right after
+/// the words: KiCad 7 reads it nowhere else. That version has `hide` and `unlocked` as plain words, the second one in the place.
 priv fn like_text(from: kicad_sexpr.Tree, to: kicad_sexpr.Tree, deg: f64) -> kicad_sexpr.Tree {
-    let keep = ["at", "layer", "hide", "unlocked", "effects", "render_cache"]
-    let out = to.without(keep)
     let a = from.find("at") ?? at(pcbnew.geom.pt(0, 0), 0.0)
-    out = set(out, at(at_of(a), wrap(number(a.arg(2)) + deg)))
-    for name in ["unlocked", "layer", "hide", "effects"] { if from.find(name) is .Some(x) { out = set(out, move x) } }
-    out
+    let place = at(at_of(a), wrap(number(a.arg(2)) + deg)).items()
+    for w in a.items() { if w is .Atom(_) && w.raw() == "unlocked" { place.push(w.clone()) } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in to.items() { if x is .Atom(_) && !(out.len() >= 3 && x.raw() == "hide") { out.push(x.clone()) } }
+    out.push(.List(move place))
+    for name in ["unlocked", "layer", "hide"] { if from.find(name) is .Some(x) { out.push(move x) } }
+    let words = from.items()
+    for i in 3..words.len() { if words[i] is .Atom(_) && words[i].raw() == "hide" { out.push(words[i].clone()) } }
+    if from.find("effects") is .Some(x) { out.push(move x) }
+    for x in to.without(["at", "layer", "hide", "unlocked", "effects", "render_cache"]).items() { if x is .List(_) { out.push(x.clone()) } }
+    .List(move out)
 }
 
 /// Pad `to` with the shape, layers and settings of `from`. Number, net, place and identity stay.
@@ -441,6 +448,12 @@ pub fn placed(from: kicad_sexpr.Tree, to: kicad_sexpr.Tree, m: Motion, copper: u
             if !is_text(items[i]) || items[i].head() != t.head() || match_[i] is .Some(_) { continue }
             if t.head() == "property" {
                 if items[i].arg(0) != t.arg(0) { continue }
+                best = .Some(i)
+                break
+            }
+            // Up to KiCad 7 the reference and the value are such texts, too, and differ from part to part.
+            if items[i].arg(0) != t.arg(0) { continue }
+            if t.arg(0) is "reference" | "value" {
                 best = .Some(i)
                 break
             }
