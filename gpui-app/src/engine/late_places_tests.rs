@@ -67,9 +67,16 @@ fn footprints_of_an_earlier_version_are_put_right_when_opened() {
             assert_eq!(notice.contains(all), told.contains(&all), "{notice}");
         }
         let now = doc.text().unwrap();
-        doc.undo().unwrap();
-        assert!(doc.text().unwrap() == text);
-        doc.redo().unwrap();
+        // Back to the file, but not to words that its KiCad does not read.
+        let mut steps = 0;
+        while doc.steps().0 {
+            doc.undo().unwrap();
+            steps += 1;
+        }
+        assert!(doc.text().unwrap() == older_words::filed(text).unwrap().0);
+        for _ in 0..steps {
+            doc.redo().unwrap();
+        }
         assert!(doc.text().unwrap() == now);
         let kept = saved(&mut doc, &file);
         assert!(kept == now);
