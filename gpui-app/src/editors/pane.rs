@@ -3204,8 +3204,12 @@ impl KicadBloodPane {
         self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))
     }
     fn say(&mut self, result: Result<(), String>) {
+        // What a file could not hold is told after it is written.
+        let told: Vec<String> = self.sheets.values_mut().chain(self.parked_schematics.values_mut()).filter_map(|s| s.doc.take_notice()).collect();
         if let Err(e) = result {
             self.message = Some(e);
+        } else if !told.is_empty() {
+            self.message = Some(told.join(". "));
         }
     }
 

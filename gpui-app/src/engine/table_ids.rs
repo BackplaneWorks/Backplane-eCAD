@@ -69,12 +69,17 @@ impl Doc {
                 put.push(((t.uuid_hi, t.uuid_lo), text[HEAD.len()..text.len() - 1].to_owned()));
             }
         }
+        self.put_as_is(actor, "Ids of tables", &put)?;
+        Ok(true)
+    }
+    /// Writes items as they are, in one step.
+    pub(super) fn put_as_is(&mut self, actor: &str, label: &str, put: &[((u64, u64), String)]) -> R<()> {
         // Nothing moves, so the teardrops stay as they are.
-        let (a, label) = (api(), "Ids of tables");
+        let a = api();
         let mut tx = 0;
         status("begin", unsafe { a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) })?;
         let staged = (|| {
-            for ((hi, lo), text) in &put {
+            for ((hi, lo), text) in put {
                 status("write", unsafe { a.kb_tx_put(self.h, tx, *hi, *lo, text.as_ptr(), text.len()) })?;
             }
             status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })
@@ -83,8 +88,7 @@ impl Doc {
             unsafe { a.kb_tx_rollback(self.h, tx) };
         }
         staged?;
-        self.refresh()?;
-        Ok(true)
+        self.refresh()
     }
 }
 

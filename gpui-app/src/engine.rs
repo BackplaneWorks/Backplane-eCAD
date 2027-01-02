@@ -743,6 +743,10 @@ trait Session {
     fn mend_tables(&mut self, _actor: &str, _path: &Path) -> Result<bool, String> {
         Ok(false)
     }
+    /// A file that an earlier version wrote in words that its own KiCad does not read was read in the right ones. Says which KiCad, and what was left out.
+    fn mend_words(&mut self, _actor: &str) -> Result<Option<(u32, Option<String>)>, String> {
+        Ok(None)
+    }
     fn write_charts(&mut self, _actor: &str) -> Result<(), String> {
         Ok(())
     }
@@ -1336,7 +1340,15 @@ impl Document {
             Ok(true) => Some("KiCad 9 and older could not open this file, as its tables had an id of their own. Save it to take that out".to_owned()),
             Err(e) => Some(format!("KiCad 9 and older cannot open this file, as its tables have an id of their own. Saving it takes that out. {e}")),
         };
-        let all: Vec<String> = [parts, doc.notice.take(), nets, lines, tables].into_iter().flatten().collect();
+        let words = match doc.mutate(Actor::Person, Step::Edit, |engine, id| engine.mend_words(id)) {
+            Ok(None) => None,
+            Ok(Some((kicad, lost))) => {
+                let lost = lost.map(|l| format!(". {l}")).unwrap_or_default();
+                Some(format!("KiCad {kicad} could not open this file, as an earlier version wrote parts of it in the words of newer files. They are in its own now. Save it to keep that{lost}"))
+            }
+            Err(e) => Some(format!("KiCad cannot open this file, as an earlier version wrote parts of it in the words of newer files. Saving it after a change puts that right. {e}")),
+        };
+        let all: Vec<String> = [parts, doc.notice.take(), nets, lines, tables, words].into_iter().flatten().collect();
         doc.notice = (!all.is_empty()).then(|| all.join(". "));
         Ok(doc)
     }
@@ -1992,6 +2004,14 @@ impl Document {
         let _turn = self.turn()?;
         decode_snapshot(self.engine.render()?)
     }
+    /// The text as it is written to a file. What its format cannot hold is told.
+    fn text_for_file(&mut self) -> Result<String, String> {
+        let (text, lost) = older_words::filed(self.text()?)?;
+        if lost.is_some() {
+            self.notice = lost;
+        }
+        Ok(text)
+    }
     /// As in an embedded KiCad nothing is written when nothing changed: an agent's session would take that for another
     /// program's save. A file that someone else wrote is still refused.
     pub fn save_changed(&mut self) -> Result<(), String> {
@@ -2018,7 +2038,7 @@ impl Document {
         }
         // An agent may hold a chart. That must not keep the rest from being saved.
         let _ = self.mutate(Actor::Person, Step::Edit, |engine, id| engine.write_charts(id));
-        let text = table_ids::filed(self.text()?);
+        let text = self.text_for_file()?;
         Ok(Some(Saving { doc: self.engine.handle(), path: self.path.clone(), text, expected, revision: self.engine.revision(), based: self.engine.saved_revision()?, staged: None }))
     }
     /// Puts the written file in place. What was edited meanwhile stays unsaved.
@@ -2063,7 +2083,7 @@ impl Document {
         };
         // An agent may hold a chart. That must not keep the rest from being saved.
         let _ = self.mutate(Actor::Person, Step::Edit, |engine, id| engine.write_charts(id));
-        let text = table_ids::filed(self.text()?);
+        let text = self.text_for_file()?;
         let stamp = self.write_with_structure(path, text.as_bytes(), expected, same_file, false)?;
         contents::wrote(stamp, text.as_bytes());
         self.place.gone.store(false, Ordering::Relaxed);
@@ -2088,7 +2108,7 @@ impl Document {
         if opened_at(path, |o| o.origin.upgrade()).is_some() || agents::snapshot_engine_docs()?.has(path) {
             return Err(format!("{} is open. Choose another name for the copy", path.display()));
         }
-        let text = table_ids::filed(self.text()?);
+        let text = self.text_for_file()?;
         self.write_with_structure(path, text.as_bytes(), None, false, true).map(drop)
     }
     /// Show a sheet as it is in this project and place: a sheet used more than once has other
@@ -2883,7 +2903,7 @@ pub(crate) mod jsonc;
 pub mod steps;
 mod structure_file;
 mod blood;
-use blood::table_ids;
+use blood::older_words;
 pub use blood::Joining;
 pub use blood::OptimizedTracks;
 pub use blood::board_edits::{LengthUnit, angle_expr, length_in};

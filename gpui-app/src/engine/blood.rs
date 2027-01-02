@@ -114,7 +114,9 @@ mod mend;
 #[path = "late_places.rs"]
 mod late_places;
 #[path = "table_ids.rs"]
-pub(super) mod table_ids;
+mod table_ids;
+#[path = "older_words.rs"]
+pub(super) mod older_words;
 #[path = "via_stacks.rs"]
 pub mod via_stacks;
 #[path = "stitching.rs"]
@@ -365,6 +367,8 @@ fn slice<T>(v: &[T], start: u32, n: u32) -> R<&[T]> {
 #[derive(Default)]
 struct Doc {
     h: u64,
+    /// Read in other words than the file has, and what was left out for it.
+    reworded: Option<Option<String>>,
     fonts: board_text::Fonts,
     looks: look::Looks,
     legacy_dots: Option<bool>,
@@ -631,14 +635,22 @@ fn open_doc(path: &Path) -> R<Doc> {
         R::Ok(doc)
     };
     let mut doc = shown(h)?;
+    let mut anew = older_words::of_file(path).filter(|_| Stamp::of(path) == stamp);
+    if let Some((text, lost)) = &mut anew {
+        h = from_bytes(text.as_bytes())?;
+        doc = shown(h)?;
+        doc.reworded = Some(lost.take());
+    }
     // An item is edited by its id. Files out of scripts have items without.
     let nameless = |t: &Raw| (t.uuid_hi, t.uuid_lo) == (0, 0) && !matches!(t.kind, KB_ITEM_PIN | KB_ITEM_FIELD);
     if doc.items.iter().any(nameless)
-        && let Some(text) = fs::read_to_string(path).ok().as_deref().and_then(new_ids::filled)
+        && let Some(text) = anew.map(|a| a.0).or_else(|| fs::read_to_string(path).ok()).as_deref().and_then(new_ids::filled)
         && Stamp::of(path) == stamp
     {
         h = from_bytes(text.as_bytes())?;
+        let reworded = doc.reworded.take();
         doc = shown(h)?;
+        doc.reworded = reworded;
     }
     agents::offer(h, path, stamp);
     Ok(doc)
@@ -2332,6 +2344,9 @@ impl Session for Doc {
     }
     fn mend_tables(&mut self, actor: &str, path: &Path) -> R<bool> {
         Doc::mend_tables(self, actor, path)
+    }
+    fn mend_words(&mut self, actor: &str) -> R<Option<(u32, Option<String>)>> {
+        Doc::mend_words(self, actor)
     }
     fn board_version(&self) -> R<i64> {
         self.file_version()

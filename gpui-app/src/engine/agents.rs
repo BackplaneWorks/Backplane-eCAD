@@ -864,7 +864,10 @@ fn remember_api_saves(a: Api) {
             a.kb_doc_serialize(entry.doc, p, n, r)
         }) else { continue };
         // As the server writes it.
-        let bytes = String::from_utf8(bytes).map_or_else(|e| e.into_bytes(), |text| super::table_ids::filed(text).into_bytes());
+        let bytes = match String::from_utf8(bytes).map(super::older_words::filed) {
+            Ok(Ok((text, _))) => text.into_bytes(),
+            _ => continue,
+        };
         if std::fs::read(&entry.path).is_ok_and(|disk| disk == bytes)
             && Stamp::of(&entry.path) == Some(stamp)
         {

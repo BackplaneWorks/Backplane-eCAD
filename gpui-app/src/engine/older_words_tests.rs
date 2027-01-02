@@ -1,0 +1,72 @@
+use super::*;
+use crate::engine::{Document, Edit};
+
+#[test]
+fn only_files_of_older_formats_have_other_words() {
+    for (text, format) in [
+        ("(kicad_pcb (version 20221018) (generator pcbnew))", Some(20221018)),
+        ("(kicad_pcb\n\t(version 20240108))", None),
+        ("(kicad_sch (version 20250114))", Some(20250114)),
+        ("(kicad_sch (version 20250610))", None),
+        // By the version that the file has, wherever it stands and whatever a text says.
+        ("(kicad_pcb (version  20241229) (gr_text \"(version 20221018)\" (at 0 0)))", None),
+        ("(kicad_pcb (generator pcbnew)\n(version\t20221018))", Some(20221018)),
+        ("(kicad_pcb (version  20221018))", Some(20221018)),
+        ("(kicad_sch (version \n20230121))", Some(20230121)),
+        ("(kicad_pcb (gr_text \"x\" (at 0 0)))", None),
+        ("(footprint \"A\" (version 20221018))", None),
+    ] {
+        assert_eq!(older_format(text), format, "{text}");
+    }
+}
+
+fn saved(doc: &mut Document, file: &Path) -> String {
+    let mut saving = doc.begin_save().unwrap().unwrap();
+    saving.write().unwrap();
+    doc.finish_save(saving).unwrap();
+    assert!(!doc.dirty() && !doc.written_elsewhere());
+    fs::read_to_string(file).unwrap()
+}
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn files_of_kicad_7_are_written_in_their_own_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.kicad_pcb");
+    let board = |attr: &str, line: &str| {
+        format!(
+            r#"(kicad_pcb (version 20221018) (generator pcbnew) (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user) (44 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 "")
+	(footprint "L:A" (layer "F.Cu") (tstamp "11111111-0000-4000-8000-000000000002") (at 30 30) (attr {attr}) (fp_text reference "R1" (at 0 -2) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))) (tstamp "11111111-0000-4000-8000-000000000021")))
+	(gr_line (start 20 20) (end 30 20) (stroke (width 0.1) (type solid)) (layer "F.SilkS") ({line} "11111111-0000-4000-8000-000000000001"))
+)
+"#
+        )
+    };
+    let clean = board("smd", "tstamp");
+    // A healthy file is taken as it is, and what is drawn in it gets its words.
+    fs::write(&file, &clean).unwrap();
+    let mut doc = Document::open(&file).unwrap();
+    assert!(!doc.dirty() && doc.take_notice().is_none() && doc.text().unwrap() == clean);
+    doc.apply(&Edit::Text { layer: "F.SilkS".into(), at: [50., 60.], text: "(uuid \"x\")".into(), height: 1., pen: None }).unwrap();
+    let now = saved(&mut doc, &file);
+    let tree = sexpr::parse(&now).unwrap();
+    let text = tree.get("gr_text").unwrap();
+    assert!(text.get("uuid").is_none() && text.get("tstamp").is_some() && text.arg(0) == "(uuid \"x\")", "{now}");
+    let mut again = Document::open(&file).unwrap();
+    assert!(!again.dirty() && again.take_notice().is_none());
+    let copy = dir.path().join("b.kicad_pcb");
+    doc.save_copy(&copy).unwrap();
+    assert!(fs::read_to_string(&copy).unwrap() == now);
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == clean);
+    drop((doc, again));
+    // One that an earlier version wrote, with a mark that KiCad 7 does not have.
+    fs::write(&file, board("smd dnp", "uuid")).unwrap();
+    let mut doc = Document::open(&file).unwrap();
+    let notice = doc.take_notice().unwrap();
+    assert!(doc.dirty() && notice.contains("KiCad 7 could not open this file") && notice.contains("R1"), "{notice}");
+    let now = saved(&mut doc, &file);
+    assert_eq!(sexpr::parse(&now).unwrap().compact(), sexpr::parse(&clean).unwrap().compact());
+    let mut again = Document::open(&file).unwrap();
+    assert!(!again.dirty() && again.take_notice().is_none());
+}
