@@ -209,6 +209,35 @@ fn a_new_part_takes_its_dimensions_along() {
     fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A board of an older format gets a new part without its reference points, and the plan says so before it is taken.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_new_part_leaves_its_points_off_an_older_board() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    fs::create_dir_all(folder.join("T.pretty")).unwrap();
+    fs::write(folder.join("fp-lib-table"), r#"(fp_lib_table (version 7) (lib (name "T")(type "KiCad")(uri "${KIPRJMOD}/T.pretty")(options "")(descr "")))"#).unwrap();
+    let effects = "(effects (font (size 1 1) (thickness 0.15)))";
+    fs::write(folder.join("T.pretty/P.kicad_mod"), format!(r#"(footprint "P" (version 20260206) (generator "pcbnew") (generator_version "10.99") (layer "F.Cu") (attr smd)
+        (property "Reference" "REF**" (at 0 -2 0) (layer "F.SilkS") {effects}) (property "Value" "P" (at 0 2 0) (layer "F.Fab") {effects})
+        (point (at 0 0) (size 1.27) (layer "F.Fab")) (pad "1" smd rect (at 1 0) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste")))"#)).unwrap();
+    let netlist = parse(r#"(export (components (comp (ref "R1") (value "1k") (footprint "T:P") (sheetpath (names "/") (tstamps "/")) (tstamps "u"))) (nets))"#).unwrap();
+    for (version, points) in [(20241229, 0), (20260206, 1)] {
+        let at = folder.join(format!("{version}.kicad_pcb"));
+        fs::write(&at, format!(r#"(kicad_pcb (version {version}) (generator "pcbnew") (generator_version "9.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (35 "F.Fab" user) (1 "F.Mask" user) (13 "F.Paste" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 ""))"#)).unwrap();
+        let mut doc = Document::open(&at).unwrap();
+        let plan = {
+            let _turn = doc.turn().unwrap();
+            doc.engine.plan_update(&netlist, Sheets::new(), UpdateOptions::default()).unwrap()
+        };
+        assert_eq!(plan.warnings.iter().filter(|w| *w == super::NO_POINTS).count(), 1 - points, "{:?}", plan.warnings);
+        doc.update_board(plan).unwrap();
+        let board = parse(&doc.text().unwrap()).unwrap();
+        assert_eq!(board.get("version").unwrap().arg(0), version.to_string());
+        assert_eq!(board.get("footprint").unwrap().all("point").count(), points);
+    }
+}
+
 /// A sheet that is changed in one pane, or by an agent, and not saved counts for the board in another.
 #[test]
 #[ignore = "requires the real Blood library"]
