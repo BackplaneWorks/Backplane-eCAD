@@ -305,7 +305,7 @@ fn set_base_fp_attr_flag(fp: &mut Sexpr, flag: &str, enabled: bool) {
             }
         }
     } else if enabled {
-        fp.items_mut().push(list("attr", [atom(flag)]));
+        crate::engine::quick_edits::add_attr(fp, flag);
     }
 }
 

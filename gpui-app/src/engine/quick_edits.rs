@@ -46,6 +46,17 @@ pub(crate) fn has_fp_attr(footprint: &Sexpr, flag: FootprintAttr) -> bool {
         .any(|child| child.text() == want)
 }
 
+/// Give a footprint without an `attr` one. It has to stand before the variants: KiCad takes what a variant does not say from the
+/// marks it has read by then.
+pub(crate) fn add_attr(footprint: &mut Sexpr, flag: &str) {
+    let items = footprint.items_mut();
+    let pos = items
+        .iter()
+        .position(|c| c.key().starts_with("fp_") || matches!(c.key(), "pad" | "zone" | "group" | "image" | "barcode" | "dimension" | "table" | "variant" | "model" | "embedded_fonts" | "embedded_files"))
+        .unwrap_or(items.len());
+    items.insert(pos, list("attr", [atom(flag)]));
+}
+
 /// Apply `enable` to `flag` on a single footprint S-expression, preserving mount type and all
 /// other attributes in order. Returns `true` if the footprint changed.
 fn set_fp_attr(footprint: &mut Sexpr, flag: FootprintAttr, enable: bool) -> bool {
@@ -58,12 +69,7 @@ fn set_fp_attr(footprint: &mut Sexpr, flag: FootprintAttr, enable: bool) -> bool
         if let Some(attr) = footprint.get_mut("attr") {
             attr.items_mut().push(atom(want));
         } else {
-            let items = footprint.items_mut();
-            let pos = items
-                .iter()
-                .position(|c| matches!(c.key(), "pad" | "fp_line" | "fp_rect" | "fp_circle" | "fp_arc" | "fp_poly" | "model" | "zone"))
-                .unwrap_or(items.len());
-            items.insert(pos, list("attr", [atom(want)]));
+            add_attr(footprint, want);
         }
     } else if let Some(attr_idx) = footprint.items().iter().position(|c| c.key() == "attr") {
         let attr = &mut footprint.items_mut()[attr_idx];

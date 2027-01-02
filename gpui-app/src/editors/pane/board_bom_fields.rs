@@ -209,12 +209,7 @@ pub(crate) fn set_fp_attr_flag(fp: &mut Sexpr, flag: &str, enabled: bool) {
             fp.items_mut().retain(|c| c.key() != "attr");
         }
     } else if enabled {
-        let insert_at = fp
-            .items()
-            .iter()
-            .rposition(|c| c.key() == "property")
-            .map_or(fp.items().len(), |i| i + 1);
-        fp.items_mut().insert(insert_at, list("attr", [atom(flag)]));
+        crate::engine::quick_edits::add_attr(fp, flag);
     }
 }
 

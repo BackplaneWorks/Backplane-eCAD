@@ -1,6 +1,6 @@
 //! Safe document boundary between the GPUI editor and Blood.
 
-pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, GroupPropertiesInfo, HorizJustify, PadSettings, Picks, PushPadFilter, SymbolAttr, TableOp, apply_design_block, is_default_variant_name, same_variant_name, select_tools};
+pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, GroupPropertiesInfo, HorizJustify, PadSettings, Picks, PushPadFilter, SymbolAttr, TableOp, apply_design_block, is_default_variant_name, quick_edits, same_variant_name, select_tools};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInfo {
