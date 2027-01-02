@@ -4,12 +4,14 @@ But for the angles of texts: 17.4 answers with the angle it was sent and saves a
 free text in a footprint whose definition is updated gets the footprint's. Ours must save what it was sent.
 
 python3 footprint_update_diff.py SERVER [BOARD]
+Set KICAD_DEMOS to the directory containing ecc83/ if the runtime omits demos.
 """
 import difflib, os, re, shutil, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from kipc import RUNTIME, Client, fields, ld, one, varint
 
 C = "kiapi.common.commands."
+DEMO = Path(os.environ.get("KICAD_DEMOS", Path(RUNTIME) / "share/kicad/demos")) / "ecc83/ecc83-pp.kicad_pcb"
 
 
 def raw(num, wire, v):
@@ -170,5 +172,5 @@ def run(server, board):
 
 
 if __name__ == "__main__":
-    board = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(RUNTIME) / "share/kicad/demos/ecc83/ecc83-pp.kicad_pcb"
+    board = Path(sys.argv[2]) if len(sys.argv) > 2 else DEMO
     sys.exit(bool(run(sys.argv[1], board)))

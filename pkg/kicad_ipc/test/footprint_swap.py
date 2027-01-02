@@ -4,14 +4,14 @@ A trial of the new footprint is placed in a dropped commit; the placed one then 
 models, keeps its fields, and each pad has its net by number. Both boards are then read and saved by KiCad and must be equal.
 
 python3 footprint_swap.py SERVER [every N]     N: our server alone takes every Nth footprint of KiCad's libraries (default: none)
+Set KICAD_DEMOS to the directory containing ecc83/ if the runtime omits demos.
 """
 import difflib, re, shutil, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from kipc import RUNTIME, fields, ld, one, varint
-from footprint_update_diff import C, Side, point, put, raw, signed
+from footprint_update_diff import C, DEMO, Side, point, put, raw, signed
 
 PLACE = "kiapi.board.commands.PlaceFootprintFromLibrary"
-DEMO = Path(RUNTIME) / "share/kicad/demos/ecc83/ecc83-pp.kicad_pcb"
 LIBS = Path(RUNTIME) / "share/kicad/footprints"
 # What is done to the part first: turned, or put on the other side.
 TURN, BACK = 30.0, "back"
