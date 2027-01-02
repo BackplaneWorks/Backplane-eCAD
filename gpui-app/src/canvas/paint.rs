@@ -1,5 +1,6 @@
 use super::{
     Rect, Scene, Viewport, XY,
+    raster_tiles::{self, Ask, EVERYWHERE, Raster, through},
     tiles::{self, Tiles},
 };
 use crate::id_hash::{IdMap, IdSet};
@@ -438,6 +439,7 @@ impl Mesh {
         self.whole().vertices
     }
     /// The paths that reach into `frame`, from the bottom up, with their colours and whether these are of an area.
+    #[cfg(test)]
     fn shown(&self, t: Transform, frame: Rect) -> impl Iterator<Item = (&Path<Pixels>, u32, bool)> {
         let (zoom, delta) = self.placement(t);
         let sight = sight(frame, zoom, delta);
@@ -447,15 +449,15 @@ impl Mesh {
             .filter(move |((path, _), _)| in_sight(path, sight))
             .map(|((path, color), fill)| (path, *color, *fill))
     }
-    fn paint(&self, w: &mut Window, t: Transform, frame: Rect, background: u32, light: bool) -> Seen {
-        let (zoom, delta) = self.placement(t);
-        let (d, z) = (screen(delta), zoom as f32);
-        let mut seen = Seen::default();
-        for (path, color, fill) in self.shown(t, frame) {
-            seen = Seen { paths: seen.paths + 1, vertices: seen.vertices + path.vertex_count() };
-            w.paint_path_zoomed(path, d, z, rgba(canvas_paint_color(color, fill, background, light)));
+    fn shapes(&self, t: Transform, background: u32, light: bool) -> Shapes<'_> {
+        let (zoom, offset) = self.placement(t);
+        let all = self.blocks.iter().flat_map(|b| b.drawn.paths.iter().zip(&b.drawn.fills));
+        Shapes {
+            paths: all.map(|((path, color), fill)| (path, rgba(canvas_paint_color(*color, *fill, background, light)).into())).collect(),
+            drawn: self.transform,
+            clip: clip(self.size, self.margin),
+            put: Put { offset, zoom, turn: [1., 0.], pivot: [0.; 2] },
         }
-        seen
     }
 }
 
@@ -628,6 +630,8 @@ pub(super) struct SelectionCache {
     clip: Rect,
     /// All that stands out, and what of it is carried.
     sel_batch: Batch,
+    /// Pictures of it, laid out as its paths are: they go wherever those go.
+    pictures: Raster<gpui::RetainedTile>,
 }
 type Ids = crate::tracked::Tracked<IdSet>;
 fn within(some: &Ids, all: &Ids) -> bool {
@@ -753,6 +757,17 @@ struct Put {
     turn: XY,
     pivot: XY,
 }
+impl Put {
+    /// A box around all of the paths' plane that gets into `frame`, as the paths have it. A pixel more on each side.
+    fn sight(&self, [x, y, w, h]: Rect) -> Rect {
+        let ([c, s], [p, q]) = (self.turn, self.pivot);
+        let corners = [[x - 1., y - 1.], [x + w + 1., y - 1.], [x - 1., y + h + 1.], [x + w + 1., y + h + 1.]].map(|[a, b]| {
+            let d = [(a - self.offset[0]) / self.zoom - p, (b - self.offset[1]) / self.zoom - q];
+            [d[0] * c + d[1] * s + p, d[1] * c - d[0] * s + q]
+        });
+        corners.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, v| [b[0].min(v[0]), b[1].min(v[1]), b[2].max(v[0]), b[3].max(v[1])])
+    }
+}
 
 impl SelectionCache {
     /// The paths of what is carried, in its own colours.
@@ -772,6 +787,31 @@ impl SelectionCache {
             // The pivot is where the paths have it, before they are zoomed.
             Some(g) => Put { offset: [rest[0] + g.by[0], rest[1] + g.by[1]], zoom, turn: g.turn, pivot: std::array::from_fn(|i| (g.pivot[i] - rest[i]) / zoom) },
         }
+    }
+    /// What stands out, where it is and where it goes, from the bottom up and each with the name of its span.
+    fn shapes<'a>(&'a self, scene: &Scene, t: Transform) -> Vec<(&'static str, Shapes<'a>)> {
+        // Each path is as transparent in a picture as it is on the screen, so that they cover each other as they do there.
+        fn of<'a>(clip: Rect, paths: impl Iterator<Item = (&'a Path<Pixels>, u32)>, put: Put, alpha: f32) -> Shapes<'a> {
+            Shapes { paths: paths.map(|(path, color)| (path, gpui::Hsla::from(rgba(color)).opacity(alpha))).collect(), drawn: UNITS, clip, put }
+        }
+        let (rest, mut out) = (self.put(t, None), vec![]);
+        if let Some(dropped) = &scene.dropped {
+            out.push(("sel_paint", of(self.clip, self.let_go(false), rest, 1.)));
+            let put = self.put(t, Some(&Going::new(&super::GpuCarryTransform::shift(dropped.by), t)));
+            if !bulk_carry(scene) {
+                out.push(("sel_paint", match scene.selected == dropped.chosen {
+                    true => of(self.clip, self.let_go(true), put, 1.),
+                    // Nobody has it selected any more, and the board does not have it there yet.
+                    false => of(self.clip, self.in_hand(false), put, 1.),
+                }));
+            }
+        } else if shows_standing(scene) {
+            out.push(("sel_paint", of(self.clip, self.sel_batch.paths.iter().map(|(path, color)| (path, *color)), rest, 1.)));
+        }
+        if let Some(goes) = scene.goes().filter(|_| scene.carry.is_some()) {
+            out.push(("carry_paint", of(self.clip, self.in_hand(bulk_carry(scene)), self.put(t, Some(&Going::new(&goes, t))), GHOST)));
+        }
+        out
     }
     /// What was drawn of items that were moved since is still good, only that they are seen from elsewhere.
     fn bring(&mut self, scene: &Scene) {
@@ -830,7 +870,7 @@ fn build_parallel_overlay_batch(
     if entries.is_empty() {
         return Batch::default();
     }
-    let tiles = Tiles::over(scene, t, clip, entries.len());
+    let tiles = Tiles::over(scene, t, clip, tiles::is_large(entries.iter().map(|e| &scene.items[e.0].shape)));
     let outlined = outlined(scene, entries);
     let build_slice = |slice: &[(usize, bool, bool)]| -> Batch {
         let mut b = Batch::tiled(tiles);
@@ -848,12 +888,7 @@ fn build_parallel_overlay_batch(
         let mut chunks: Vec<&[(usize, bool, bool)]> = Vec::new();
         let mut order: Vec<(usize, usize)> = Vec::new();
         let workers = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 16);
-        let work = |e: &(usize, bool, bool)| match &scene.items[e.0].shape {
-            Shape::Polygon(v, _) => v.len(),
-            // Every line of a letter has round ends.
-            Shape::Strokes(lines, ..) => lines.iter().map(|l| l.len() * 6).sum(),
-            _ => 4,
-        };
+        let work = |e: &(usize, bool, bool)| tiles::work(&scene.items[e.0].shape);
         // Enough parts that no thread waits long for the others.
         let part = (entries.iter().map(work).sum::<usize>() / (workers * 8)).clamp(8192, 32768);
         let mut start = 0usize;
@@ -945,6 +980,7 @@ fn ensure_selection_cache(view: &Viewport, scene: &Scene, t: Transform, frame: R
         transform,
         clip,
         sel_batch: build_parallel_overlay_batch(scene, transform, clip, &standing(scene), light),
+        pictures: Raster::default(),
     });
     true
 }
@@ -960,49 +996,21 @@ fn paint_selection_and_carry(
     if !ensure_selection_cache(view, scene, t, frame, light) {
         return (0, 0);
     }
-    let slot = view.selection.borrow();
-    let cache = slot.as_ref().unwrap();
-    let rest = cache.put(t, None);
-    // What is out of `frame` is not worth a call.
-    let draw = |w: &mut Window, paths: &mut dyn Iterator<Item = (&Path<Pixels>, u32)>, frame: Rect, put: Put, alpha: f32| {
-        let (sight, mut seen) = (sight(frame, rest.zoom, rest.offset), Seen::default());
-        for (path, color) in paths.filter(|p| in_sight(p.0, sight)) {
-            seen = Seen { paths: seen.paths + 1, vertices: seen.vertices + path.vertex_count() };
-            w.paint_path_transformed(path, rgba(color), screen(put.offset), put.zoom as f32, put.turn.map(|v| v as f32), screen(put.pivot), alpha);
-        }
-        seen
-    };
-    let (mut paths, mut verts) = (0, 0);
-    let mut span = crate::profiler::scope("paint", "sel_paint");
-    if let Some(dropped) = &scene.dropped {
-        let going = Going::new(&super::GpuCarryTransform::shift(dropped.by), t);
-        let stays = draw(w, &mut cache.let_go(false), frame, rest, 1.);
-        let (sight, put) = (going.back(frame), cache.put(t, Some(&going)));
-        let went = if bulk_carry(scene) {
-            Seen::default()
-        } else if scene.selected == dropped.chosen {
-            draw(w, &mut cache.let_go(true), sight, put, 1.)
-        } else {
-            // Nobody has it selected any more, and the board does not have it there yet.
-            draw(w, &mut cache.in_hand(false), sight, put, 1.)
-        };
-        (paths, verts) = (stays.paths + went.paths, stays.vertices + went.vertices);
-    } else if shows_standing(scene) {
-        let mut all = cache.sel_batch.paths.iter().map(|(path, color)| (path, *color));
-        Seen { paths, vertices: verts } = draw(w, &mut all, frame, rest, 1.);
-    }
-    span.arg("calls", paths);
-    span.arg("verts", verts);
-    drop(span);
-    if let Some(goes) = scene.goes().filter(|_| scene.carry.is_some()) {
-        let mut span = crate::profiler::scope("paint", "carry_paint");
-        let going = Going::new(&goes, t);
-        let seen = draw(w, &mut cache.in_hand(bulk_carry(scene)), going.back(frame), cache.put(t, Some(&going)), GHOST);
+    let mut slot = view.selection.borrow_mut();
+    let cache = slot.as_mut().unwrap();
+    let mut pictures = std::mem::take(&mut cache.pictures);
+    pictures.begin(Some(w.window_handle().window_id()));
+    let keeps = keeps_pictures(w);
+    let mut all = Seen::default();
+    for (span, shapes) in cache.shapes(scene, t) {
+        let mut span = crate::profiler::scope("paint", span);
+        let seen = shapes.paint(w, Some(&mut pictures).filter(|_| keeps), Shapes::name, frame, true);
         span.arg("calls", seen.paths);
-        paths += seen.paths;
-        verts += seen.vertices;
+        span.arg("verts", seen.vertices);
+        all = Seen { paths: all.paths + seen.paths, vertices: all.vertices + seen.vertices };
     }
-    (paths, verts)
+    cache.pictures = pictures;
+    (all.paths, all.vertices)
 }
 
 #[derive(Debug)]
@@ -1032,7 +1040,32 @@ const AHEAD: usize = if cfg!(test) {
 /// Vertices that go with the frame that shows them, as the renderer keeps that many at once: most pictures whole.
 const AT_ONCE: usize = if cfg!(test) { AHEAD } else { 1 << 22 };
 
+/// Whether shapes of one document look the same in both: what has not changed need not be drawn again.
+fn same_look(was: &Scene, scene: &Scene) -> bool {
+    Arc::ptr_eq(&scene.document, &was.document)
+        && scene.hidden == was.hidden
+        // What is drawn over the document is not in the mesh.
+        && (scene.veiled ^ was.veiled) & !super::class::OVER == 0
+        && scene.colors == was.colors
+        && scene.via_color == was.via_color
+        && scene.th_pad_color == was.th_pad_color
+        && scene.layer_alpha == was.layer_alpha
+        && scene.high_contrast == was.high_contrast
+        && (scene.high_contrast == super::HighContrastMode::Normal || scene.active_layer == was.active_layer)
+        && scene.sketch == was.sketch
+        && scene.net_color_mode == was.net_color_mode
+        && (scene.net_color_mode != super::NetColorMode::All
+            || (scene.net_colors == was.net_colors
+                && scene.copper_layers == was.copper_layers))
+        && scene.zone_display == was.zone_display
+        && scene.keep_fills == was.keep_fills
+}
+
 impl Cache {
+    /// What the mesh was made with, once all of it is there.
+    fn whole(&self) -> Option<&Scene> {
+        Some(&self.scene).filter(|_| self.stream.is_none() && !self.failed)
+    }
     fn matches(&self, scene: &Scene) -> bool {
         self.same_source(scene) && std::sync::Arc::ptr_eq(&scene.revisions, &self.scene.revisions)
     }
@@ -1040,23 +1073,7 @@ impl Cache {
         std::sync::Arc::ptr_eq(&scene.document, &self.scene.document)
     }
     fn same_source(&self, scene: &Scene) -> bool {
-        self.same_document(scene)
-            && scene.hidden == self.scene.hidden
-            // What is drawn over the document is not in the mesh.
-            && (scene.veiled ^ self.scene.veiled) & !super::class::OVER == 0
-            && scene.colors == self.scene.colors
-            && scene.via_color == self.scene.via_color
-            && scene.th_pad_color == self.scene.th_pad_color
-            && scene.layer_alpha == self.scene.layer_alpha
-            && scene.high_contrast == self.scene.high_contrast
-            && (scene.high_contrast == super::HighContrastMode::Normal || scene.active_layer == self.scene.active_layer)
-            && scene.sketch == self.scene.sketch
-            && scene.net_color_mode == self.scene.net_color_mode
-            && (scene.net_color_mode != super::NetColorMode::All
-                || (scene.net_colors == self.scene.net_colors
-                    && scene.copper_layers == self.scene.copper_layers))
-            && scene.zone_display == self.scene.zone_display
-            && scene.keep_fills == self.scene.keep_fills
+        same_look(&self.scene, scene)
     }
     /// Only reuse geometry when its projection, clipping and style are
     /// unchanged. The active cache retains its revision keys until lookup
@@ -1161,6 +1178,198 @@ impl Cache {
         }
         self.settling = self.settling.saturating_sub(1);
     }
+}
+
+/// Pictures stay out of it with this, to compare.
+static NO_PICTURES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("KB_NO_RASTER_TILES").is_some());
+fn keeps_pictures(w: &Window) -> bool {
+    w.supports_retained_tiles() && !*NO_PICTURES
+}
+/// The pictures of a mesh, and what they were drawn of. They are laid out in millimetres, so they stay when the mesh is made again for
+/// another zoom and when the document moves under them, and after any change those of what is as it was.
+#[derive(Debug)]
+pub(super) struct Board<H> {
+    raster: Raster<H>,
+    /// How the mesh looked, as `Cache::scene` has it.
+    scene: Scene,
+    chunks: Vec<Arc<Batch>>,
+    transform: Transform,
+    clip: Rect,
+    /// What is under it decides the colours too.
+    paper: (u32, bool),
+}
+impl<H: Clone> Default for Board<H> {
+    fn default() -> Self {
+        Self { raster: Raster::default(), scene: Scene::default(), chunks: vec![], transform: UNITS, clip: EVERYWHERE, paper: (0, false) }
+    }
+}
+impl<H: Clone> Board<H> {
+    /// Where the document has it now, and on which paper.
+    fn bring(&mut self, scene: &Scene, paper: (u32, bool)) {
+        if self.paper != paper {
+            self.raster.changed(&[EVERYWHERE], EVERYWHERE);
+            self.paper = paper;
+        }
+        let back = [self.scene.travel[0] - scene.travel[0], self.scene.travel[1] - scene.travel[1]];
+        if back != [0.; 2] {
+            self.raster.follow(back);
+        }
+        follow(&mut self.scene.travel, scene, [&mut self.transform]);
+    }
+    /// Whether the pictures are of this mesh. Whatever changes how it looks makes new chunks.
+    fn is_of(&self, mesh: &Mesh) -> bool {
+        self.chunks.len() == mesh.chunks.len() && self.chunks.iter().zip(&mesh.chunks).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+    /// Takes in a mesh of `scene` that is all there. `style` is what of the scene it was made with.
+    fn take_in(&mut self, style: &Scene, scene: &Scene, mesh: &Mesh) {
+        if self.is_of(mesh) && Arc::ptr_eq(&self.scene.document, &style.document) {
+            return;
+        }
+        let clip = clip(mesh.size, mesh.margin);
+        if let Some(regions) = self.regions(style, scene, mesh) {
+            // What changed beyond what either was clipped to is in none of the two.
+            let same = Arc::ptr_eq(&self.scene.revisions, &style.revisions) && self.scene.hidden == style.hidden;
+            if !same {
+                let (a, b) = (through(self.transform, UNITS, self.clip), through(mesh.transform, UNITS, clip));
+                self.raster.changed(&regions, [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+            }
+        } else {
+            self.raster.changed(&[EVERYWHERE], EVERYWHERE);
+        }
+        self.scene = Scene { travel: self.scene.travel, ..style.clone() };
+        (self.chunks, self.transform, self.clip) = (mesh.chunks.clone(), mesh.transform, clip);
+    }
+    /// Where a mesh looks otherwise than the last one, in millimetres: around the runs of shapes that only one of the two has, whatever was
+    /// done to them, and around what is on a layer that was switched. None when that is everywhere.
+    fn regions(&self, style: &Scene, scene: &Scene, mesh: &Mesh) -> Option<Vec<Rect>> {
+        if !same_look(&Scene { hidden: style.hidden.clone(), ..self.scene.clone() }, style) {
+            return None;
+        }
+        let keys = |runs: &[super::Run]| -> IdSet<usize> { runs.iter().map(|r| Arc::as_ptr(&r.key) as usize).collect() };
+        let (was, now) = (keys(&self.scene.revisions), keys(&style.revisions));
+        let mut regions = vec![];
+        for (runs, chunks, others, t) in [(&self.scene.revisions, &self.chunks, &now, self.transform), (&style.revisions, &mesh.chunks, &was, mesh.transform)] {
+            for (_, chunk) in runs.iter().zip(chunks).filter(|(run, _)| !others.contains(&(Arc::as_ptr(&run.key) as usize))) {
+                regions.extend(chunk.paths.iter().map(|(path, _)| through(t, UNITS, path_box(path))));
+            }
+        }
+        if self.scene.hidden != style.hidden {
+            let switched: std::collections::HashSet<i32> = self.scene.hidden.symmetric_difference(&style.hidden).copied().collect();
+            // A line has a least width on the screen.
+            let more = 1. / mesh.transform.scale.min(self.transform.scale);
+            regions.extend(scene.items.iter().zip(scene.boxes.iter()).filter(|(item, _)| switched.contains(&item.layer)).map(|(_, b)| super::pad(*b, more)));
+        }
+        Some(regions)
+    }
+}
+const UNITS: Transform = Transform { scale: 1., offset: [0.; 2], flipped: false };
+
+/// Paths to be painted from the bottom up, and where.
+struct Shapes<'a> {
+    paths: Vec<(&'a Path<Pixels>, gpui::Hsla)>,
+    /// Where they were drawn: what gives their pictures a place that outlasts them.
+    drawn: Transform,
+    /// What they were clipped to there.
+    clip: Rect,
+    put: Put,
+}
+impl Shapes<'_> {
+    /// Names them by what they are. The same paths in the same colours can share their pictures, whatever they stand for.
+    fn name(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut name = std::hash::DefaultHasher::new();
+        for (path, ink) in &self.paths {
+            (std::ptr::from_ref(*path) as usize, [ink.h, ink.s, ink.l, ink.a].map(f32::to_bits)).hash(&mut name);
+        }
+        name.finish()
+    }
+    /// What to ask for to have them in pictures. None where that cannot be: pictures are not turned.
+    fn ask(&self, kind: u64, [x, y, w, h]: Rect, pixels: f64, refine: bool) -> Option<Ask> {
+        let Put { offset, zoom, turn, .. } = self.put;
+        let view = Transform {
+            scale: self.drawn.scale * zoom * pixels,
+            offset: std::array::from_fn(|i| (self.drawn.offset[i] * zoom + offset[i]) * pixels),
+            flipped: self.drawn.flipped,
+        };
+        (turn == [1., 0.]).then_some(Ask { kind, paths: self.drawn, view, frame: [x * pixels, y * pixels, (x + w) * pixels, (y + h) * pixels], clip: self.clip, refine })
+    }
+    fn boxes(&self) -> Vec<(Rect, usize)> {
+        self.paths.iter().map(|(path, _)| (path_box(path), path.vertex_count())).collect()
+    }
+    /// Those that are seen.
+    fn in_sight(&self, frame: Rect) -> impl Iterator<Item = &(&Path<Pixels>, gpui::Hsla)> {
+        let sight = self.put.sight(frame);
+        self.paths.iter().filter(move |p| in_sight(p.0, sight))
+    }
+    /// Paints them by what `raster` keeps of them, or themselves: `Raster::show` says which.
+    fn paint<K: FnOnce(&Self) -> u64>(&self, w: &mut Window, raster: Option<&mut Raster<gpui::RetainedTile>>, kind: K, frame: Rect, refine: bool) -> Seen {
+        let mut made = Seen::default();
+        if let Some(raster) = raster
+            && let Some(ask) = self.ask(kind(self), frame, f64::from(w.scale_factor()), refine)
+        {
+            let (by_pictures, seen) = self.paint_pictures(w, raster, &ask);
+            made = seen;
+            if by_pictures {
+                return seen;
+            }
+        }
+        let Put { offset, zoom, turn, pivot } = self.put;
+        self.in_sight(frame).fold(made, |seen, (path, ink)| {
+            w.paint_path_transformed(path, *ink, screen(offset), zoom as f32, turn.map(|v| v as f32), screen(pivot), 1.);
+            Seen { paths: seen.paths + 1, vertices: seen.vertices + path.vertex_count() }
+        })
+    }
+    /// Whether it has painted them by pictures, and what that took. It may also have made some without.
+    fn paint_pictures(&self, w: &mut Window, raster: &mut Raster<gpui::RetainedTile>, ask: &Ask) -> (bool, Seen) {
+        let (pixels, mut seen) = (w.scale_factor(), Seen::default());
+        let mut span = crate::profiler::scope("paint", "raster_tile_build");
+        let side = gpui::DevicePixels(raster_tiles::SIDE as i32);
+        let shown = raster.show(ask, &self.boxes(), std::time::Instant::now(), &mut |which, scale, offset| {
+            let paths: Vec<_> = which.iter().map(|&i| self.paths[i]).collect();
+            seen.paths += paths.len();
+            seen.vertices += paths.iter().map(|p| p.0.vertex_count()).sum::<usize>();
+            w.rasterize_tile(gpui::size(side, side), &paths, scale as f32, screen(offset), true)
+        });
+        span.arg("tiles_built", shown.built);
+        span.arg("verts", seen.vertices);
+        drop(span);
+        if shown.again {
+            w.request_animation_frame();
+        }
+        let quads = shown.quads.as_deref().unwrap_or_default();
+        let mut span = crate::profiler::scope("paint", "raster_tile_paint");
+        span.arg("tiles_drawn", quads.len());
+        for quad in quads {
+            let [l, u, r, d] = quad.to.map(|v| px(v as f32 / pixels));
+            let uv = quad.uv.map(|v| v as f32);
+            // (not in a layer of its own: it lies over all that it covers of what was painted before, and under what comes after)
+            w.paint_retained_tile(
+                &quad.tile,
+                gpui::Bounds::from_corners(point(l, u), point(r, d)),
+                gpui::Bounds { origin: point(uv[0], uv[1]), size: gpui::size(uv[2] - uv[0], uv[3] - uv[1]) },
+                1.,
+            );
+        }
+        if crate::profiler::active() {
+            crate::profiler::counter("paint", "tiles_drawn", quads.len() as f64);
+            crate::profiler::counter("paint", "tiles_built", shown.built as f64);
+        }
+        // What was drawn into pictures is this frame's work too.
+        (shown.quads.is_some(), Seen { paths: seen.paths + quads.len(), vertices: seen.vertices + quads.len() * 6 })
+    }
+}
+/// Paints a mesh. `style` is how it looks once all of it is there.
+fn paint_mesh(w: &mut Window, board: &std::cell::RefCell<Board<gpui::RetainedTile>>, mesh: &Mesh, style: Option<&Scene>, scene: &Scene, t: Transform, frame: Rect, background: u32, light: bool) -> Seen {
+    let shapes = mesh.shapes(t, background, light);
+    let mut board = board.borrow_mut();
+    board.bring(scene, (background, light));
+    if let Some(style) = style {
+        board.take_in(style, scene, mesh);
+    }
+    // The last picture stays until the next is there. One that is not whole yet is painted itself.
+    let known = keeps_pictures(w) && board.is_of(mesh);
+    board.raster.begin(Some(w.window_handle().window_id()));
+    shapes.paint(w, Some(&mut board.raster).filter(|_| known), |_| 0, frame, style.is_some())
 }
 
 impl Batch {
@@ -1538,7 +1747,7 @@ fn ensure_mesh(
             transform,
             size,
             margin,
-            tiles: tiles.or_else(|| Tiles::over(scene, transform, clip(size, margin), scene.items.len())),
+            tiles: tiles.or_else(|| Tiles::over(scene, transform, clip(size, margin), tiles::is_large(scene.items.iter().map(|i| &i.shape)))),
             chunks: Vec::new(),
             blocks: Vec::new(),
         };
@@ -1706,7 +1915,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             mesh_chunks = previous.chunks.len();
             mesh_zoom = previous.placement(t).0;
         }
-        Seen { paths: mesh_paths, vertices: mesh_verts } = previous.paint(w, t, frame, background, light);
+        Seen { paths: mesh_paths, vertices: mesh_verts } = paint_mesh(w, &view.board, previous, None, scene, t, frame, background, light);
     } else if cache
         .stream
         .as_ref()
@@ -1716,7 +1925,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             mesh_chunks = cache.mesh.chunks.len();
             mesh_zoom = cache.mesh.placement(t).0;
         }
-        Seen { paths: mesh_paths, vertices: mesh_verts } = cache.mesh.paint(w, t, frame, background, light);
+        Seen { paths: mesh_paths, vertices: mesh_verts } = paint_mesh(w, &view.board, &cache.mesh, cache.whole(), scene, t, frame, background, light);
     }
     span.arg("calls", mesh_paths);
     span.arg("verts", mesh_verts);
@@ -1733,14 +1942,16 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             batch.flush();
             batch.paint(w, [0.; 2]);
             batch.clear_paths();
-            ensure_mesh(Some(cx.background_executor()), view, &view.review, &review.visible(scene), frame);
+            let shown = review.visible(scene);
+            ensure_mesh(Some(cx.background_executor()), view, &view.review, &shown, frame);
             let mut slot = view.review.borrow_mut();
             let cache = slot.as_mut().unwrap();
             cache.send(w);
             complete &= cache.stream.is_none() && cache.previous.is_none() && !cache.failed;
             // A schematic has thin strokes on bare paper. A board has
             // solid copper and dark pad labels that need bright fills.
-            cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t, frame, background, light && scene.nets.is_empty());
+            let (mesh, whole) = cache.previous.as_ref().map_or((&cache.mesh, cache.whole()), |last| (last, None));
+            paint_mesh(w, &view.review_board, mesh, whole, &shown, t, frame, background, light && scene.nets.is_empty());
         }
     }
 
@@ -3019,8 +3230,9 @@ fn shapes<'a>(
     let s = t.scale;
     let width = |w: f64| (w * s).max(0.85);
     let bulk_sel = scene.selected.len() > 64;
+    let (any_hidden, any_chosen, any_lit) = (!scene.hidden.is_empty(), !scene.selected.is_empty(), !scene.highlighted.is_empty());
     for (item, [l, u, h, v]) in items {
-        if scene.hidden.contains(&item.layer) {
+        if any_hidden && scene.hidden.contains(&item.layer) {
             continue;
         }
         let [x0, y0] = t.project([l, u]);
@@ -3029,7 +3241,10 @@ fn shapes<'a>(
         if x0 > r + 1. || x1 < x - 1. || y0 > b + 1. || y1 < y - 1. {
             continue;
         }
-        let standing_out = lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id);
+        // Each looked up once, and only when who asks does not know.
+        let chosen = chosen || any_chosen && scene.selected.contains(&item.id);
+        let lit = lit || !chosen && any_lit && scene.highlighted.contains(&item.id);
+        let standing_out = lit || chosen;
         let inactive = !standing_out
             && item.layer >= 0
             && scene.active_layer.is_some_and(|active| item.layer != active);
@@ -3038,13 +3253,13 @@ fn shapes<'a>(
         }
         let color = if item.layer == super::PAD_NUMBER_LAYER && standing_out {
             0x10161eff
-        } else if item.layer == super::PAD_HOLE_LAYER && (chosen || scene.selected.contains(&item.id)) {
+        } else if item.layer == super::PAD_HOLE_LAYER && chosen {
             CHOSEN_HOLE
-        } else if item.layer == super::PAD_HOLE_LAYER && (lit || scene.highlighted.contains(&item.id)) {
+        } else if item.layer == super::PAD_HOLE_LAYER && lit {
             LIT_HOLE
-        } else if chosen || scene.selected.contains(&item.id) {
+        } else if chosen {
             0xffe26aff
-        } else if lit || scene.highlighted.contains(&item.id) {
+        } else if lit {
             // Pours lie over each other, and what is on them has to stay readable.
             let alpha = scene.colors.get(&item.layer).copied().unwrap_or(item.color) & 0xff;
             0x48fff300 | if matches!(item.shape, Shape::Polygon(..)) && alpha < 0xff { alpha / 8 } else { alpha }
@@ -5079,13 +5294,13 @@ fn a_pour_goes_in_cells_triangle_by_triangle() {
         b
     };
     let (whole, far) = (made(None), [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY]);
-    let cells = made(Tiles::over(&scene, t, far, usize::MAX));
+    let cells = made(Tiles::over(&scene, t, far, true));
     assert!(whole.paths.len() == 1 && cells.paths.len() > 4, "{}", cells.paths.len());
     assert_eq!(cells.vertices(), whole.vertices());
     let around = cells.paths.iter().map(|p| path_box(&p.0)).reduce(super::union).unwrap();
     assert_eq!(around, path_box(&whole.paths[0].0));
     // Near by, what no view of it reaches is left out.
-    let near = made(Tiles::over(&scene, t, [0., 0., 500., 1500.], usize::MAX));
+    let near = made(Tiles::over(&scene, t, [0., 0., 500., 1500.], true));
     assert!(near.vertices() > 0 && near.vertices() * 3 < whole.vertices(), "{} of {}", near.vertices(), whole.vertices());
 }
 
@@ -5111,7 +5326,7 @@ fn a_pour_is_taken_apart_once_and_covers_what_it_did() {
     for flipped in [false, true] {
         let t = Transform { offset: [if flipped { 900. } else { -100. }, -50.], scale: 20., flipped };
         let clip = [0., 0., 1000., 1000.];
-        let tiles = Tiles::over(&Scene::new(vec![]), t, clip, 1_000_000);
+        let tiles = Tiles::over(&Scene::new(vec![]), t, clip, true);
         let around = |batch: &mut Batch| -> Rect {
             batch.flush();
             let all = batch.paths.iter().map(|(p, _)| p.bounds()).reduce(|a, b| a.union(&b)).unwrap();
@@ -5394,4 +5609,434 @@ fn what_was_made_ready_for_another_scene_is_not_taken_for_this_one() {
     assert!(!scene.land(ready));
     assert!(scene.items() == next.items());
     assert_eq!(scene.revisions.last().unwrap().range.end, next.items.len());
+}
+
+/// A picture as the graphics card would have it: what was drawn into it, and where.
+#[cfg(test)]
+type Picture = std::rc::Rc<(Vec<(Corners, gpui::Hsla)>, f64, XY)>;
+#[cfg(test)]
+type Corners = std::rc::Rc<(Rect, Vec<[XY; 3]>)>;
+/// The triangles of a path, which only tells them in words.
+#[cfg(test)]
+fn triangles(path: &Path<Pixels>) -> Corners {
+    let words = format!("{path:?}");
+    let vertices: Vec<XY> = words.split("xy_position: ").skip(1).map(|at| {
+        let number = |key: &str| {
+            let rest = &at[at.find(key).unwrap() + key.len()..];
+            rest[..rest.find(|c: char| !c.is_ascii_digit() && !"+-.e".contains(c)).unwrap()].parse::<f64>().unwrap()
+        };
+        [number("x: "), number("y: ")]
+    }).collect();
+    assert_eq!(vertices.len(), path.vertex_count());
+    std::rc::Rc::new((path_box(path), vertices.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()))
+}
+/// What is seen at a point of paths that are painted over each other.
+#[cfg(test)]
+fn ink_at(paths: &[(Corners, gpui::Hsla)], p: XY) -> [f32; 4] {
+    let mut out = [0f32; 4];
+    for (path, ink) in paths.iter().map(|(path, ink)| (&**path, *ink)) {
+        let ([l, u, r, d], path) = path;
+        if p[0] < *l || p[0] > *r || p[1] < *u || p[1] > *d {
+            continue;
+        }
+        let ink = gpui::Rgba::from(ink);
+        for t in path {
+            if (0..2).any(|i| p[i] < t[0][i].min(t[1][i]).min(t[2][i]) || p[i] > t[0][i].max(t[1][i]).max(t[2][i])) {
+                continue;
+            }
+            let side = |a: XY, b: XY| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+            let all = [side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0])];
+            if all.iter().all(|s| *s > 0.) || all.iter().all(|s| *s < 0.) {
+                out = std::array::from_fn(|i| [ink.r, ink.g, ink.b, 1.][i] * ink.a + out[i] * (1. - ink.a));
+            }
+        }
+    }
+    out
+}
+/// Shows a scene as a window does, by pictures where those pay, and sees to it that it looks as the paths do.
+#[cfg(test)]
+struct Easel {
+    view: Viewport,
+    board: Board<Picture>,
+    chosen: Raster<Picture>,
+    of: *const (Path<Pixels>, u32),
+    frame: Rect,
+    pixels: f64,
+    now: std::time::Instant,
+    random: u64,
+    known: std::collections::HashMap<*const Path<Pixels>, Corners>,
+    /// Frames by paths and by pictures, and pictures made.
+    frames: [usize; 2],
+    made: usize,
+    /// The zoom that the paths were last made for. Until what is shown is as good as it gets it may have lines as thin as another has them.
+    drawn: (f64, bool),
+    /// So that no other path gets the address of one in `known`.
+    held: Vec<Arc<Batch>>,
+}
+#[cfg(test)]
+impl Easel {
+    fn new(scene: &Scene, flipped: bool, pixels: f64) -> Self {
+        let frame = [20., 10., 420., 300.];
+        let mut view = Viewport::default();
+        view.flipped = flipped;
+        view.measure(frame);
+        view.fit(scene.bounds());
+        Self { view, board: Board::default(), chosen: Raster::default(), of: std::ptr::null(), frame, pixels, now: std::time::Instant::now(), random: 1, known: Default::default(), frames: [0; 2], made: 0, drawn: (0., false), held: vec![] }
+    }
+    /// Shows `shapes` both ways and compares them. How many pictures were made and whether more would be better, or None when there can be none.
+    fn compare(&mut self, shapes: &Shapes, raster: &mut Raster<Picture>, kind: u64) -> Option<(usize, bool)> {
+        let of = |known: &mut std::collections::HashMap<_, _>, path: &Path<Pixels>| -> Corners { known.entry(std::ptr::from_ref(path)).or_insert_with(|| triangles(path)).clone() };
+        let Some(ask) = shapes.ask(kind, self.frame, self.pixels, true) else {
+            assert!(shapes.put.turn != [1., 0.]);
+            self.frames[0] += 1;
+            return None;
+        };
+        let known = &mut self.known;
+        let shown = raster.show(&ask, &shapes.boxes(), self.now, &mut |which, scale, offset| {
+            Some(std::rc::Rc::new((which.iter().map(|&i| (of(known, shapes.paths[i].0), shapes.paths[i].1)).collect(), scale, offset)))
+        });
+        self.made += shown.built;
+        let Some(quads) = shown.quads else {
+            self.frames[0] += 1;
+            return Some((shown.built, shown.again));
+        };
+        self.frames[1] += 1;
+        let passing = (self.drawn.0 != ask.paths.scale || self.drawn.1) && shown.again;
+        self.drawn = (ask.paths.scale, passing);
+        let paths: Vec<_> = shapes.paths.iter().map(|(path, ink)| (of(known, path), *ink)).collect();
+        let [l, u, r, d] = ask.frame;
+        for _ in 0..if passing { 0 } else { 40 } {
+            let mut pick = |from: f64, to: f64| {
+                self.random = self.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                from + (to - from) * (self.random >> 40) as f64 / f64::from(1 << 24)
+            };
+            let p = [pick(l, r), pick(u, d)];
+            let itself = |p: XY| ink_at(&paths, ask.paths.project(ask.view.inverse(p)));
+            let under: Vec<_> = quads.iter().filter(|q| q.to[0] <= p[0] && p[0] < q.to[2] && q.to[1] <= p[1] && p[1] < q.to[3]).collect();
+            assert!(under.len() <= 1, "two pictures over each other");
+            let pictured = under.first().map_or([0.; 4], |q| {
+                let (paths, scale, offset) = &*q.tile;
+                let at = std::array::from_fn(|i| ((q.uv[i] + (q.uv[i + 2] - q.uv[i]) * (p[i] - q.to[i]) / (q.to[i + 2] - q.to[i])) * raster_tiles::SIDE - offset[i]) / scale);
+                ink_at(paths, at)
+            });
+            // Just on an edge either side is right.
+            let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+            let e = 2e-3;
+            assert!([[0., 0.], [e, e], [-e, e], [e, -e], [-e, -e]].iter().any(|[x, y]| near(itself([p[0] + x, p[1] + y]), pictured)), "at {p:?} there is {:?} and not {pictured:?}", itself(p));
+        }
+        Some((shown.built, shown.again))
+    }
+    /// One frame of the document, as `compare` has it.
+    fn document(&mut self, scene: &Scene, light: bool) -> Option<(usize, bool)> {
+        self.now += std::time::Duration::from_millis(8);
+        let (view, frame) = (self.view.clone(), self.frame);
+        ensure_mesh(None, &view, &view.cache, scene, frame);
+        let slot = view.cache.borrow();
+        let cache = slot.as_ref().unwrap();
+        self.held.extend(cache.mesh.blocks.iter().map(|b| b.drawn.clone()));
+        let mut board = std::mem::take(&mut self.board);
+        board.bring(scene, (0x10161e, light));
+        board.take_in(cache.whole().unwrap(), scene, &cache.mesh);
+        board.raster.begin(None);
+        let shown = self.compare(&cache.mesh.shapes(view.transform().moved(scene.shift), 0x10161e, light), &mut board.raster, 0);
+        self.board = board;
+        shown
+    }
+    /// Frames of it until it is as good as it gets, at most this many.
+    fn settle(&mut self, scene: &Scene, light: bool) -> usize {
+        let before = self.made;
+        let mut last = None;
+        for i in 0..200 {
+            last = self.document(scene, light);
+            if i > 0 && last.is_none_or(|(_, again)| !again) {
+                break;
+            }
+        }
+        assert!(last.is_none_or(|(_, again)| !again), "it never comes to rest");
+        self.made - before
+    }
+    /// One frame of what stands out.
+    fn chosen(&mut self, scene: &Scene) {
+        self.now += std::time::Duration::from_millis(8);
+        let t = self.view.transform().moved(scene.shift);
+        if !ensure_selection_cache(&self.view, scene, t, self.frame, false) {
+            return;
+        }
+        let view = self.view.clone();
+        let slot = view.selection.borrow();
+        let cache = slot.as_ref().unwrap();
+        if std::mem::replace(&mut self.of, cache.sel_batch.paths.as_ptr()) != self.of {
+            self.chosen = Raster::default();
+            self.known.clear();
+        }
+        let mut raster = std::mem::take(&mut self.chosen);
+        raster.begin(None);
+        for (_, shapes) in cache.shapes(scene, t) {
+            self.compare(&shapes, &mut raster, shapes.name());
+        }
+        self.chosen = raster;
+    }
+}
+/// Documents of every sort: a few large pours, a great many small things, dense text, and a sheet on paper. Each has about as much to draw
+/// as `count` tracks and pads have.
+#[cfg(test)]
+fn generated(count: u64) -> Vec<(&'static str, Scene, bool)> {
+    use super::{Item, class};
+    let side = (count as f64).sqrt().ceil().max(4.);
+    let at = |i: u64| [(i % side as u64) as f64 * 2., (i / side as u64) as f64 * 1.4];
+    let ink = [0xc83434ff, 0x4d7fc4c0, 0xc2c200ff, 0x34a853a0];
+    let item = |i: u64, layer: i32, shape: Shape| Item { id: i + 1, layer, color: ink[layer as usize % 4], shape };
+    // As many points as there would be shapes, in five areas that lie over each other.
+    let wave = |k: u64| -> Shape {
+        let n = (count * 2).max(40);
+        let corner = |i: u64| {
+            let a = i as f64 / n as f64 * TAU;
+            let r = side * (0.7 + 0.25 * (a * (n / 8) as f64).sin() * 0.3 + 0.02 * k as f64);
+            [side + r * a.cos() + k as f64 * 3., side * 0.7 + r * 0.7 * a.sin()]
+        };
+        Shape::Polygon((0..n).map(corner).collect(), 0.)
+    };
+    let mut pours = Scene::new((0..5).map(|k| Item { color: ink[k as usize % 4] & 0xffffff00 | 0x80, ..item(k, k as i32 % 3, wave(k)) }).collect());
+    pours.classes = [class::ZONES; 5].into();
+    let small = Scene::new((0..count).map(|i| {
+        let [x, y] = at(i * 7919 % count);
+        item(i, (i / 300 % 3) as i32, match i % 4 {
+            0 => Shape::Line([x, y], [x + 1.6, y + 0.9], 0.2),
+            1 => Shape::Circle([x, y], 0.5, 0.),
+            2 => Shape::Rect([x, y], [1.1, 0.6], (i % 7) as f64 * 15., 0.1),
+            _ => Shape::Arc([x, y], 0.8, 10., 200., 0.15),
+        })
+    }).collect());
+    let text = Scene::new((0..count / 16 + 2).map(|i| item(i, (i / 200 % 2) as i32, Shape::Text(at(i * 31 % count), format!("R{i} 4k7"), 0.9, (i % 4) as f64 * 90.))).collect());
+    let mut sheet = Scene::new((0..count / 12 + 1).flat_map(|i| {
+        let [x, y] = at(i * 12);
+        let wire = Shape::Line([x, y], [x + 5., y], 0.15);
+        [(0, Shape::Rect([x, y], [3., 1.], 0., 0.)), (1, wire), (2, Shape::Text([x, y], format!("U{i}"), 0.7, 0.))].map(|(k, shape)| item(i * 3 + k, k as i32, shape))
+    }).collect());
+    sheet.keep_fills = true;
+    vec![("large pours", pours, false), ("small items", small, false), ("text", text, false), ("sheet", sheet, true)]
+}
+
+/// Whatever is done to a document, and from wherever it is looked at, it looks the same by pictures as it does without.
+#[test]
+fn pictures_look_like_what_they_are_of_after_any_change() {
+    use super::Item;
+    let mut by_pictures = 0;
+    // (from 4000 on a mesh has cells)
+    for count in [60, 600, 4200] {
+        for (name, scene, light) in generated(count) {
+            for (flipped, pixels) in [(false, 2.), (true, 1.)].into_iter().take(if count > 1000 { 1 } else { 2 }) {
+                let mut scene = scene.clone();
+                let mut easel = Easel::new(&scene, flipped, pixels);
+                easel.settle(&scene, light);
+                let first = scene.clone();
+                let some = scene.items.len() / 2;
+                // What an edit may do with the list of shapes.
+                type Edit = fn(&mut Vec<Item>, usize);
+                let edits: [(&str, Edit); 6] = [
+                    ("add", |items, i| { let at = items[i].bounds(); items.push(Item { id: 1 << 40, layer: 2, color: 0xffffffc0, shape: Shape::Circle([at[0], at[1]], 1.5, 0.) }) }),
+                    ("delete", |items, i| drop(items.remove(i))),
+                    ("rotate", |items, i| { let [l, u, r, d] = items[i].bounds(); let (x, y) = ((l + r) * 0.5, (u + d) * 0.5); items[i].shape = Shape::Line([x, u], [x, d.max(y + 2.)], 0.3) }),
+                    ("property", |items, i| items[i].color = 0xff00ffb0),
+                    ("part", |items, i| for item in &mut items[i..] { if let Shape::Line(a, b, _) = &mut item.shape { a[0] += 0.7; b[0] += 0.7; } }),
+                    ("insert", |items, i| items.insert(i / 2, Item { id: 1 << 41, layer: 1, color: 0x00ffffff, shape: Shape::Line([0., 0.], [9., 6.], 0.4) })),
+                ];
+                for (edit, change) in edits.into_iter().step_by(if count > 1000 { 3 } else { 1 }) {
+                    let before = scene.clone();
+                    for undo in [false, true] {
+                        let mut items = before.items.to_vec();
+                        if !undo {
+                            change(&mut items, some);
+                        }
+                        let mut next = Scene::new(items);
+                        next.classes = if before.classes.len() == next.items.len() { before.classes.clone() } else { Arc::from([]) };
+                        scene.refresh_from(next);
+                        for _ in 0..2 {
+                            easel.document(&scene, light);
+                        }
+                        assert!(easel.settle(&scene, light) < 200, "{name} {edit}");
+                    }
+                }
+                // How it is shown.
+                for look in [|s: &mut Scene| _ = s.hidden.insert(1), |s: &mut Scene| s.hidden.clear(), |s: &mut Scene| s.sketch ^= 1, |s: &mut Scene| s.colors = [(0, 0x12ff34ff)].into()] {
+                    look(&mut scene);
+                    easel.settle(&scene, light);
+                }
+                easel.settle(&scene, !light);
+                // All of it somewhere else, before the document knows and after.
+                let by = [1.3, -0.45];
+                scene.shift = by;
+                easel.settle(&scene, light);
+                easel.view.zoom(screen([200., 150.]), 1.7);
+                easel.settle(&scene, light);
+                easel.view.zoom(screen([100., 90.]), 0.4);
+                easel.settle(&scene, light);
+                scene = first;
+                easel.settle(&scene, light);
+                by_pictures += easel.frames[1];
+            }
+        }
+    }
+    assert!(by_pictures > 200, "{by_pictures} frames");
+}
+/// So does what is selected, lit, carried, turned and dropped, of any document.
+#[test]
+fn what_stands_out_looks_the_same_by_pictures() {
+    use super::GpuCarryTransform;
+    let mut frames = [0; 2];
+    for count in [60, 600, 4200] {
+        for (_, scene, _) in generated(count) {
+            for flipped in [false, true] {
+                let ids: Vec<u64> = scene.items.iter().map(|i| i.id).collect();
+                for share in [20, 2, 1].into_iter().skip(if count > 1000 { 2 } else { 0 }) {
+                    let mut scene = scene.clone();
+                    let mut easel = Easel::new(&scene, flipped, 2.);
+                    let chosen: IdSet = ids.iter().copied().filter(|i| i % share == 0).collect();
+                    scene.selected = chosen.clone().into();
+                    scene.highlighted = ids.iter().copied().filter(|i| i % 11 == 3).collect();
+                    (0..3).for_each(|_| easel.chosen(&scene));
+                    let middle = easel.view.transform().inverse([220., 160.]);
+                    for (k, angle_deg) in [0., 0., 0., 90., 33., 0., 0.].into_iter().enumerate() {
+                        scene.carry = Some(GpuCarryTransform { delta: [k as f64 * 0.37, 1.], angle_deg, pivot_world: middle });
+                        easel.chosen(&scene);
+                    }
+                    scene.carry = None;
+                    scene.drop_at(chosen, [2.3, 1.]);
+                    (0..3).for_each(|_| easel.chosen(&scene));
+                    scene.selected.clear();
+                    (0..3).for_each(|_| easel.chosen(&scene));
+                    frames = [frames[0] + easel.frames[0], frames[1] + easel.frames[1]];
+                }
+            }
+        }
+    }
+    assert!(frames[0] > 100 && frames[1] > 100, "{frames:?}");
+}
+/// Any change leaves the pictures of what is elsewhere, and a move of everything leaves them all.
+#[test]
+fn a_change_makes_only_the_pictures_it_shows_in() {
+    // Much in little room, and far apart: each corner of it is in runs of its own.
+    let corners = [[0., 0.], [300., 0.], [0., 200.], [300., 200.]];
+    let items: Vec<super::Item> = (0..40_000u64).map(|i| {
+        let ([x, y], k) = (corners[(i / 10_000) as usize], i % 10_000);
+        let at = [x + (k % 100) as f64 * 0.4, y + (k / 100) as f64 * 0.3];
+        super::Item { id: i + 1, layer: (i / 10_000) as i32, color: 0xc83434ff, shape: Shape::Line(at, [at[0] + 0.3, at[1] + 0.2], 0.05) }
+    }).collect();
+    let mut scene = Scene::new(items.clone());
+    let (mut view, frame) = (Viewport::default(), [0., 0., 1500., 1000.]);
+    view.measure(frame);
+    view.fit(scene.bounds());
+    let (mut board, mut now) = (Board::<()>::default(), std::time::Instant::now());
+    let mut show = |scene: &Scene| -> usize {
+        ensure_mesh(None, &view, &view.cache, scene, frame);
+        let slot = view.cache.borrow();
+        let cache = slot.as_ref().unwrap();
+        board.bring(scene, (0, false));
+        board.take_in(cache.whole().unwrap(), scene, &cache.mesh);
+        let shapes = cache.mesh.shapes(view.transform().moved(scene.shift), 0, false);
+        let mut made = 0;
+        for _ in 0..200 {
+            now += std::time::Duration::from_millis(8);
+            board.raster.begin(None);
+            let shown = board.raster.show(&shapes.ask(0, frame, 2., true).unwrap(), &shapes.boxes(), now, &mut |_, _, _| Some(()));
+            made += shown.built;
+            if !shown.again {
+                break;
+            }
+        }
+        made
+    };
+    let all = show(&scene);
+    assert!(all >= 8 && show(&scene) == 0);
+    let line = |x: f64, y: f64| Shape::Line([x, y], [x + 0.3, y + 0.3], 0.05);
+    let edits: [(&str, Box<dyn Fn(&mut Vec<super::Item>)>); 5] = [
+        ("delete", Box::new(|i| drop(i.remove(25_000)))),
+        ("add", Box::new(|i| i.push(super::Item { id: 1 << 40, layer: 3, color: 0xffffffff, shape: line(310., 210.) }))),
+        ("rotate", Box::new(|i| i[7].shape = line(1., 0.1))),
+        ("property", Box::new(|i| i[39_000].color = 0x00ff00ff)),
+        ("insert", Box::new(|i| i.insert(10_050, super::Item { id: 1 << 41, layer: 1, color: 0xffffffff, shape: line(305., 5.) }))),
+    ];
+    for (name, edit) in &edits {
+        for undo in [false, true] {
+            let mut next = items.clone();
+            if !undo {
+                edit(&mut next);
+            }
+            scene.refresh_from(Scene::new(next));
+            let some = show(&scene);
+            assert!(some > 0 && some * 2 <= all, "{name}, undone {undo}: {some} of {all}");
+        }
+    }
+    // One layer is in one corner.
+    for hide in [true, false] {
+        if hide { scene.hidden.insert(2); } else { scene.hidden.clear(); }
+        let some = show(&scene);
+        assert!(some * 2 <= all, "{some} of {all}");
+    }
+    // No region changed, and the plane moved: by whole pixels here, so that what there is stays sharp.
+    let by = [20. / view.transform().scale, -10. / view.transform().scale];
+    scene.shift = by;
+    assert!(show(&scene) * 2 <= all);
+    let ready = scene.ready(moved_part(&scene, 0..u64::MAX, by), Some(by));
+    scene.shift = [0.; 2];
+    assert!(scene.land(ready));
+    assert_eq!(show(&scene), 0);
+}
+/// What frames cost in vertices, by pictures and without, for documents of several sorts and sizes, and how long a selection of all of it takes
+/// to make: `cargo test --lib -- --ignored --nocapture what_frames_cost`. With `KB_TEST_BOARD` also those of that board.
+#[test]
+#[ignore = "prints a table"]
+fn what_frames_cost() {
+    let mut all: Vec<(String, Scene)> = [300, 3000, 30_000, 100_000].into_iter().flat_map(|n| generated(n).into_iter().map(move |(name, scene, _)| (format!("{name} {n}"), scene))).collect();
+    if let Some(path) = std::env::var_os("KB_TEST_BOARD") {
+        all.push(("KB_TEST_BOARD".into(), crate::engine::Document::open(std::path::Path::new(&path)).unwrap().scene().unwrap()));
+    }
+    println!("{:<22}{:>10}{:>10}{:>10}{:>10}{:>10}{:>10}{:>12}{:>12}", "", "in sight", "frames", "still", "pan", "zoom", "most", "found ms", "made ms");
+    for (name, mut scene) in all {
+        let (view, frame) = (Viewport::default(), [0., 0., 1500., 950.]);
+        let mut view = view;
+        view.measure(frame);
+        view.fit(scene.bounds());
+        ensure_mesh(None, &view, &view.cache, &scene, frame);
+        let slot = view.cache.borrow();
+        let mesh = &slot.as_ref().unwrap().mesh;
+        let (mut raster, mut now) = (Raster::<()>::default(), std::time::Instant::now());
+        // (the same mesh all along, as a window has it within an octave)
+        let mut settled = false;
+        let mut cost = |t: Transform, settled: &mut bool| {
+            let shapes = mesh.shapes(t, 0, false);
+            now += std::time::Duration::from_millis(8);
+            raster.begin(None);
+            let (boxes, mut made) = (shapes.boxes(), 0);
+            let shown = raster.show(&shapes.ask(0, frame, 2., true).unwrap(), &boxes, now, &mut |which, _, _| { made += which.iter().map(|&i| boxes[i].1).sum::<usize>(); Some(()) });
+            *settled = !shown.again;
+            made + shown.quads.map_or_else(|| shapes.in_sight(frame).map(|p| p.0.vertex_count()).sum(), |q| q.len() * 6)
+        };
+        let t = view.transform();
+        let in_sight = mesh.shapes(t, 0, false).in_sight(frame).map(|p| p.0.vertex_count()).sum::<usize>();
+        let (mut first, mut frames) = (0, 0);
+        while !settled && frames < 400 {
+            first = first.max(cost(t, &mut settled));
+            frames += 1;
+        }
+        let still = cost(t, &mut settled);
+        let pan: Vec<usize> = (1..40).map(|i| cost(Transform { offset: [t.offset[0] - f64::from(i) * 6.5, t.offset[1]], ..t }, &mut settled)).collect();
+        let zoom: Vec<usize> = (1..40).map(|i| {
+            let z = 1.015f64.powi(i);
+            cost(Transform { scale: t.scale * z, offset: std::array::from_fn(|i| frame[i + 2] * 0.5 + (t.offset[i] - frame[i + 2] * 0.5) * z), ..t }, &mut settled)
+        }).collect();
+        let mean = |v: &[usize]| v.iter().sum::<usize>() / v.len();
+        scene.selected = scene.items.iter().map(|i| i.id).collect();
+        let mut times = [vec![], vec![]];
+        for _ in 0..9 {
+            let began = std::time::Instant::now();
+            let standing = standing(&scene);
+            times[0].push(began.elapsed().as_secs_f64() * 1e3);
+            let began = std::time::Instant::now();
+            _ = build_parallel_overlay_batch(&scene, mesh.transform, EVERYWHERE, &standing, false);
+            times[1].push(began.elapsed().as_secs_f64() * 1e3);
+        }
+        times.iter_mut().for_each(|t| t.sort_by(f64::total_cmp));
+        println!("{name:<22}{in_sight:>10}{frames:>10}{still:>10}{:>10}{:>10}{:>10}{:>12.2}{:>12.2}", mean(&pan), mean(&zoom), pan.iter().chain(&zoom).max().unwrap().max(&first), times[0][4], times[1][4]);
+    }
 }

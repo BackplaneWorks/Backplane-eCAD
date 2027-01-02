@@ -5,8 +5,26 @@ use super::{Rect, Scene, XY, view::Transform};
 const SIDE: usize = 16;
 /// The cell of what reaches over more than two of them, such as a long track.
 pub(super) const WIDE: u16 = (SIDE * SIDE) as u16;
-/// From this many shapes on a picture has cells.
+/// From this much work on a picture has cells: what 4000 tracks are.
 const LARGE: usize = 4000;
+/// How much of it there is in a shape.
+pub(super) fn work(shape: &super::Shape) -> usize {
+    match shape {
+        super::Shape::Polygon(v, _) => v.len(),
+        // Every line of a letter has round ends.
+        super::Shape::Strokes(lines, ..) => lines.iter().map(|l| l.len() * 6).sum(),
+        super::Shape::Text(_, words, ..) => words.len() * 8 * 6,
+        _ => 4,
+    }
+}
+/// Whether all of these together are worth cells. It looks at no more of them than it takes to tell.
+pub(super) fn is_large<'a>(shapes: impl IntoIterator<Item = &'a super::Shape>) -> bool {
+    let mut left = LARGE * 4;
+    shapes.into_iter().any(|shape| {
+        left = left.saturating_sub(work(shape));
+        left == 0
+    })
+}
 
 /// Where the cells are in a mesh.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,9 +37,9 @@ pub(super) struct Tiles {
 }
 
 impl Tiles {
-    /// For `count` shapes of `scene` drawn with `t`, of which `clip` is kept. None when they are few.
-    pub fn over(scene: &Scene, t: Transform, clip: Rect, count: usize) -> Option<Self> {
-        let [l, u, r, d] = scene.bounds.filter(|_| count > LARGE)?;
+    /// For shapes of `scene` drawn with `t`, of which `clip` is kept. None when they are not `large`.
+    pub fn over(scene: &Scene, t: Transform, clip: Rect, large: bool) -> Option<Self> {
+        let [l, u, r, d] = scene.bounds.filter(|_| large)?;
         let (a, b) = (t.project([l, u]), t.project([r, d]));
         let low: XY = std::array::from_fn(|i| a[i].min(b[i]).max(clip[i]));
         let high: XY = std::array::from_fn(|i| a[i].max(b[i]).min(clip[i + 2]));

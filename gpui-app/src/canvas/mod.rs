@@ -4,6 +4,7 @@ mod anchors;
 mod paint;
 pub(crate) mod pictures;
 mod places;
+mod raster_tiles;
 mod tiles;
 pub(crate) mod worksheet;
 mod presence;
@@ -1211,9 +1212,12 @@ impl Scene {
     }
     /// Which shapes belong to these: all of an item, or only what is drawn of a piece.
     pub fn held(&self, ids: &IdSet) -> Held {
-        let whole: IdSet = ids.iter().copied().filter(|id| !crate::engine::is_piece(*id)).collect();
-        let places = if whole.len() == ids.len() { IdSet::default() } else { self.pieces.iter().filter(|p| ids.contains(&p.1)).map(|p| p.0).collect() };
-        Held { whole, places }
+        // A copy of the whole set is much less work than another set of the same.
+        if !ids.iter().any(|id| crate::engine::is_piece(*id)) {
+            return Held { whole: ids.clone(), places: IdSet::default() };
+        }
+        let whole = ids.iter().copied().filter(|id| !crate::engine::is_piece(*id)).collect();
+        Held { whole, places: self.pieces.iter().filter(|p| ids.contains(&p.1)).map(|p| p.0).collect() }
     }
     /// The shapes of these, each with its place.
     pub fn among(&self, ids: &IdSet) -> impl Iterator<Item = (usize, &Item)> {
