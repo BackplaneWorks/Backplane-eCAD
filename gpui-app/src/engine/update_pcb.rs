@@ -89,9 +89,94 @@ pub(super) struct Node {
     kind: String,
 }
 
+/// A footprint that a part has or gets.
+struct Job<'a> {
+    /// Which of the parts it is for.
+    at: usize,
+    /// As the footprint sees it: another one of a variant has that variant's value and fields.
+    part: &'a Part,
+    fp: Sexpr,
+    /// Which one of the board it was.
+    old: Option<usize>,
+    kind: UpdateKind,
+    told: Vec<String>,
+    /// It is the one of the design, not of a variant.
+    stand_in: bool,
+}
+
+/// The engine's answer about the variants of a netlist.
+#[derive(Default, serde::Deserialize)]
+struct AskedVariants {
+    /// Only the parts with variants.
+    parts: Vec<VariantPart>,
+    list: String,
+    changed: bool,
+    lines: Vec<String>,
+    /// In small letters.
+    dropped: Vec<String>,
+    lost: bool,
+}
+#[derive(serde::Deserialize)]
+struct VariantPart {
+    reference: String,
+    others: Vec<OtherFootprint>,
+}
+#[derive(serde::Deserialize)]
+struct OtherFootprint {
+    lib: String,
+    comp: String,
+}
+#[derive(serde::Deserialize)]
+struct Finished {
+    footprints: Vec<String>,
+    lost: Vec<String>,
+}
+
+fn answer(op: &str, input: &Value) -> R<Value> {
+    let said = dispatch(op, input)?;
+    match said["error"].as_str() {
+        Some(e) => Err(e.into()),
+        None => Ok(said),
+    }
+}
+
+/// The parts with variants, each with the footprints that only variants ask for.
+fn other_parts(asked: &AskedVariants, netlist: &Sexpr, parts: &[Part], folder: &Path) -> R<BTreeMap<String, Vec<Part>>> {
+    let folder = folder.to_string_lossy();
+    let mut all = BTreeMap::new();
+    for of in &asked.parts {
+        let Some(part) = parts.iter().find(|p| p.reference == of.reference) else { continue };
+        let plain = netlist.get("components").and_then(|c| c.all("comp").find(|c| word(c, "ref") == of.reference)).and_then(|c| read_part(c, &folder));
+        let mut others = vec![];
+        for o in &of.others {
+            let comp = sexpr::parse(&o.comp).map_err(|e| format!("{}: {e}", of.reference))?;
+            let Some(mut other) = read_part(&comp, &folder) else { continue };
+            // What the sheets say of the part holds here too, where the variant says nothing.
+            let was = plain.as_ref().map(|p| p.flags.clone()).unwrap_or_default();
+            other.flags = part.flags.iter().map(|&(flag, on)| {
+                let of = |all: &[(&'static str, bool)]| all.iter().find(|f| f.0 == flag).map(|f| f.1);
+                let own = of(&other.flags);
+                (flag, if own == of(&was) { on } else { own.unwrap_or(on) })
+            }).collect();
+            (other.path, other.units, other.footprint) = (part.path.clone(), part.units.clone(), o.lib.clone());
+            others.push(other);
+        }
+        all.insert(of.reference.clone(), others);
+    }
+    Ok(all)
+}
+
+/// Whether the board's `lib` is the one that the schematic names, which may be without its library.
+fn same_library_part(lib: &str, named: &str) -> bool {
+    lib == named || !named.is_empty() && !named.contains(':') && lib.rsplit(':').next() == Some(named)
+}
+fn said_filters(fp: &Sexpr) -> String {
+    said(fp, "ki_fp_filters")
+}
+
 /// Properties the netlist adds for itself, or that are written elsewhere on a part.
 fn is_field(name: &str) -> bool {
-    !matches!(name, "Reference" | "Value" | "Footprint" | "Sheetname" | "Sheetfile" | "dnp" | "private")
+    !matches!(name, "Reference" | "Value" | "Footprint" | "Sheetname" | "Sheetfile" | "Component Class" | "dnp" | "private")
         && !name.starts_with("ki_")
         && !name.starts_with("exclude_from_")
 }
@@ -291,81 +376,86 @@ pub fn parse_kicad_netlist_text(text: &str) -> R<Sexpr> {
     Ok(root)
 }
 
+/// What a component of the netlist says, if it is for the board.
+fn read_part(c: &Sexpr, folder: &str) -> Option<Part> {
+    let own: Vec<(String, String)> = c.all("property").map(|p| (word(p, "name"), word(p, "value"))).collect();
+    // Match KiCad `board_netlist_updater.cpp:2349`: components marked `exclude_from_board`
+    // are skipped (and any existing footprint on the board is treated as extra).
+    if own.iter().any(|p| p.0 == "exclude_from_board") {
+        return None;
+    }
+    let said = |key: &str| own.iter().find(|p| p.0 == key).map(|p| p.1.clone()).unwrap_or_default();
+    // The list of fields is all that KiCad goes by: the last one of a name, and nothing that only the properties have.
+    // An older netlist may have no list.
+    let listed: Vec<(String, String)> = match c.get("fields") {
+        Some(all) => all.all("field").map(|f| (word(f, "name"), f.arg(1))).collect(),
+        None => own.clone(),
+    };
+    let mut fields: Vec<(String, String)> = vec![];
+    for (name, value) in listed {
+        match fields.iter_mut().find(|f| f.0 == name) {
+            Some(f) => f.1 = value,
+            None if is_field(&name) => fields.push((name, value)),
+            None => {}
+        }
+    }
+    for (key, name) in [("datasheet", "Datasheet"), ("description", "Description")] {
+        if let Some(v) = c.get(key).filter(|_| fields.iter().all(|f| f.0 != name)) {
+            fields.push((name.into(), v.arg(0)));
+        }
+    }
+    let file = said("Sheetfile");
+    // One id for each unit of the symbol, after the path of its sheet. Older engines wrote both as one.
+    let sheet = c.at(&["sheetpath", "tstamps"]).map(|s| s.arg(0)).unwrap_or_default();
+    let ids: Vec<String> = c
+        .get("tstamps")
+        .or_else(|| c.get("tstamp"))
+        .map(|t| (0..t.items().len().saturating_sub(1)).map(|i| t.arg(i)).collect())
+        .unwrap_or_default();
+    let links: Vec<String> = ids
+        .into_iter()
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| {
+            let raw = if id.starts_with('/') {
+                id
+            } else {
+                format!("{}/{id}", sheet.trim_end_matches('/'))
+            };
+            normalize_kiid_path(&raw)
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    Some(Part {
+        reference: word(c, "ref"),
+        value: word(c, "value"),
+        footprint: word(c, "footprint"),
+        path: links.first().cloned().unwrap_or_default(),
+        units: links,
+        sheet: c.at(&["sheetpath", "names"]).map(|s| s.arg(0)).unwrap_or_default(),
+        file: file.strip_prefix(folder).map(|f| f.trim_start_matches('/').to_owned()).unwrap_or(file),
+        // Match KiCad `board_netlist_updater.cpp:795,831,868,904` & `kicad_netlist_reader.cpp:455`:
+        // base component properties are presence-based even when `(value "0")` is written.
+        flags: vec![
+            ("dnp", own.iter().any(|p| p.0 == "dnp")),
+            ("exclude_from_bom", own.iter().any(|p| p.0 == "exclude_from_bom")),
+            ("exclude_from_sim", own.iter().any(|p| p.0 == "exclude_from_sim")),
+            ("exclude_from_pos_files", own.iter().any(|p| p.0 == "exclude_from_pos_files")),
+        ],
+        fields,
+    })
+}
+
 pub(super) fn read_netlist(n: &Sexpr, folder: &Path) -> R<(Vec<Part>, BTreeMap<(String, String), Node>)> {
     let folder = folder.to_string_lossy();
-    let mut parts = vec![];
-    for c in n.get("components").ok_or("The netlist lists no parts")?.all("comp") {
-        let own: Vec<(String, String)> = c.all("property").map(|p| (word(p, "name"), word(p, "value"))).collect();
-        // Match KiCad `board_netlist_updater.cpp:2349`: components marked `exclude_from_board`
-        // are skipped (and any existing footprint on the board is treated as extra).
-        if own.iter().any(|p| p.0 == "exclude_from_board") {
-            continue;
-        }
-        // KiCad lists the person's own fields in both places.
-        let listed = c.get("fields").into_iter().flat_map(|f| f.all("field")).map(|f| (word(f, "name"), f.arg(1)));
-        let said = |key: &str| own.iter().find(|p| p.0 == key).map(|p| p.1.clone()).unwrap_or_default();
-        let mut fields: Vec<(String, String)> = vec![];
-        for (name, value) in listed.chain(own.iter().cloned()) {
-            if is_field(&name) && fields.iter().all(|f| f.0 != name) {
-                fields.push((name, value));
-            }
-        }
-        for (key, name) in [("datasheet", "Datasheet"), ("description", "Description")] {
-            if let Some(v) = c.get(key) {
-                fields.push((name.into(), v.arg(0)));
-            }
-        }
-        let file = said("Sheetfile");
-        // One id for each unit of the symbol, after the path of its sheet. Older engines wrote both as one.
-        let sheet = c.at(&["sheetpath", "tstamps"]).map(|s| s.arg(0)).unwrap_or_default();
-        let ids: Vec<String> = c
-            .get("tstamps")
-            .or_else(|| c.get("tstamp"))
-            .map(|t| (0..t.items().len().saturating_sub(1)).map(|i| t.arg(i)).collect())
-            .unwrap_or_default();
-        let links: Vec<String> = ids
-            .into_iter()
-            .filter(|id| !id.trim().is_empty())
-            .map(|id| {
-                let raw = if id.starts_with('/') {
-                    id
-                } else {
-                    format!("{}/{id}", sheet.trim_end_matches('/'))
-                };
-                normalize_kiid_path(&raw)
-            })
-            .filter(|p| !p.is_empty())
-            .collect();
-        parts.push(Part {
-            reference: word(c, "ref"),
-            value: word(c, "value"),
-            footprint: word(c, "footprint"),
-            path: links.first().cloned().unwrap_or_default(),
-            units: links,
-            sheet: c.at(&["sheetpath", "names"]).map(|s| s.arg(0)).unwrap_or_default(),
-            file: file.strip_prefix(&*folder).map(|f| f.trim_start_matches('/').to_owned()).unwrap_or(file),
-            // Match KiCad `board_netlist_updater.cpp:795,831,868,904` & `kicad_netlist_reader.cpp:455`:
-            // base component properties are presence-based even when `(value "0")` is written.
-            flags: vec![
-                ("dnp", own.iter().any(|p| p.0 == "dnp")),
-                ("exclude_from_bom", own.iter().any(|p| p.0 == "exclude_from_bom")),
-                ("exclude_from_sim", own.iter().any(|p| p.0 == "exclude_from_sim")),
-                ("exclude_from_pos_files", own.iter().any(|p| p.0 == "exclude_from_pos_files")),
-            ],
-            fields,
-        });
-    }
+    let parts = n.get("components").ok_or("The netlist lists no parts")?.all("comp").filter_map(|c| read_part(c, &folder)).collect();
     let mut nodes = BTreeMap::new();
     for net in n.get("nets").ok_or("The netlist lists no nets")?.all("net") {
         let Some(name) = effective_net_name(net) else {
             continue;
         };
         for p in net.all("node") {
-            let mut kind = word(p, "pintype");
-            if name.starts_with("unconnected-(") && !kind.contains("no_connect") {
-                kind += "+no_connect";
-            }
-            let node = Node { net: name.clone(), function: word(p, "pinfunction"), kind };
+            // Only a pin with a no-connect flag says so; the name of its net does not tell.
+            let node = Node { net: name.clone(), function: word(p, "pinfunction"), kind: word(p, "pintype") };
             nodes.insert((word(p, "ref"), word(p, "pin")), node);
         }
     }
@@ -456,7 +546,7 @@ pub(super) fn set_flag(fp: &mut Sexpr, flag: &str, on: bool) -> bool {
     match fp.get_mut("attr") {
         Some(a) if on => a.items_mut().push(atom(flag)),
         Some(a) => a.items_mut().retain(|w| w.text() != flag),
-        None => fp.set(list("attr", [atom(flag)])),
+        None => super::quick_edits::add_attr(fp, flag),
     }
     // An empty list does not read back.
     fp.items_mut().retain(|c| c.key() != "attr" || c.items().len() > 1);
@@ -623,7 +713,8 @@ impl Doc {
         // `exclude_from_sim` in footprint `(attr ...)` was introduced in board format `20260828`
         // (`pcb_io_kicad_sexpr.h:220`, `footprint_format.rs:245`). Never write or clear it on
         // pre-20260828 boards (such as KiCad 10 `20260206`) so KiCad 10 can still load them.
-        let supports_exclude_from_sim = self.file_version()? >= 20260828;
+        let version = self.file_version()?;
+        let supports_exclude_from_sim = version >= 20260828;
         let (mut parts, nodes) = read_netlist(netlist, &self.folder)?;
         for p in &mut parts {
             let drawn = sheets.drawn.remove(&p.reference).unwrap_or_default();
@@ -644,111 +735,103 @@ impl Doc {
                 p.units.push(p.path.clone());
             }
         }
+        let asked = self.asked_variants(netlist, version)?;
+        let others = other_parts(&asked, netlist, &parts, &self.folder)?;
         let mut out = BoardUpdate { revision: self.rev, ..Default::default() };
         let mut there: Vec<(Raw, Sexpr)> = vec![];
         for t in self.items.iter().filter(|t| t.kind == KB_ITEM_FOOTPRINT) {
             there.push((*t, self.expression(*t)?));
         }
-        let mut by_path: BTreeMap<String, usize> = BTreeMap::new();
-        let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (i, (_, fp)) in there.iter().enumerate() {
             let path = normalize_kiid_path(&word(fp, "path"));
             if !path.is_empty() {
-                by_path.entry(path).or_insert(i);
+                by_path.entry(path).or_default().push(i);
             }
-            by_name.entry(said(fp, "Reference").to_ascii_uppercase()).or_insert(i);
+            by_name.entry(said(fp, "Reference").to_ascii_uppercase()).or_default().push(i);
         }
 
         // What each net's pads are on afterwards.
         let mut became: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut used = BTreeSet::new();
-        let mut added: Vec<(usize, &Part, Sexpr)> = vec![];
-        let mut part_fps: Vec<(usize, String)> = vec![];
-        for (part_idx, part) in parts.iter().enumerate() {
-            let line = |kind, detail| UpdateLine {
-                kind,
-                reference: part.reference.clone(),
-                value: part.value.clone(),
-                footprint: part.footprint.clone(),
-                detail,
-            };
+        // Footprints of a part that none of its variants asks for any more.
+        let mut stale = BTreeSet::new();
+        let mut jobs: Vec<Job> = vec![];
+        for (at, part) in parts.iter().enumerate() {
             let ref_upper = part.reference.to_ascii_uppercase();
-            let found = if options.relink {
-                by_name.get(&ref_upper)
+            let named = by_name.get(&ref_upper).cloned().unwrap_or_default();
+            let found: Vec<usize> = if options.relink {
+                named
             } else if part.units.is_empty() {
                 // Never silently remove and re-add an existing footprint when the netlist omits
                 // timestamps: fall back to reference matching with a warning.
-                let hit = by_name.get(&ref_upper);
-                if hit.is_some() {
+                if !named.is_empty() {
                     out.warnings.push(format!(
                         "{} has no timestamp link in the netlist; matched by reference",
                         part.reference
                     ));
                 }
-                hit
+                named
             } else {
-                part.units.iter().find_map(|u| by_path.get(u))
+                part.units.iter().filter_map(|u| by_path.get(u)).flatten().copied().collect()
             };
-            let Some(&i) = found.filter(|i| !used.contains(*i)) else {
-                if part.footprint.is_empty() {
-                    out.warnings.push(format!("{} has no footprint", part.reference));
-                    continue;
-                }
-                match self.footprint(&part.footprint, [0.; 2], 0.) {
-                    Ok(mut fp) => {
-                        bring_up(&mut fp, part, &nodes, &mut |_, _| {});
-                        let fp_uuid = word(&fp, "uuid").to_ascii_lowercase();
-                        if !fp_uuid.is_empty() {
-                            part_fps.push((part_idx, fp_uuid));
-                        }
-                        added.push((part_idx, part, fp));
-                        out.lines.push(line(UpdateKind::Add, "new part".into()));
-                    }
-                    Err(e) => out.warnings.push(format!("{}: {} cannot be read: {e}", part.reference, part.footprint)),
-                }
-                continue;
-            };
-            used.insert(i);
-            let old = &there[i].1;
-            let fp_uuid = word(old, "uuid").to_ascii_lowercase();
+            let others = others.get(&part.reference);
+            let free = |used: &BTreeSet<usize>, fits: &dyn Fn(&str) -> bool| found.iter().copied().find(|i| !used.contains(i) && fits(&there[*i].1.arg(0)));
+            // The footprint of the design first, then those that only variants ask for.
+            let hit = free(&used, &|lib| !part.footprint.is_empty() && same_library_part(lib, &part.footprint))
+                .or_else(|| free(&used, &|lib| others.is_none_or(|o| o.iter().all(|p| !same_library_part(lib, &p.footprint)))));
+            used.extend(hit);
+            jobs.extend(self.taken_up(at, part, hit, &there, &nodes, options, &mut became, &mut out));
+            for other in others.into_iter().flatten() {
+                let hit = free(&used, &|lib| same_library_part(lib, &other.footprint));
+                used.extend(hit);
+                let job = self.taken_up(at, other, hit, &there, &nodes, options, &mut became, &mut out);
+                jobs.extend(job.map(|j| Job { stand_in: false, ..j }));
+            }
+            if options.replace && others.is_some() {
+                stale.extend(found);
+            }
+        }
+        self.finish_parts(&mut jobs, &there, netlist, &asked, version, &mut out)?;
+        let mut added: Vec<(&Part, Sexpr)> = vec![];
+        let mut part_fps: Vec<(usize, String)> = vec![];
+        for job in jobs {
+            let fp_uuid = word(job.old.map_or(&job.fp, |i| &there[i].1), "uuid").to_ascii_lowercase();
             if !fp_uuid.is_empty() {
-                part_fps.push((part_idx, fp_uuid));
+                part_fps.push((job.at, fp_uuid));
             }
-            let mut fp = old.clone();
-            let mut kind = UpdateKind::Change;
-            let mut told = vec![];
-            if !part.footprint.is_empty() && fp.arg(0) != part.footprint {
-                if !options.replace {
-                    out.warnings.push(format!("{} keeps {}; the schematic names {}", part.reference, fp.arg(0), part.footprint));
-                } else {
-                    let mut named = old.clone();
-                    board_edits::by_uuid(&mut named);
-                    let old = &named;
-                    match self.exchanged(old, &part.footprint) {
-                        Ok(new) => {
-                            told.push(format!("{} → {}", fp.arg(0), part.footprint));
-                            fp = new;
-                            kind = UpdateKind::Replace;
-                        }
-                        Err(e) => out.warnings.push(format!("{}: {} cannot be read: {e}", part.reference, part.footprint)),
-                    }
-                }
+            if job.old.is_some_and(|i| job.fp == there[i].1) {
+                continue;
             }
-            if kind == UpdateKind::Replace {
-                // The new pads have no net yet; the old ones tell where the copper was.
-                bring_up(&mut old.clone(), part, &nodes, &mut |a, b| {
-                    became.entry(a.into()).or_default().insert(b.into());
-                });
-                bring_up(&mut fp, part, &nodes, &mut |_, _| {});
+            out.lines.push(UpdateLine {
+                kind: job.kind,
+                reference: job.part.reference.clone(),
+                value: job.part.value.clone(),
+                footprint: job.part.footprint.clone(),
+                detail: job.told.join(", "),
+            });
+            if job.old.is_some() {
+                out.batch.put.push(job.fp);
             } else {
-                told.extend(bring_up(&mut fp, part, &nodes, &mut |a, b| {
-                    became.entry(a.into()).or_default().insert(b.into());
-                }));
+                added.push((job.part, job.fp));
             }
-            if fp != *old {
-                out.lines.push(line(kind, told.join(", ")));
-                out.batch.put.push(fp);
+        }
+        for (i, (_, fp)) in there.iter().enumerate() {
+            let gone = |v: &Sexpr| v.key() == "variant" && asked.dropped.contains(&word(v, "name").to_lowercase());
+            if used.contains(&i) || stale.contains(&i) || options.delete_extra && !has(fp, "board_only") && !fp.flag("locked") || !fp.items().iter().any(gone) {
+                continue;
             }
+            let mut fp = fp.clone();
+            fp.items_mut().retain(|v| !gone(v));
+            out.lines.push(UpdateLine {
+                kind: UpdateKind::Change,
+                reference: said(&fp, "Reference"),
+                value: said(&fp, "Value"),
+                footprint: fp.arg(0),
+                detail: "variants".into(),
+            });
+            out.batch.put.push(fp);
         }
 
         let mut extra = 0;
@@ -757,13 +840,18 @@ impl Doc {
             if used.contains(&i) || has(fp, "board_only") {
                 continue;
             }
-            if !options.delete_extra {
+            let spare = stale.contains(&i);
+            if !options.delete_extra && !spare {
                 extra += 1;
                 continue;
             }
             let reference = said(fp, "Reference");
             if fp.flag("locked") {
-                out.warnings.push(format!("{reference} is not in the schematic, but it is locked and stays"));
+                out.warnings.push(if spare {
+                    format!("No variant of {reference} uses {} any more, but it is locked and stays", fp.arg(0))
+                } else {
+                    format!("{reference} is not in the schematic, but it is locked and stays")
+                });
                 continue;
             }
             out.lines.push(UpdateLine {
@@ -771,7 +859,7 @@ impl Doc {
                 reference,
                 value: said(fp, "Value"),
                 footprint: fp.arg(0),
-                detail: "not in the schematic".into(),
+                detail: if spare { "no variant uses it".into() } else { "not in the schematic".into() },
             });
             let fp_uuid = word(fp, "uuid").to_ascii_lowercase();
             if !fp_uuid.is_empty() {
@@ -788,8 +876,8 @@ impl Doc {
         }
 
         self.rename_copper(&became, &nodes, &mut out)?;
-        let added_for_layout: Vec<(&Part, Sexpr)> = added.into_iter().map(|(_, p, fp)| (p, fp)).collect();
-        self.lay_out(added_for_layout, &mut out);
+        self.lay_out(added, &mut out);
+        self.list_variants(&asked, &mut out)?;
         if options.transfer_groups {
             let groups = if !sheets.groups.is_empty() {
                 sheets.groups
@@ -806,6 +894,163 @@ impl Doc {
             )?;
         }
         Ok(out)
+    }
+
+    /// A footprint of the part: the one of the board, which is exchanged when it is another, or a new one.
+    #[allow(clippy::too_many_arguments)]
+    fn taken_up<'a>(
+        &mut self, at: usize, part: &'a Part, hit: Option<usize>, there: &[(Raw, Sexpr)], nodes: &BTreeMap<(String, String), Node>,
+        options: UpdateOptions, became: &mut BTreeMap<String, BTreeSet<String>>, out: &mut BoardUpdate,
+    ) -> Option<Job<'a>> {
+        let Some(i) = hit else {
+            if part.footprint.is_empty() {
+                out.warnings.push(format!("{} has no footprint", part.reference));
+                return None;
+            }
+            return match self.footprint(&part.footprint, [0.; 2], 0.) {
+                Ok(mut fp) => {
+                    bring_up(&mut fp, part, nodes, &mut |_, _| {});
+                    Some(Job { at, part, fp, old: None, kind: UpdateKind::Add, told: vec!["new part".into()], stand_in: true })
+                }
+                Err(e) => {
+                    out.warnings.push(format!("{}: {} cannot be read: {e}", part.reference, part.footprint));
+                    None
+                }
+            };
+        };
+        let old = &there[i].1;
+        let mut fp = old.clone();
+        let mut kind = UpdateKind::Change;
+        let mut told = vec![];
+        if !part.footprint.is_empty() && fp.arg(0) != part.footprint {
+            if !options.replace {
+                out.warnings.push(format!("{} keeps {}; the schematic names {}", part.reference, fp.arg(0), part.footprint));
+            } else {
+                let mut named = old.clone();
+                board_edits::by_uuid(&mut named);
+                match self.exchanged(&named, &part.footprint) {
+                    Ok(new) => {
+                        told.push(format!("{} → {}", fp.arg(0), part.footprint));
+                        fp = new;
+                        kind = UpdateKind::Replace;
+                    }
+                    Err(e) => out.warnings.push(format!("{}: {} cannot be read: {e}", part.reference, part.footprint)),
+                }
+            }
+        }
+        let mut moved = |a: &str, b: &str| {
+            became.entry(a.into()).or_default().insert(b.into());
+        };
+        if kind == UpdateKind::Replace {
+            // The new pads have no net yet; the old ones tell where the copper was.
+            bring_up(&mut old.clone(), part, nodes, &mut moved);
+            bring_up(&mut fp, part, nodes, &mut |_, _| {});
+        } else {
+            told.extend(bring_up(&mut fp, part, nodes, &mut moved));
+        }
+        Some(Job { at, part, fp, old: Some(i), kind, told, stand_in: true })
+    }
+
+    /// The design variants of a netlist.
+    fn asked_variants(&self, netlist: &Sexpr, version: i64) -> R<AskedVariants> {
+        let had = self.section("variants").map(|s| s.compact()).unwrap_or_default();
+        if had.is_empty() && !netlist.get("components").is_some_and(|c| c.all("comp").any(|c| c.get("variants").is_some())) && netlist.get("variants").is_none() {
+            return Ok(AskedVariants::default());
+        }
+        let said = answer("NetlistVariants", &serde_json::json!({ "version": version, "netlist": netlist.compact(), "had": had }))?;
+        serde_json::from_value(said).map_err(|e| format!("The variants of the netlist: {e}"))
+    }
+
+    /// Filters, jumpers, component classes, units and variants of the footprints, as the command for agents writes them.
+    fn finish_parts(&self, jobs: &mut [Job], there: &[(Raw, Sexpr)], netlist: &Sexpr, asked: &AskedVariants, version: i64, out: &mut BoardUpdate) -> R<()> {
+        let comps: BTreeMap<String, &Sexpr> = netlist.get("components").into_iter().flat_map(|c| c.all("comp")).map(|c| (word(c, "ref"), c)).collect();
+        let mut parts = vec![];
+        for of_part in jobs.chunk_by(|a, b| a.at == b.at) {
+            let footprints: Vec<_> = of_part
+                .iter()
+                .map(|j| {
+                    let now = j.fp.compact();
+                    let was = j.old.map_or(String::new(), |i| if there[i].1 == j.fp { now.clone() } else { there[i].1.compact() });
+                    serde_json::json!({ "was": was, "now": now, "stand_in": j.stand_in })
+                })
+                .collect();
+            let comp = comps.get(&of_part[0].part.reference).ok_or("The netlist lost a part")?;
+            parts.push(serde_json::json!({ "comp": comp.compact(), "footprints": footprints }));
+        }
+        let said = answer("NetlistFinish", &serde_json::json!({ "version": version, "parts": parts, "dropped": asked.dropped }))?;
+        let said: Finished = serde_json::from_value(said).map_err(|e| format!("The parts of the netlist: {e}"))?;
+        if said.footprints.len() != jobs.len() {
+            return Err("The engine did not answer for every part".into());
+        }
+        for (job, text) in jobs.iter_mut().zip(&said.footprints).filter(|(_, t)| !t.is_empty()) {
+            let now = sexpr::parse(text).map_err(|e| format!("{}: {e}", job.part.reference))?;
+            if job.kind == UpdateKind::Change {
+                let parts = |fp: &Sexpr, keys: &[&str]| -> Vec<Sexpr> { fp.items().iter().filter(|c| keys.contains(&c.key())).cloned().collect() };
+                for (keys, what) in [
+                    (&["duplicate_pad_numbers_are_jumpers", "jumper_pad_groups"][..], "jumper pads"),
+                    (&["component_classes"], "component classes"),
+                    (&["units"], "units"),
+                    (&["variant"], "variants"),
+                ] {
+                    if parts(&job.fp, keys) != parts(&now, keys) {
+                        job.told.push(what.into());
+                    }
+                }
+                if said_filters(&job.fp) != said_filters(&now) {
+                    job.told.push("footprint filters".into());
+                }
+                // One that only a variant places is marked so in the end.
+                if has(&now, "dnp") {
+                    job.told.retain(|t| t != "dnp off");
+                }
+            }
+            job.fp = now;
+        }
+        // What every part has, as its units, is no news each time.
+        let mut lost: BTreeMap<&str, usize> = BTreeMap::new();
+        for line in &said.lost {
+            let what = line.split_once(": ").and_then(|l| l.1.split_once(". The board has")).map_or(line.as_str(), |l| l.0);
+            if what != "unit metadata" {
+                *lost.entry(what).or_default() += 1;
+            }
+        }
+        for (what, n) in lost {
+            out.warnings.push(format!("Left out on {n} {}, as the format of this board has no place for it: {what}", if n == 1 { "part" } else { "parts" }));
+        }
+        if asked.lost {
+            out.warnings.push("Left out, as the format of this board has no place for them: design variants".into());
+        }
+        Ok(())
+    }
+
+    /// The board's own list of variants.
+    fn list_variants(&self, asked: &AskedVariants, out: &mut BoardUpdate) -> R<()> {
+        if !asked.changed {
+            return Ok(());
+        }
+        for line in &asked.lines {
+            let name = line.find('\'').zip(line.rfind('\'')).and_then(|(a, b)| line.get(a + 1..b)).unwrap_or_default();
+            let what = if line.starts_with("Added") {
+                "design variant added"
+            } else if line.starts_with("Removed") {
+                "design variant removed"
+            } else {
+                "description of the design variant"
+            };
+            out.lines.push(UpdateLine { kind: UpdateKind::Change, reference: name.into(), value: String::new(), footprint: String::new(), detail: what.into() });
+        }
+        if out.lines.is_empty() {
+            // Only their order.
+            return Ok(());
+        }
+        if asked.list.is_empty() {
+            let mut raw: Raw = unsafe { std::mem::zeroed() };
+            (raw.uuid_hi, raw.uuid_lo) = sections::section_id("variants")?;
+            out.batch.gone.push(raw);
+        } else {
+            out.batch.put.push(sexpr::parse(&asked.list).map_err(|e| format!("The list of variants: {e}"))?);
+        }
+        Ok(())
     }
 
     /// Tracks, vias and zones follow a net whose pads all went to one other.

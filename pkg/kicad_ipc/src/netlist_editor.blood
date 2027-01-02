@@ -1,0 +1,142 @@
+namespace kicad_ipc;
+
+// What the editor asks when it brings a board up to a netlist. It writes the fields, nets and groups itself, and has the rest from here,
+// so that it comes out as with the ImportNetlist command.
+
+@derive(std.Json)
+priv struct VariantsAsked {
+    version: i64
+    netlist: str
+    /// The board's own list, or nothing.
+    had: str = ""
+}
+
+/// A footprint that only variants of a part ask for, and the symbol as it is for that one.
+@derive(std.Json)
+priv struct OtherFootprint { lib: str, comp: str }
+
+@derive(std.Json)
+priv struct VariantPart {
+    reference: str
+    others: Vec<OtherFootprint>
+}
+
+@derive(std.Json)
+priv struct VariantsSaid {
+    /// Parts with variants.
+    parts: Vec<VariantPart>
+    /// The new list, which is empty when the board has none afterwards.
+    list: str = ""
+    changed: bool = false
+    lines: Vec<str>
+    /// Variants that the board has no more.
+    dropped: Vec<str>
+    /// The board's format has no place for them.
+    lost: bool = false
+}
+
+@derive(std.Json)
+priv struct FinishedFootprint {
+    /// As it was on the board, or nothing for a new one.
+    was: str = ""
+    now: str
+    /// It is the one of the design, under whatever name.
+    stand_in: bool = true
+}
+
+@derive(std.Json)
+priv struct FinishedPart { comp: str, footprints: Vec<FinishedFootprint> }
+
+@derive(std.Json)
+priv struct FinishAsked {
+    version: i64
+    parts: Vec<FinishedPart>
+    dropped: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct FinishSaid {
+    /// For each footprint in order its new text, or nothing when it stays as it was given.
+    footprints: Vec<str>
+    /// What the format of the board has no place for, by part: a line for each.
+    lost: Vec<str>
+}
+
+/// Something given is not an S-expression.
+priv struct Unreadable {}
+
+/// The answer to `op`, or none when it is not one of these.
+pub fn for_editor(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op == "NetlistVariants" {
+        let asked = std.json.decode<VariantsAsked>(input)?
+        return .Some(editor_variants(asked) catch { _ => EDITOR_UNREADABLE.clone() })
+    }
+    if op == "NetlistFinish" {
+        let asked = std.json.decode<FinishAsked>(input)?
+        return .Some(editor_finish(asked) catch { _ => EDITOR_UNREADABLE.clone() })
+    }
+    .None
+}
+
+priv const EDITOR_UNREADABLE: str = "{\"error\":\"The netlist or a footprint cannot be read\"}"
+
+priv fn editor_tree(text: str) -> kicad_sexpr.Tree fails { Unreadable } { kicad_sexpr.tree(text) catch { _ => fail Unreadable {} } }
+
+priv fn editor_variants(q: VariantsAsked) -> str fails { Unreadable } {
+    let source = editor_tree(q.netlist)?
+    let said = VariantsSaid { parts: [], lines: [], dropped: [] }
+    let old = q.version < VARIANTS_SINCE
+    if source.find("components") is .Some(comps) {
+        for comp in comps.items() {
+            if comp.head() != "comp" { continue }
+            let asked = asked_variants(comp)
+            if asked.is_empty() { continue }
+            if old { said.lost = true; continue }
+            let base = comp.value("footprint", 0)
+            let part = VariantPart { reference: comp.value("ref", 0), others: [] }
+            for lib in asked_footprints(asked, base) { part.others.push(OtherFootprint { lib: lib.clone(), comp: as_variant(comp, asked, lib, base).pretty() }) }
+            said.parts.push(move part)
+        }
+    }
+    if old { return std.json.encode(said) }
+    let had = pdoc_read_variants("(kicad_pcb ${q.had})")
+    let (list, lines) = listed_variants(source, had)
+    for h in had { if !list.any(|l: (str, str)| l.0.lower() == h.0.lower()) { said.dropped.push(h.0.lower()) } }
+    said.changed = list != had
+    said.lines = move lines
+    said.list = pdoc_render_variants(list)
+    std.json.encode(said)
+}
+
+priv fn editor_finish(q: FinishAsked) -> str fails { Unreadable } {
+    let out = FinishSaid { footprints: [], lost: [] }
+    let gone: Set<str> = Set.new()
+    for d in q.dropped { let _ = gone.insert(d.lower()) }
+    let r = PartRules { dry: false, fields: true, drop_others: false, version: q.version }
+    for part in q.parts {
+        let comp = editor_tree(part.comp)?
+        let places: Vec<PartPlace> = []
+        let changed: Vec<bool> = []
+        for f in part.footprints {
+            let now = editor_tree(f.now)?
+            let o = PartTold { fp: now.clone(), lines: [] }
+            let who = part_field_text(now, "Reference")
+            part_filters(mut o, comp, who, r)
+            part_jumper_pads(mut o, comp, who, r)
+            let grouped = part_grouped(comp, o.fp, r)
+            for l in o.lines { if l.starts_with("Not stored") { out.lost.push(l.clone()) } }
+            for l in grouped.lines { if l.starts_with("Not stored") { out.lost.push(l.clone()) } }
+            changed.push(o.changed || grouped.changed || f.was != f.now)
+            places.push(PartPlace { fp: grouped.fp.clone(), had: if f.was.is_empty() { [] } else { own_variants(editor_tree(f.was)?) }, stand_in: f.stand_in })
+        }
+        let asked: Vec<AskedVariant> = if q.version < VARIANTS_SINCE { [] } else { asked_variants(comp) }
+        let (done, said) = variants_applied(asked, places, comp.value("footprint", 0), r)
+        for l in said { if l.starts_with("Not stored") { out.lost.push(l.clone()) } }
+        for i in 0..done.len() {
+            let drop = has_variant(done[i], gone)
+            if !(changed[i] || !said.is_empty() || drop) { out.footprints.push(""); continue }
+            out.footprints.push(if drop { without_variants(done[i], gone).pretty() } else { done[i].pretty() })
+        }
+    }
+    std.json.encode(out)
+}

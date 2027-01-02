@@ -276,16 +276,7 @@ priv fn part_passed_on(comp: kicad_sexpr.Tree, start: kicad_sexpr.Tree, link: st
         o.fp = part_set(o.fp, x.0, if x.1.is_empty() { .None } else { .Some(kicad_sexpr.strings(x.0, [x.1.clone()])) })
         o.changed = true
     }
-    let filters = part_says(comp, "ki_fp_filters") ?? ""
-    let had_filters = ""
-    let rest: Vec<kicad_sexpr.Tree> = []
-    for x in o.fp.items() { if x.head() == "property" && x.raw_arg_is_word() { had_filters = x.arg(1) } else { rest.push(x.clone()) } }
-    if had_filters != filters {
-        o.lines.push("$update $who footprint filters to '${part_html(filters)}'.")
-        o.fp = .List(move rest)
-        if !filters.is_empty() { o.fp = part_put(o.fp, .List([kicad_sexpr.atom("property"), kicad_sexpr.atom("ki_fp_filters"), kicad_sexpr.quoted(filters)])) }
-        o.changed = true
-    }
+    part_filters(mut o, comp, who, r)
 
     if r.fields {
         for m in [("exclude_from_bom", "'exclude from BOM' fabrication"), ("exclude_from_sim", "'exclude from simulation'"),
@@ -300,30 +291,51 @@ priv fn part_passed_on(comp: kicad_sexpr.Tree, start: kicad_sexpr.Tree, link: st
             o.fp = part_mark(o.fp, m.0, on)
             o.changed = true
         }
-        let same = comp.value("duplicate_pin_numbers_are_jumpers", 0) == "1"
-        if same != (o.fp.value("duplicate_pad_numbers_are_jumpers", 0) == "yes") {
-            if r.version < JUMPERS_SINCE { o.lines.push(part_too_new(who, "'duplicate pad numbers are jumpers' attribute", r)) } else {
-                o.lines.push("${if same { add } else { remove }} $who 'duplicate pad numbers are jumpers' attribute.")
-                o.fp = part_set(o.fp, "duplicate_pad_numbers_are_jumpers", .Some(kicad_sexpr.atoms("duplicate_pad_numbers_are_jumpers", [if same { "yes" } else { "no" }])))
-                o.changed = true
-            }
-        }
-        let groups = part_jumpers(comp.find("jumper_pin_groups"), true)
-        if groups != part_jumpers(o.fp.find("jumper_pad_groups"), false) {
-            if r.version < JUMPERS_SINCE { o.lines.push(part_too_new(who, "jumper pad groups", r)) } else {
-                o.lines.push("$update $who jumper pad groups")
-                let made: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("jumper_pad_groups")]
-                for g in groups {
-                    let pads: Vec<kicad_sexpr.Tree> = []
-                    for p in g { pads.push(kicad_sexpr.quoted(p)) }
-                    made.push(.List(move pads))
-                }
-                o.fp = part_set(o.fp, "jumper_pad_groups", if groups.is_empty() { .None } else { .Some(.List(move made)) })
-                o.changed = true
-            }
-        }
+        part_jumper_pads(mut o, comp, who, r)
     }
     o
+}
+
+/// The footprint filters of the symbol.
+priv fn part_filters(mut o: PartTold, comp: kicad_sexpr.Tree, who: str, r: PartRules) {
+    let update = if r.dry { "Update" } else { "Updated" }
+    let filters = part_says(comp, "ki_fp_filters") ?? ""
+    let had_filters = ""
+    let rest: Vec<kicad_sexpr.Tree> = []
+    for x in o.fp.items() { if x.head() == "property" && x.raw_arg_is_word() { had_filters = x.arg(1) } else { rest.push(x.clone()) } }
+    if had_filters != filters {
+        o.lines.push("$update $who footprint filters to '${part_html(filters)}'.")
+        o.fp = .List(move rest)
+        if !filters.is_empty() { o.fp = part_put(o.fp, .List([kicad_sexpr.atom("property"), kicad_sexpr.atom("ki_fp_filters"), kicad_sexpr.quoted(filters)])) }
+        o.changed = true
+    }
+}
+
+/// Pads that are joined inside the part.
+priv fn part_jumper_pads(mut o: PartTold, comp: kicad_sexpr.Tree, who: str, r: PartRules) {
+    let (update, add, remove) = if r.dry { ("Update", "Add", "Remove") } else { ("Updated", "Added", "Removed") }
+    let same = comp.value("duplicate_pin_numbers_are_jumpers", 0) == "1"
+    if same != (o.fp.value("duplicate_pad_numbers_are_jumpers", 0) == "yes") {
+        if r.version < JUMPERS_SINCE { o.lines.push(part_too_new(who, "'duplicate pad numbers are jumpers' attribute", r)) } else {
+            o.lines.push("${if same { add } else { remove }} $who 'duplicate pad numbers are jumpers' attribute.")
+            o.fp = part_set(o.fp, "duplicate_pad_numbers_are_jumpers", .Some(kicad_sexpr.atoms("duplicate_pad_numbers_are_jumpers", [if same { "yes" } else { "no" }])))
+            o.changed = true
+        }
+    }
+    let groups = part_jumpers(comp.find("jumper_pin_groups"), true)
+    if groups != part_jumpers(o.fp.find("jumper_pad_groups"), false) {
+        if r.version < JUMPERS_SINCE { o.lines.push(part_too_new(who, "jumper pad groups", r)) } else {
+            o.lines.push("$update $who jumper pad groups")
+            let made: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("jumper_pad_groups")]
+            for g in groups {
+                let pads: Vec<kicad_sexpr.Tree> = []
+                for p in g { pads.push(kicad_sexpr.quoted(p)) }
+                made.push(.List(move pads))
+            }
+            o.fp = part_set(o.fp, "jumper_pad_groups", if groups.is_empty() { .None } else { .Some(.List(move made)) })
+            o.changed = true
+        }
+    }
 }
 
 // Our boards keep their format, where KiCad would write its own.

@@ -437,3 +437,29 @@ fn netlist_sheet_identifiers_and_repeated_instances() {
         assert!(checked_netlist(&tree, &short).is_err());
     }
 }
+
+#[test]
+fn the_fields_of_a_part_are_those_of_its_list() {
+    let read = |comp: &str| {
+        let part = read_part(&parse(comp).unwrap(), "").unwrap();
+        part.fields.into_iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join(" ")
+    };
+    // Only the properties have "Loose". The last "Datasheet" counts, and the one outside the list does not.
+    let listed = r#"(comp (ref "R1") (value "1k") (datasheet "old") (description "words")
+        (fields (field (name "Datasheet") "first") (field (name "Tol") "5%") (field (name "Datasheet")) (field (name "Footprint") "L:A"))
+        (property (name "Loose") (value "x")) (property (name "Tol") (value "1%")))"#;
+    assert_eq!(read(listed), "Datasheet= Tol=5% Description=words");
+    // KiCad 5 has no list.
+    let older = r#"(comp (ref "R1") (value "1k") (datasheet "old") (property (name "Loose") (value "x")) (property (name "dnp")))"#;
+    assert_eq!(read(older), "Loose=x Datasheet=old");
+}
+
+#[test]
+fn a_new_mark_stands_before_the_variants() {
+    let mut fp = parse(r#"(footprint "L:A" (layer "F.Cu") (property "Reference" "R1") (variant (name "V") (exclude_from_bom yes)) (embedded_fonts no))"#).unwrap();
+    assert!(set_flag(&mut fp, "dnp", true));
+    let order: Vec<_> = fp.items().iter().map(|c| c.key().to_owned()).collect();
+    let at = |key: &str| order.iter().position(|k| k == key).unwrap();
+    assert!(at("property") < at("attr") && at("attr") < at("variant"), "{}", fp.compact());
+    assert!(set_flag(&mut fp, "dnp", false) && fp.get("attr").is_none());
+}

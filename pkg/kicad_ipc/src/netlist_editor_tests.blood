@@ -1,0 +1,55 @@
+namespace kicad_ipc;
+
+priv const EDITOR_COMP: str = "(comp (ref \"R1\") (value \"1k\") (footprint \"L:A\") (property (name \"ki_fp_filters\") (value \"R_*\")) (component_classes (class \"HV\"))
+ (jumper_pin_groups (group (pin \"2\") (pin \"1\"))) (units (unit (name \"A\") (pins (pin (num \"1\")) (pin (num \"2\")))))
+ (variants (variant (name \"V\") (fields (field (name \"Footprint\") \"L:B\") (field (name \"Value\") \"2k\")))))"
+
+priv fn editor_finished(version: i64, was: [str], now: [str]) -> FinishSaid {
+    let all: Vec<FinishedFootprint> = []
+    for i in 0..now.len() { all.push(FinishedFootprint { was: was[i].clone(), now: now[i].clone(), stand_in: i == 0 }) }
+    let q = FinishAsked { version, parts: [FinishedPart { comp: EDITOR_COMP.clone(), footprints: move all }], dropped: [] }
+    let reply = (for_editor("NetlistFinish", std.json.encode(q)) catch { _ => .None }) ?? ""
+    std.json.decode<FinishSaid>(reply) catch { _ => FinishSaid { footprints: [], lost: ["bad"] } }
+}
+
+test "the editor gets the variants of a netlist, and the rest of what it says of a part" {
+    let net = "(export (components $EDITOR_COMP) (variants (variant (name \"V\"))))"
+    let reply = (for_editor("NetlistVariants", std.json.encode(VariantsAsked { version: 20261031, netlist: net.clone(), had: "(variants (variant (name \"Old\")))" })) catch { _ => .None }) ?? ""
+    let said = std.json.decode<VariantsSaid>(reply) catch { _ => VariantsSaid { parts: [], lines: [], dropped: [] } }
+    assert said.parts.len() == 1 && said.parts[0].reference == "R1" && said.parts[0].others.len() == 1
+    assert said.parts[0].others[0].lib == "L:B" && said.parts[0].others[0].comp.contains("2k") && !said.parts[0].others[0].comp.contains("1k")
+    assert said.changed && said.list.contains("\"V\"") && said.dropped == ["old"] && said.lines == ["Added variant 'V'.", "Removed variant 'Old'."]
+
+    let base = "(footprint \"L:A\" (layer \"F.Cu\") (uuid \"u\") (property \"Reference\" \"R1\" (at 0 0)) (property \"Value\" \"1k\" (at 0 1)) (attr smd) (pad \"1\" smd rect))"
+    let other = base.replace("L:A", "L:B").replace("\"u\"", "\"w\"")
+    let done = editor_finished(20261031, [base.clone(), ""], [base.clone(), other.clone()])
+    assert done.lost.is_empty() && done.footprints.len() == 2
+    for f in done.footprints { assert f.contains("ki_fp_filters") && f.contains("(class \"HV\")") && f.contains("jumper_pad_groups") && f.contains("(unit") && f.contains("(pad \"1\"") }
+    let (a, b) = (kicad_sexpr.tree(done.footprints[0]) ?? kicad_sexpr.atom("bad"), kicad_sexpr.tree(done.footprints[1]) ?? kicad_sexpr.atom("bad"))
+    assert !part_is_marked(a, "dnp") && part_is_marked(b, "dnp")
+    assert own_variants(a).len() == 1 && (own_variants(a)[0].marks.lookup("dnp") ?? false)
+    assert own_variants(b).len() == 1 && !(own_variants(b)[0].marks.lookup("dnp") ?? true)
+    // Nothing the second time. The editor first gives every footprint the marks of the symbol, so the other one comes without its own.
+    let again = editor_finished(20261031, done.footprints, [done.footprints[0].clone(), part_mark(b, "dnp", false).pretty()])
+    assert again.footprints == done.footprints
+}
+
+test "the editor is told what an older board has no place for" {
+    let base = "(footprint \"L:A\" (layer \"F.Cu\") (uuid \"u\") (property \"Reference\" \"R1\" (at 0 0)))"
+    let done = editor_finished(20240108, [base.clone()], [base.clone()])
+    assert done.footprints.len() == 1 && !done.footprints[0].contains("class") && !done.footprints[0].contains("variant") && done.footprints[0].contains("ki_fp_filters")
+    assert done.lost.len() == 3
+    let net = "(export (components $EDITOR_COMP) (variants (variant (name \"V\"))))"
+    let reply = (for_editor("NetlistVariants", std.json.encode(VariantsAsked { version: 20240108, netlist: net.clone(), had: "" })) catch { _ => .None }) ?? ""
+    assert reply.contains("\"lost\":true") && !reply.contains("\"changed\":true")
+}
+
+test "a variant without its own mark is as the part, also when the part was not marked before" {
+    let text = "(footprint \"L:A\" (layer \"F.Cu\") (uuid \"1\") (property \"Reference\" \"R1\") (property \"Value\" \"1k\") (attr smd) (variant (name \"beta\") (dnp yes) (exclude_from_bom yes)))"
+    let was = text.replace(" (attr smd)", "")
+    let now = text.replace("(attr smd)", "(attr dnp)")
+    let comp = "(comp (ref \"R1\") (value \"1k\") (footprint \"L:A\") (fields) (property (name \"dnp\")) (variants (variant (name \"beta\") (property (name \"exclude_from_bom\") (value \"1\")) (fields (field (name \"Value\") \"20\")))))"
+    let asked = std.json.encode(FinishAsked { version: 20261031, parts: [FinishedPart { comp, footprints: [FinishedFootprint { was, now }] }] })
+    let said = (for_editor("NetlistFinish", asked) catch { _ => .None }) ?? ""
+    assert said.contains("variant") && !said.contains("(dnp")
+}

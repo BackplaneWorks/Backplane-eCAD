@@ -1574,8 +1574,11 @@ impl Doc {
         }
         let mut keys = vec![];
         for n in &batch.put {
-            let identity = identity(n);
-            let key = uuid_words(&identity.ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
+            let key = if self.kind == KB_DOC_BOARD && n.key() == "variants" {
+                sections::section_id("variants")?
+            } else {
+                uuid_words(&identity(n).ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?
+            };
             if keys.contains(&key) {
                 return Err("Duplicate item UUID".into());
             }
