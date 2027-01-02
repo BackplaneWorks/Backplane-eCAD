@@ -53,6 +53,7 @@ impl Review {
         let mut shown = self.scene.clone();
         shown.hidden = scene.hidden.clone();
         shown.keep_fills = scene.keep_fills;
+        shown.shift = scene.shift;
         shown
     }
 }

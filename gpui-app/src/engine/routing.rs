@@ -961,6 +961,7 @@ impl Document {
     }
     /// The same with the place on the grid that is nearest to `at`.
     pub fn route_start_on(&mut self, at: XY, grid: Option<XY>, layer: &str, reach: impl Into<Joining>) -> Result<Start, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.route_start(&self.path, at, grid, layer, reach.into())
     }
@@ -968,6 +969,7 @@ impl Document {
     pub fn route_lead(
         &mut self, net: &str, layer: &str, sizes: [f64; 3], from: XY, to: XY, raw: XY, bend: impl Into<Bend>, way: Way, reach: impl Into<Joining>,
     ) -> Result<Lead, String> {
+        self.settle();
         let _turn = agents::person();
         let sizes = Sizes { width: sizes[0], via: sizes[1], drill: sizes[2] };
         self.engine.route_lead(net, layer, sizes, from, to, raw, bend.into(), way, reach.into())
@@ -975,21 +977,25 @@ impl Document {
     /// What a route in hand, or both halves of a pair, becomes on the layer it goes on to. Asks the
     /// rules that were read when it started. None where they say nothing.
     pub fn sizes_on(&mut self, net: &str, mate: Option<&str>, layer: &str, at: XY) -> Result<Option<Ruled>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.sizes_on(net, mate, layer, at)
     }
     /// The size and hole that the rules want of such a via on `net` at `at`. None where they say nothing.
     pub fn via_sizes(&mut self, net: &str, layer: &str, at: XY, span: &Span) -> Result<Option<[f64; 2]>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.via_sizes(net, layer, at, span)
     }
     /// The same where what can be pushed gives way.
     pub fn via_pushes(&mut self, net: &str, at: XY, sizes: [f64; 3], span: Option<&Span>) -> Result<bool, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.via_pushes(net, at, Sizes { width: sizes[0], via: sizes[1], drill: sizes[2] }, span)
     }
     /// A via of `sizes` that goes all the way through, or else `span`.
     pub fn via_fits(&mut self, net: &str, at: XY, sizes: [f64; 3], span: Option<&Span>) -> Result<bool, String> {
+        self.settle();
         let _turn = agents::person();
         if let Some(span) = span {
             return self.engine.span_fits(net, at, span);

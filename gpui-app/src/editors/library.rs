@@ -1656,7 +1656,7 @@ fn to_segment(p: XY, a: XY, b: XY) -> f64 {
     (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
 }
 
-fn distance(shape: &Shape, p: XY) -> f64 {
+pub(super) fn distance(shape: &Shape, p: XY) -> f64 {
     let outline = |v: &[XY]| {
         (0..v.len()).map(|i| to_segment(p, v[i], v[(i + 1) % v.len()])).fold(f64::INFINITY, f64::min)
     };

@@ -44,6 +44,7 @@ impl Scene {
     }
     /// The nearest such point within `reach` of `at`, optionally restricted to `only_layer`.
     pub fn anchor_on(&self, at: XY, reach: f64, only_layer: Option<i32>) -> Option<XY> {
+        let at = self.under(at);
         let mut best = (reach, None);
         for (i, (item, [x, y, r, b])) in self.items.iter().zip(self.boxes.iter()).enumerate() {
             if at[0] < x - reach || at[0] > r + reach || at[1] < y - reach || at[1] > b + reach {
@@ -65,7 +66,7 @@ impl Scene {
                 }
             }
         }
-        best.1.map(|p| p.map(tidy))
+        best.1.map(|[x, y]: XY| [x + self.shift[0], y + self.shift[1]].map(tidy))
     }
 }
 

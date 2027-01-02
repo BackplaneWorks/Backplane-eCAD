@@ -3715,7 +3715,8 @@ impl Tools {
             if !is_held || !scene.shows(i) {
                 return None;
             }
-            let ends = [goes(item.id, t.text), if self.selection.contains(&item.id) { goes(item.id, t.home) } else { t.home }];
+            let [text, home] = [t.text, t.home].map(|p| [p[0] + scene.shift[0], p[1] + scene.shift[1]]);
+            let ends = [goes(item.id, text), if self.selection.contains(&item.id) { goes(item.id, home) } else { home }];
             (ends[0] != ends[1]).then(|| Item { id: 0, layer: i32::MAX, color: TETHER, shape: Shape::Line(ends[0], ends[1], 1. / px_per_mm.max(1e-6)) })
         }).collect()
     }

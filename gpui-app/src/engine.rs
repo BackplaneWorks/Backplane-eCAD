@@ -625,6 +625,11 @@ pub struct Document {
     steps: steps::Steps,
     /// Why some of what was to be worked out again stays as it was, not yet told.
     kept: Vec<String>,
+    /// Moves that are still being made, and what became of those that are.
+    pending: Option<deferred::Pending>,
+    landed: Option<deferred::Landed>,
+    #[cfg(test)]
+    waits: usize,
 }
 
 /// A file being written while its document is worked on. Dropped unfinished, the file stays as it was.
@@ -945,6 +950,14 @@ trait Session {
     fn give_up(&mut self);
     fn reader(&self) -> Reader;
     /// `None` when something else was read since `reader`.
+    /// A second one to work with on another thread while this stays as it is. It goes before this does.
+    fn twin(&self) -> Box<dyn Session + Send>;
+    /// All that was read and done since, for the one this is a twin of. Nothing is left here.
+    fn read_since(&mut self, base: u64) -> Result<Reader, String>;
+    /// Whether all of these are there, on a board, and none is locked.
+    fn movable(&self, ids: &[u64]) -> bool;
+    /// Whether nothing generated is known on the board. Asks nobody.
+    fn no_stacks(&self) -> bool;
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)>;
     /// End the claim that refused the person. Gives its holder.
     fn take_over(&mut self) -> Result<String, String>;
@@ -1545,6 +1558,10 @@ impl Document {
             notice: None,
             steps: Default::default(),
             kept: vec![],
+            pending: None,
+            landed: None,
+            #[cfg(test)]
+            waits: 0,
         };
         // A board that cannot be mended can still be looked at.
         doc.notice = doc.mutate(Actor::Person, Step::Edit, |engine, id| engine.mend_places(id, path)).unwrap_or_else(|e| {
@@ -1611,7 +1628,7 @@ impl Document {
         let engine = origin.view()?;
         let revision = engine.revision();
         let path = place.path().clone();
-        let mut doc = Self { path, saved: SavePoint::at(place.opened), based: place.saved.load(Ordering::Relaxed), place, engine, stamp, news: vec![], displaced: vec![], notice: None, steps, kept: vec![] };
+        let mut doc = Self { path, saved: SavePoint::at(place.opened), based: place.saved.load(Ordering::Relaxed), place, engine, stamp, news: vec![], displaced: vec![], notice: None, steps, kept: vec![], pending: None, landed: None, #[cfg(test)] waits: 0 };
         // The log tells what was done, and the steps know which revision was which step.
         if revision != doc.place.opened {
             let saved = doc.place.saved.load(Ordering::Relaxed);
@@ -1667,6 +1684,9 @@ impl Document {
     }
     /// Whether the person has something to undo, and to redo.
     pub fn steps(&self) -> (bool, bool) {
+        if self.has_pending_commit() {
+            return (true, false);
+        }
         (self.user_step(false).is_some(), self.user_step(true).is_some())
     }
     pub fn history(&self) -> &steps::Steps {
@@ -1674,12 +1694,14 @@ impl Document {
     }
     /// Takes back the last step as if it had never been.
     pub fn take_back(&mut self) -> Result<(), String> {
+        self.settle();
         self.undo()?;
         self.steps.forget();
         Ok(())
     }
     /// Resolve an editable top-level UUID or an unambiguous reference.
     pub fn find(&mut self, address: &str) -> Result<u64, String> {
+        self.settle();
         let _turn = agents::person();
         let found = self.engine.find(address);
         if found.is_err() && self.behind()? {
@@ -1691,6 +1713,7 @@ impl Document {
     }
     /// What the canvas draws for a review. Ask again after an edit.
     pub fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.review(focus)
     }
@@ -1709,6 +1732,7 @@ impl Document {
     }
     /// What an edit that places something would place, as it looks after the flips and turns that follow it.
     pub fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.ghost(edits)
     }
@@ -1719,6 +1743,7 @@ impl Document {
     }
     /// The shapes of the hidden pins and the hidden fields of a sheet.
     pub fn unseen(&mut self, pins: bool, icons: bool, fields: bool) -> Result<Vec<Item>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.unseen(pins, icons, fields)
     }
@@ -1734,16 +1759,19 @@ impl Document {
     }
     /// What a net class would know the net of an item by. A bus is all of its nets.
     pub fn class_net(&mut self, id: u64) -> Result<Option<String>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.class_net(id)
     }
     /// Exact bus/labeled/local-name classification of a schematic item for Create Bus Alias.
     pub fn bus_alias_item(&mut self, id: u64) -> Result<Option<BusAliasItem>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.bus_alias_item(id)
     }
     /// Resolved schematic highlight target (bus or scalar net) for an item under the cursor.
     pub fn sch_highlight_target(&mut self, id: u64) -> Result<Option<SchHighlightTarget>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.sch_highlight_target(id)
     }
@@ -1755,21 +1783,25 @@ impl Document {
         self.engine.nets_of_pins()
     }
     pub fn sch_highlight_nets_for(&mut self, conn: &str, bus_members: bool) -> Result<Vec<String>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.sch_highlight_nets_for(conn, bus_members)
     }
     /// The nets of the board, or of the whole project of a schematic.
     pub fn all_nets(&mut self) -> Result<Vec<String>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.all_nets()
     }
     /// The pins of all symbols on the sheet, with the label that each has to itself.
     pub fn swappable(&mut self) -> Result<std::sync::Arc<Vec<Swappable>>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.swappable()
     }
     /// The pins of the sheets on this one, each by the number it is selected by.
     pub fn sheet_pin_spots(&mut self) -> Result<Vec<(u64, PinSpot)>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.sheet_pin_spots()
     }
@@ -1821,11 +1853,13 @@ impl Document {
     }
     /// The labels that change places when these units of a part exchange theirs.
     pub fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.unit_labels(ids)
     }
     /// The nets in a bus as its sheet names them, and the point of it nearest to `near`.
     pub fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.bus_nets(id, near)
     }
@@ -1848,6 +1882,7 @@ impl Document {
     /// The document for this thread alone, up to date with what agents did. Hold it for as long as
     /// the answer to one call matters to the next.
     pub fn turn(&mut self) -> Result<agents::Turn, String> {
+        self.settle();
         let turn = agents::person();
         self.follow_name();
         agents::hand_over(self.engine.handle())?;
@@ -1863,6 +1898,10 @@ impl Document {
         }
         self.rebase()?;
         Ok(turn)
+    }
+    /// For what is known here and no move changes: `turn`, unless moves are still being made.
+    fn turn_unless_moving(&mut self) -> Result<Option<agents::Turn>, String> {
+        if self.has_pending_commit() { Ok(None) } else { self.turn().map(Some) }
     }
     /// Another view or an agent has saved it, perhaps as it was some steps ago: changes count from there now.
     fn rebase(&mut self) -> Result<(), String> {
@@ -1893,6 +1932,7 @@ impl Document {
     /// Items are changed by UUID, so only an edit that looks at what is under a point needs to
     /// catch up first.
     fn turn_for(&mut self, edit: &Edit) -> Result<agents::Turn, String> {
+        self.settle();
         match edit {
             Edit::Move { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::SetProperty { .. } => {
                 let turn = agents::person();
@@ -1904,10 +1944,17 @@ impl Document {
     }
     /// The document for this thread alone, as it was last read. `None` when someone else has it.
     pub fn turn_now(&self) -> Option<agents::Turn> {
+        if self.has_pending_commit() {
+            return None;
+        }
         agents::person_now()
     }
     /// Whether agents have changed it since it was read.
     pub fn behind(&mut self) -> Result<bool, String> {
+        // Its own moves are no news.
+        if self.has_pending_commit() {
+            return Ok(false);
+        }
         // Should the engine have been too busy for it when this was opened.
         agents::hand_over(self.engine.handle())?;
         if !self.served() {
@@ -1923,6 +1970,10 @@ impl Document {
     /// What the names of the nets on this sheet have to be looked up for, which can take a second in a large
     /// project. `None` when they are known, and on a board.
     pub fn nets_wanted(&self) -> Option<NetsKey> {
+        // Only a board has moves that are still being made.
+        if self.has_pending_commit() {
+            return None;
+        }
         let _turn = agents::person();
         self.engine.nets_wanted()
     }
@@ -1934,6 +1985,7 @@ impl Document {
         self.engine.install_nets(reader)
     }
     pub fn install(&mut self, reader: Reader) {
+        self.settle();
         self.follow_name();
         if let Some((changes, unsaved)) = self.engine.install(reader) {
             self.took(changes, unsaved);
@@ -2035,6 +2087,7 @@ impl Document {
     }
     /// Stop agents from editing it, before it is closed. Not while another view shows it.
     pub fn withdraw(&mut self) {
+        self.settle();
         if self.engine.views() < 2 {
             agents::withdraw(self.engine.handle());
         }
@@ -2071,6 +2124,7 @@ impl Document {
         areas: &[[f64; 4]],
         ttl_ms: u64,
     ) -> Result<u64, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine
             .claim(Actor::from_optional(actor)?, ids, areas, ttl_ms)
@@ -2081,31 +2135,42 @@ impl Document {
         token: u64,
         ttl_ms: u64,
     ) -> Result<(), String> {
+        self.settle();
         let _turn = agents::person();
         self.engine
             .heartbeat(Actor::from_optional(actor)?.blood_id(), token, ttl_ms)
     }
     pub fn release(&mut self, actor: Option<&str>, token: u64) -> Result<(), String> {
+        self.settle();
         let _turn = agents::person();
         self.engine
             .release(Actor::from_optional(actor)?.blood_id(), token)
     }
     /// The event page keeps Blood's native UUIDs and nanometres.
     pub fn changes(&mut self, since: u64, limit: u32) -> Result<Value, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.changes(since, limit)
     }
+    /// `changes` for another thread, whose turn comes after the person's.
+    pub fn changes_later(&self, since: u64, limit: u32) -> impl FnOnce() -> Result<Value, String> + Send + 'static {
+        let handle = self.engine.handle();
+        move || blood::changes_of(handle, since, limit)
+    }
     pub fn conflict(&mut self, actor: Option<&str>) -> Result<Value, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine
             .conflict(Actor::from_optional(actor)?.blood_id())
     }
     pub fn notices(&mut self, actor: Option<&str>, clear: bool) -> Result<Value, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine
             .notices(Actor::from_optional(actor)?.blood_id(), clear)
     }
     pub fn hold(&mut self, id: u64, on: bool) -> Result<(), String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.hold(id, on)
     }
@@ -2145,7 +2210,7 @@ impl Document {
     }
 
     pub fn dirty(&mut self) -> bool {
-        if self.structure_dirty() || self.keeping() {
+        if self.has_pending_commit() || self.structure_dirty() || self.keeping() {
             return true;
         }
         if self.served() {
@@ -2234,6 +2299,7 @@ impl Document {
         Ok(())
     }
     pub fn save(&mut self) -> Result<(), String> {
+        self.settle();
         let _turn = agents::person();
         self.follow_name();
         self.save_as(&self.path.clone())
@@ -2241,6 +2307,7 @@ impl Document {
     /// Saves over the file whatever it holds now, or where it was when it is gone: the person was told that someone
     /// else wrote it, and chose this. As atomic as any save, and a protected file is still refused.
     pub fn save_force(&mut self) -> Result<(), String> {
+        self.settle();
         let _turn = agents::person();
         self.follow_name();
         self.save_to(&self.path.clone(), true)
@@ -2305,6 +2372,7 @@ impl Document {
     /// references in each. `path` is the full one, from the root's UUID on. True when the scene has to be read again.
     /// Draws again with what the project file says now.
     pub fn reread_project(&mut self) -> Result<(), String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.reread_project()
     }
@@ -2366,6 +2434,7 @@ impl Document {
         self.engine.take_redrawn()
     }
     pub fn scene(&mut self) -> Result<Scene, String> {
+        self.settle();
         self.engine.scene()
     }
     pub fn hit(&mut self, at: XY, tolerance_mm: f64) -> Result<Option<u64>, String> {
@@ -2408,14 +2477,17 @@ impl Document {
     }
     /// Every net of a board: its class, its parts and its length.
     pub fn net_rows(&mut self) -> Result<Vec<NetRow>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.net_rows(&self.path)
     }
     /// The nets of the last read board that still miss connections.
     pub fn unrouted(&mut self) -> Result<Vec<Unrouted>, String> {
+        self.settle();
         self.engine.unrouted()
     }
     pub fn loose(&mut self, ids: &[u64]) -> Result<Vec<Loose>, String> {
+        self.settle();
         self.engine.loose(ids)
     }
     pub fn targets(&mut self, net: &str, from: XY) -> Result<Vec<XY>, String> {
@@ -2423,6 +2495,7 @@ impl Document {
     }
     /// What a track of `net` that starts at `from` on `layer` can end on.
     pub(crate) fn route_targets(&mut self, net: &str, from: XY, layer: Option<&str>) -> Result<Vec<RouteTarget>, String> {
+        self.settle();
         self.engine.targets(net, from, layer)
     }
     /// Only electrical anchors and admissible copper terminate a route.
@@ -2435,7 +2508,8 @@ impl Document {
     }
     /// Return the selection-filter kind and the item's lock state.
     pub fn kind(&mut self, id: u64) -> Result<(String, bool), String> {
-        let _turn = agents::person();
+        // A move does not change it, and it is known here.
+        let _turn = (!self.has_pending_commit()).then(agents::person);
         let (kind, locked) = self.engine.kind(id)?;
         let kind = match kind.as_str() {
             "segment" => "track".to_owned(),
@@ -2454,26 +2528,31 @@ impl Document {
     }
     /// The `Reference` in `properties_now`. That of a footprint is read once and holds until the board changes.
     pub fn reference_of(&mut self, id: u64) -> Result<Option<String>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.reference_of(id)
     }
     /// The footprints of a board that `scene` has, in no special order, as they were when it was last read.
     pub fn part_lines(&mut self, scene: &Scene) -> Result<Vec<PartLine>, String> {
         let _span = crate::profiler::scope("engine", "part_lines");
+        self.settle();
         let _turn = agents::person();
         self.engine.part_lines(scene)
     }
     /// Net name and number of pads, including nets with no assigned pads.
     pub fn nets(&mut self) -> Result<Vec<(String, usize)>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.nets()
     }
     /// Where the pads of these parts are, by the part's reference and the pad's net.
     pub fn pads_of(&mut self, parts: &BTreeSet<String>) -> Result<HashMap<(String, String), Vec<XY>>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.pads_of(parts)
     }
     pub fn net_items(&mut self, name: &str) -> Result<Vec<u64>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.net_items(name)
     }
@@ -2483,6 +2562,7 @@ impl Document {
         step: Step,
         f: impl Fn(&mut dyn Session, &str) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.settle();
         let _turn = agents::person();
         agents::hand_over(self.engine.handle())?;
         let before = self.engine.revision();
@@ -2614,6 +2694,9 @@ impl Document {
         self.engine.pad_place(id)
     }
     pub fn whole_stacks(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
+        if self.has_pending_commit() && self.engine.no_stacks() {
+            return Ok(ids.to_vec());
+        }
         let _turn = self.turn()?;
         self.engine.whole_stacks(ids)
     }
@@ -2624,11 +2707,13 @@ impl Document {
     }
     /// What a stack put down at `at`, or on the grid at `grid`, starts on. `stack_fits` goes by its net's rules.
     pub fn stack_footing(&mut self, stack: &Stack, at: XY, grid: XY, reach: f64) -> Result<via_stacks::Footing, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.stack_footing(stack, at, grid, reach)
     }
     /// Whether the first `steps` vias of a stack have room, and the tracks between them.
     pub fn stack_fits(&mut self, net: &str, stack: &Stack, steps: usize) -> Result<bool, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.stack_fits(net, stack, steps)
     }
@@ -2753,19 +2838,19 @@ impl Document {
         Ok(self.engine.child_group_in(id, entered))
     }
     pub fn is_group_ancestor(&mut self, ancestor: u64, descendant: u64) -> Result<bool, String> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_unless_moving()?;
         Ok(self.engine.is_group_ancestor(ancestor, descendant))
     }
     pub fn is_group(&mut self, id: u64) -> Result<bool, String> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_unless_moving()?;
         Ok(self.engine.is_group(id))
     }
     pub fn group_leaves(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_unless_moving()?;
         Ok(self.engine.group_leaves(ids))
     }
     pub fn promote_in_group(&mut self, ids: &[u64], entered: Option<u64>) -> Result<Vec<u64>, String> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_unless_moving()?;
         Ok(self.engine.promote_in_group(ids, entered))
     }
     pub fn promote_contained_in_group(
@@ -2774,11 +2859,11 @@ impl Document {
         entered: Option<u64>,
         group_fits: &dyn Fn(u64, &[(u64, usize)]) -> bool,
     ) -> Result<Vec<u64>, String> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_unless_moving()?;
         Ok(self.engine.promote_contained_in_group(ids, entered, group_fits))
     }
     pub fn enter_group_target(&mut self, ids: &[u64], entered: Option<u64>) -> Result<Option<u64>, String> {
-        let _turn = self.turn()?;
+        let _turn = self.turn_unless_moving()?;
         Ok(self.engine.enter_group_target(ids, entered))
     }
     pub fn group_op(&mut self, op: GroupOp) -> Result<Vec<u64>, String> {
@@ -3058,10 +3143,12 @@ impl Document {
         self.mutate(Actor::Person, Step::Edit, |engine, id| engine.put_items(id, label, items.clone(), spare))
     }
     pub fn undo(&mut self) -> Result<(), String> {
+        self.settle();
         if self.replay_structure(false)? { return Ok(()); }
         self.mutate(Actor::Person, Step::Undo, |engine, id| engine.undo(id))
     }
     pub fn redo(&mut self) -> Result<(), String> {
+        self.settle();
         if self.replay_structure(true)? { return Ok(()); }
         self.mutate(Actor::Person, Step::Redo, |engine, id| engine.redo(id))
     }
@@ -3082,6 +3169,7 @@ impl Document {
         self.engine.layers()
     }
     pub fn properties(&mut self, id: u64) -> Result<Properties, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.properties(id)
     }
@@ -3089,15 +3177,18 @@ impl Document {
     /// `nets_wanted`, which is asked once for many items as it looks at all files around.
     pub fn properties_now(&mut self, id: u64, known: bool) -> Result<Properties, String> {
         let _span = crate::profiler::scope("engine", "properties_now");
+        self.settle();
         let _turn = agents::person();
         self.engine.properties_with(id, Some(known))
     }
     pub fn custom_property_names(&mut self, id: u64) -> Vec<String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.custom_property_names(id)
     }
     /// What could be edited of a board's item if these properties were set, one after the other. Nothing changes.
     pub fn tried(&mut self, id: u64, changes: &[(String, String)]) -> Result<Properties, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.tried(id, changes)
     }
@@ -3108,6 +3199,8 @@ impl Document {
 }
 
 pub mod agents;
+mod deferred;
+pub use deferred::Landed;
 mod annotate;
 pub(crate) mod ems;
 pub(crate) mod jsonc;

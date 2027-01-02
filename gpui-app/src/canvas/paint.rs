@@ -531,6 +531,8 @@ fn assemble<'a>(parts: impl IntoIterator<Item = &'a Batch>, workers: usize) -> B
 pub(super) struct LabelCache {
     labels_ptr: usize,
     labels_len: usize,
+    /// How far the document had been moved when this was drawn or last shown.
+    travel: XY,
     transform: Transform,
     size: XY,
     margin: f64,
@@ -546,7 +548,7 @@ pub(super) struct LabelCache {
 
 impl LabelCache {
     fn matches(&self, scene: &Scene, t: Transform, [x, y, w, h]: Rect, light: bool) -> bool {
-        if self.labels_ptr != scene.net_labels.as_ptr() as usize
+        if self.labels_ptr != scene.labels_key()
             || self.labels_len != scene.net_labels.len()
             || self.light != light
             || self.veiled != (scene.veiled & (super::class::PADS | super::class::TRACKS | super::class::VIAS))
@@ -568,6 +570,15 @@ impl LabelCache {
         let b = t.offset[1] - self.transform.offset[1] * z;
         let m = self.margin;
         a - m * z <= x && b - m * z <= y && a + (self.size[0] + m) * z >= x + w && b + (self.size[1] + m) * z >= y + h
+    }
+}
+
+/// What was drawn of a document goes on being good for it once all of it was moved: only its view is another.
+fn follow<'a>(travel: &mut XY, scene: &Scene, drawn: impl IntoIterator<Item = &'a mut Transform>) {
+    let back = [travel[0] - scene.travel[0], travel[1] - scene.travel[1]];
+    if back != [0.; 2] {
+        drawn.into_iter().for_each(|t| *t = t.moved(back));
+        *travel = scene.travel;
     }
 }
 
@@ -611,6 +622,7 @@ pub(super) struct SelectionCache {
     colors: std::collections::HashMap<i32, u32>,
     part_colors: [Option<u32>; 2],
     net_colors: IdMap<u64, u32>,
+    travel: XY,
     transform: Transform,
     /// What of the plane that it was drawn on is in it.
     clip: Rect,
@@ -743,6 +755,10 @@ impl SelectionCache {
     fn in_hand(&self, bulk: bool) -> impl Iterator<Item = (&Path<Pixels>, u32)> {
         self.sel_batch.paths.iter().zip(&self.sel_batch.owns).filter_map(move |((path, _), own)| own.filter(|o| !(bulk && o.is_zone_fill)).map(|o| (path, o.color)))
     }
+    /// The same as they stand out, or what stands out and was not carried.
+    fn let_go(&self, dropped: bool) -> impl Iterator<Item = (&Path<Pixels>, u32)> {
+        self.sel_batch.paths.iter().zip(&self.sel_batch.owns).filter(move |(_, own)| own.is_some() == dropped).map(|((path, color), _)| (path, *color))
+    }
     /// Where its paths go with the camera at `t`, also those that are carried.
     fn put(&self, t: Transform, going: Option<&Going>) -> Put {
         let zoom = t.scale / self.transform.scale;
@@ -869,12 +885,15 @@ fn ensure_selection_cache(view: &Viewport, scene: &Scene, t: Transform, frame: R
     }
     let [x, y, width, height] = frame;
     // What is carried into the frame may come from outside of it.
-    let need = scene.carry.as_ref().map_or(frame, |carry| {
+    let need = scene.carry.as_ref().or(scene.dropped.as_ref()).map_or(frame, |carry| {
         let [l, u, w, h] = Going::new(carry, t).back(frame);
         let (x0, y0) = (l.min(x), u.min(y));
         [x0, y0, (l + w).max(x + width) - x0, (u + h).max(y + height) - y0]
     });
     let mut slot = view.selection.borrow_mut();
+    if let Some(c) = slot.as_mut() {
+        follow(&mut c.travel, scene, [&mut c.transform]);
+    }
     if let Some(cache) = slot.as_mut().filter(|c| c.matches(scene, t, need, light)) {
         // The same ids in another set need not be compared again.
         (cache.selected, cache.highlighted, cache.lit_nets) = (scene.selected.clone(), scene.highlighted.clone(), scene.lit_nets.clone());
@@ -903,6 +922,7 @@ fn ensure_selection_cache(view: &Viewport, scene: &Scene, t: Transform, frame: R
         colors: scene.colors.clone(),
         part_colors: [scene.via_color, scene.th_pad_color],
         net_colors: shown_net_colors(scene).cloned().unwrap_or_default(),
+        travel: scene.travel,
         transform,
         clip,
         sel_batch: build_parallel_overlay_batch(scene, transform, clip, &standing(scene), light),
@@ -935,7 +955,11 @@ fn paint_selection_and_carry(
     };
     let (mut paths, mut verts) = (0, 0);
     let mut span = crate::profiler::scope("paint", "sel_paint");
-    if shows_standing(scene) {
+    if let Some(dropped) = &scene.dropped {
+        let going = Going::new(dropped, t);
+        let (stays, went) = (draw(w, &mut cache.let_go(false), frame, rest, 1.), draw(w, &mut cache.let_go(true), going.back(frame), cache.put(t, Some(&going)), 1.));
+        (paths, verts) = (stays.paths + went.paths, stays.vertices + went.vertices);
+    } else if shows_standing(scene) {
         let mut all = cache.sel_batch.paths.iter().map(|(path, color)| (path, *color));
         Seen { paths, vertices: verts } = draw(w, &mut all, frame, rest, 1.);
     }
@@ -1418,10 +1442,11 @@ fn ensure_mesh(
     frame: Rect,
 ) {
     let _span = crate::profiler::scope("paint", "ensure_mesh");
-    let t = view.transform();
+    let t = view.transform().moved(scene.shift);
     let [x, y, width, height] = frame;
     let mut slot = slot.borrow_mut();
     if let Some(c) = slot.as_mut() {
+        follow(&mut c.scene.travel, scene, std::iter::once(&mut c.mesh.transform).chain(c.previous.as_mut().map(|m| &mut m.transform)));
         c.receive();
     }
     let interactive = executor.is_some();
@@ -1548,6 +1573,7 @@ fn ensure_mesh(
                 copper_layers: base.copper_layers,
                 zone_display: base.zone_display,
                 keep_fills: base.keep_fills,
+                travel: scene.travel,
                 ..Scene::default()
             },
             mesh,
@@ -1616,7 +1642,11 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     batch.clear_paths();
     drop(span);
     let t_grid = std::time::Instant::now();
-    for picture in scene.prints() { picture.paint(w, t, frame); }
+    // The paper stays where it is when all of the document was moved.
+    let page = t;
+    let t = page.moved(scene.shift);
+    for picture in scene.logos.iter() { picture.paint(w, page, frame); }
+    for picture in scene.own_prints() { picture.paint(w, t, frame); }
     super::pictures::forget(w, &view.prints, &[&scene.logos, &scene.pictures]);
     let miss_reason: &'static str = if prof {
         match view.cache.borrow().as_ref() {
@@ -1691,6 +1721,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     let t_labels = std::time::Instant::now();
     let (sel_paths, sel_verts) = paint_selection_and_carry(w, view, scene, t, frame, light);
     let mut span = crate::profiler::scope("paint", "overlays");
+    let t = page;
     overlays_inner(&mut batch, scene, t, frame, false, light, false);
     let t_overlays = std::time::Instant::now();
     // KiCad marks the origins with a cross in a circle, one of them slanted. None at the page's corner.
@@ -1809,7 +1840,7 @@ pub(crate) fn profile_mesh(scene: &Scene, view: &Viewport, frame: Rect) -> (std:
 #[cfg(test)]
 pub(crate) fn profile_overlays(scene: &Scene, view: &Viewport, frame: Rect) -> (usize, usize) {
     let t = view.transform();
-    let cached = ensure_selection_cache(view, scene, t, frame, false);
+    let cached = ensure_selection_cache(view, scene, t.moved(scene.shift), frame, false);
     let (mut paths, mut verts) = (0usize, 0usize);
     if cached {
         let slot = view.selection.borrow();
@@ -1834,12 +1865,15 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, frame: Rect, picture
 }
 
 fn overlays_inner(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect, picture: bool, light: bool, draw_selection: bool) {
+    // Where the document is shown, as opposed to what tools and people show on it.
+    let page = t;
+    let t = page.moved(scene.shift);
     if let Some(plan) = scene.plan.as_ref().filter(|_| scene.review.is_none()) {
         super::plan::draw(batch, plan, t, [x, y, x + width, y + height]);
         batch.flush();
     }
     let planned = batch.paths.len();
-    let badges = super::presence::layout(&scene.presence, t, [x, y, width, height]);
+    let badges = super::presence::layout(&scene.presence, page, [x, y, width, height]);
     for badge in &badges {
         let [a, b, r, d] = badge.region;
         let color = (badge.color & 0xffffff00) | if badge.active { 0xdb } else { 0xa0 };
@@ -1895,7 +1929,7 @@ fn overlays_inner(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, 
         let show_guides = show_global && !scene.guides.is_empty();
         if show_global || has_local || show_guides {
             let across = width;
-            let mut wire = |[a, b]: [XY; 2], color, width, curved| {
+            let mut wire = |[a, b]: [XY; 2], t: Transform, color, width, curved| {
                 if curved {
                     let (p0, pc, p3) = curved_airwire_control(a, b, t);
                     let min_x = p0[0].min(pc[0]).min(p3[0]);
@@ -1933,12 +1967,12 @@ fn overlays_inner(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, 
                         } else {
                             0xe6fbffd8
                         };
-                        wire(w, color, 1.2, scene.curved_ratsnest);
+                        wire(w, t, color, 1.2, scene.curved_ratsnest);
                     }
                 }
             }
             if show_guides {
-                scene.guides.iter().for_each(|w| wire(*w, 0xffffffff, 2., false));
+                scene.guides.iter().for_each(|w| wire(*w, page, 0xffffffff, 2., false));
             }
         }
     }
@@ -2047,6 +2081,7 @@ fn overlays_inner(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, 
             );
         }
     }
+    let t = page;
     geometry(
         batch,
         scene,
@@ -2173,29 +2208,106 @@ fn fill(pts: &[XY], mut each: impl FnMut([lyon::math::Point; 3])) {
 /// The triangles of a pour about a point within it, in micrometres: a tenth of one is as near as Lyon tells points apart.
 struct Pour {
     about: XY,
-    triangles: Vec<[[f32; 2]; 3]>,
+    /// Those of a pour that was moved are the same about its own first point, so the two share them.
+    triangles: Triangles,
 }
+type Triangles = Arc<Vec<[[f32; 2]; 3]>>;
 /// From this many points on, the triangles of a pour are kept: they take longer to find than to draw, and the same are
 /// drawn with the board, when it is selected, and when its net is lit.
 const POUR: usize = 512;
 /// No more triangles than this are kept for all pours together, which is 96 MB.
 const POURED: usize = 4 << 20;
-/// By the place of the points in memory, which is not another's while there is a reference to them.
-type Pours = std::collections::HashMap<usize, (std::sync::Weak<[XY]>, Arc<Pour>)>;
+
+/// How many points a contour has, and a hash of where they are from the first.
+type Outline = (usize, u64);
+/// The triangles of an outline wherever it lies.
+struct Poured {
+    /// Every point from the first, in whole nanometres as boards have them. The sums that move a board are off by
+    /// far less, and a hash alone could take one pour for another.
+    from_first: Arc<[[i32; 2]]>,
+    triangles: Triangles,
+    used: u64,
+}
+#[derive(Default)]
+struct Pours {
+    /// By the place of the points in memory, which is not another's while there is a reference to them.
+    at: std::collections::HashMap<usize, (std::sync::Weak<[XY]>, Arc<Pour>)>,
+    /// By the outline. These outlive the points: an edit that moves a pour makes a scene with other points.
+    outlines: std::collections::HashMap<Outline, Poured>,
+    clock: u64,
+}
 static POURS: std::sync::LazyLock<Mutex<Pours>> = std::sync::LazyLock::new(Mutex::default);
 
+impl Pours {
+    fn get(&self, key: usize) -> Option<Arc<Pour>> {
+        self.at.get(&key).filter(|p| p.0.strong_count() > 0).map(|p| p.1.clone())
+    }
+    /// The triangles of an outline that may be this one.
+    fn like(&mut self, outline: Outline) -> Option<(Arc<[[i32; 2]]>, Triangles)> {
+        self.clock += 1;
+        let poured = self.outlines.get_mut(&outline)?;
+        poured.used = self.clock;
+        Some((poured.from_first.clone(), poured.triangles.clone()))
+    }
+    /// Makes room for `new` more triangles within `most`. What is still drawn stays, and of the rest what was used
+    /// last, so that a board with more than fits does not push out its own pours in turn.
+    fn room(&mut self, new: usize, most: usize) -> bool {
+        self.at.retain(|_, p| p.0.strong_count() > 0);
+        let mut all = self.outlines.values().map(|p| p.triangles.len()).sum::<usize>();
+        if all + new <= most {
+            return true;
+        }
+        let drawn: std::collections::HashSet<_> = self.at.values().map(|p| Arc::as_ptr(&p.1.triangles)).collect();
+        let mut idle: Vec<_> = self.outlines.iter().filter(|(_, p)| !drawn.contains(&Arc::as_ptr(&p.triangles))).map(|(k, p)| (p.used, *k)).collect();
+        idle.sort_unstable();
+        for (_, outline) in idle {
+            all -= self.outlines.remove(&outline).map_or(0, |p| p.triangles.len());
+            if all + new <= most {
+                return true;
+            }
+        }
+        false
+    }
+    fn keep(&mut self, points: &Arc<[XY]>, outline: Outline, from_first: Arc<[[i32; 2]]>, pour: &Arc<Pour>, most: usize) {
+        let known = self.outlines.get(&outline).is_some_and(|p| Arc::ptr_eq(&p.triangles, &pour.triangles));
+        if !known {
+            // Another with the same hash makes way.
+            self.outlines.remove(&outline);
+            if !self.room(pour.triangles.len(), most) {
+                return;
+            }
+            self.clock += 1;
+            self.outlines.insert(outline, Poured { from_first, triangles: pour.triangles.clone(), used: self.clock });
+        }
+        self.at.insert(Arc::as_ptr(points) as *const XY as usize, (Arc::downgrade(points), pour.clone()));
+    }
+}
+
+fn from_first(points: &[XY]) -> (Outline, Arc<[[i32; 2]]>) {
+    let [x, y] = points[0];
+    let nm = |v: f64| (v * 1e6).round() as i32;
+    let all: Arc<[[i32; 2]]> = points.iter().map(|p| [nm(p[0] - x), nm(p[1] - y)]).collect();
+    let hash = all.iter().fold(0u64, |h, p| {
+        let both = u64::from(p[0] as u32) << 32 | u64::from(p[1] as u32);
+        (h.rotate_left(5) ^ both).wrapping_mul(0x517c_c1b7_2722_0a95)
+    });
+    ((points.len(), hash), all)
+}
+
 fn pour(points: &Arc<[XY]>) -> Arc<Pour> {
-    let key = Arc::as_ptr(points) as *const XY as usize;
     let kept = || POURS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, pour)) = kept().get(&key).filter(|p| p.0.strong_count() > 0) {
-        return pour.clone();
+    if let Some(pour) = kept().get(Arc::as_ptr(points) as *const XY as usize) {
+        return pour;
     }
-    let made = Arc::new(pour_of(points));
+    let (outline, from_first) = from_first(points);
+    let like = kept().like(outline).filter(|like| like.0 == from_first).map(|like| like.1);
+    let made = Arc::new(match like {
+        Some(triangles) => Pour { about: points[0], triangles },
+        None => pour_of(points),
+    });
     let mut all = kept();
-    all.retain(|_, p| p.0.strong_count() > 0);
-    if all.values().map(|p| p.1.triangles.len()).sum::<usize>() + made.triangles.len() <= POURED {
-        all.insert(key, (Arc::downgrade(points), made.clone()));
-    }
+    all.at.retain(|_, p| p.0.strong_count() > 0);
+    all.keep(points, outline, from_first, &made, POURED);
     made
 }
 fn pour_of(points: &[XY]) -> Pour {
@@ -2215,7 +2327,7 @@ fn pour_of(points: &[XY]) -> Pour {
         Ok(()) => all.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]].map(|i| all.vertices[i as usize])).collect(),
         Err(_) => vec![],
     };
-    Pour { about, triangles }
+    Pour { about, triangles: Arc::new(triangles) }
 }
 
 impl Batch {
@@ -2224,7 +2336,7 @@ impl Batch {
         self.go_on(color);
         let [x, y] = t.project(pour.about);
         let (sx, sy) = (if t.flipped { -t.scale } else { t.scale } * 1e-3, t.scale * 1e-3);
-        for corners in &pour.triangles {
+        for corners in pour.triangles.iter() {
             let [a, b, c] = corners.map(|[u, v]| [x + f64::from(u) * sx, y + f64::from(v) * sy]);
             let around = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1])];
             if self.tiles.is_none_or(|tiles| tiles.keeps(around)) {
@@ -2581,6 +2693,9 @@ fn paint_net_labels(
     let mut span = crate::profiler::scope("paint", "labels");
     let [x, y, width, height] = frame;
     let mut slot = view.labels.borrow_mut();
+    if let Some(c) = slot.as_mut() {
+        follow(&mut c.travel, scene, [&mut c.transform]);
+    }
     if !slot.as_ref().is_some_and(|c| c.matches(scene, t, frame, light)) {
         let _span = crate::profiler::scope("paint", "label_cache_build");
         let margin = 256.0;
@@ -2599,8 +2714,9 @@ fn paint_net_labels(
         );
         batch.flush();
         *slot = Some(LabelCache {
-            labels_ptr: scene.net_labels.as_ptr() as usize,
+            labels_ptr: scene.labels_key(),
             labels_len: scene.net_labels.len(),
+            travel: scene.travel,
             transform,
             size: [width, height],
             margin,
@@ -4988,4 +5104,135 @@ fn a_pour_is_taken_apart_once_and_covers_what_it_did() {
         let (a, b) = (around(&mut kept), around(&mut drawn));
         assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1), "{a:?} {b:?}");
     }
+}
+
+#[test]
+fn a_pour_that_was_moved_has_the_triangles_it_had() {
+    let comb = |teeth: usize, [dx, dy]: XY| -> Arc<[XY]> {
+        let side = (0..teeth).flat_map(|i| { let x = 20. + i as f64 * 0.01; [[x, 10.], [x + 0.005, 10.], [x + 0.005, 31.], [x + 0.01, 31.]] });
+        side.chain([[20. + teeth as f64 * 0.01, 50.], [20., 50.]]).map(|[x, y]| [x + dx, y + dy]).collect()
+    };
+    let points = comb(301, [0.; 2]);
+    let first = pour(&points);
+    // The scene that had it is gone when the board is drawn where it went.
+    drop(points);
+    // Moved by what no f64 has exactly, and there and back, which leaves the points off by some 1e-12.
+    let back: Arc<[XY]> = comb(301, [1234.1, -0.7]).iter().map(|[x, y]| [x - 1234.1 + 1e-12, y + 0.7 - 1e-12]).collect();
+    for (moved, about) in [(comb(301, [17.3, -4.1]), [37.3, 5.9]), (back, [20., 10.])] {
+        let now = pour(&moved);
+        assert!(Arc::ptr_eq(&first.triangles, &now.triangles));
+        assert!(now.about.iter().zip(about).all(|(a, b)| (a - b).abs() < 1e-9), "{:?}", now.about);
+        assert!(Arc::ptr_eq(&now, &pour(&moved)));
+    }
+    // One with a corner elsewhere is another, by however little.
+    let mut other = comb(301, [0.; 2]).to_vec();
+    other[7][1] += 1e-6;
+    assert!(!Arc::ptr_eq(&first.triangles, &pour(&other.into()).triangles));
+}
+
+#[test]
+fn pours_kept_for_later_make_way_for_others() {
+    let square = |side: f64| -> Arc<[XY]> { Arc::from([[0., 0.], [side, 0.], [side, side], [0., side]]) };
+    let mut all = Pours::default();
+    let most = 10;
+    let keep = |all: &mut Pours, points: &Arc<[XY]>| {
+        let (outline, rest) = from_first(points);
+        all.keep(points, outline, rest, &Arc::new(pour_of(points)), most);
+        outline
+    };
+    // Two triangles each, so five fit.
+    let on_screen = square(1.);
+    let shown = keep(&mut all, &on_screen);
+    let gone: Vec<Outline> = (2..6).map(|i| keep(&mut all, &square(f64::from(i)))).collect();
+    assert_eq!(all.outlines.len(), 5);
+    // The one used longest ago goes, but not one that is still drawn.
+    assert!(all.like(gone[0]).is_some());
+    let next = keep(&mut all, &square(9.));
+    let kept = |all: &Pours| [shown, gone[0], gone[1], gone[2], gone[3], next].map(|o| all.outlines.contains_key(&o));
+    assert_eq!(kept(&all), [true, true, false, true, true, true]);
+    // When all are drawn, one more is not kept, and the others stay.
+    let drawn: Vec<_> = (20..24).map(|i| square(f64::from(i))).collect();
+    drawn.iter().for_each(|p| _ = keep(&mut all, p));
+    assert_eq!(kept(&all), [true, false, false, false, false, false]);
+    let late = square(30.);
+    let outline = keep(&mut all, &late);
+    assert!(!all.outlines.contains_key(&outline) && all.outlines.len() == 5);
+    assert!(all.get(Arc::as_ptr(&late) as *const XY as usize).is_none() && all.get(Arc::as_ptr(&on_screen) as *const XY as usize).is_some());
+    assert!(all.outlines.values().map(|p| p.triangles.len()).sum::<usize>() <= most);
+}
+
+#[test]
+fn a_board_that_was_moved_is_drawn_with_what_there_is() {
+    use super::{NetLabel, NetLabelKind};
+    let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
+    view.measure(frame);
+    let moved = |scene: &Scene, [dx, dy]: XY| {
+        let go = |p: &XY| [p[0] + dx, p[1] + dy];
+        let items = scene.items.iter().map(|i| super::Item { shape: match &i.shape {
+            Shape::Line(a, b, w) => Shape::Line(go(a), go(b), *w),
+            Shape::Polygon(v, w) => Shape::Polygon(v.iter().map(go).collect(), *w),
+            other => other.clone(),
+        }, ..i.clone() }).collect();
+        let mut next = Scene::new(items);
+        next.classes = scene.classes.clone();
+        next.net_labels = scene.net_labels.iter().map(|l| NetLabel { pos: go(&l.pos), ..l.clone() }).collect::<Vec<_>>().into();
+        next
+    };
+    let mut scene = carried_board(300);
+    scene.net_labels = (0..40).map(|i| NetLabel { kind: NetLabelKind::Via, layer: -1, item_id: i + 10, pos: [i as f64, 4.], size: [0.8, 0.4], angle: 0., text: "GND".into(), text_w: super::text_width("GND") }).collect::<Vec<_>>().into();
+    let t = view.transform();
+    let show = |scene: &Scene| {
+        ensure_mesh(None, &view, &view.cache, scene, frame);
+        assert!(ensure_selection_cache(&view, scene, t.moved(scene.shift), frame, false));
+        let slot = view.cache.borrow();
+        let mesh = &slot.as_ref().unwrap().mesh;
+        (mesh.chunks.iter().map(Arc::as_ptr).collect::<Vec<_>>(), mesh.transform.project([3. + scene.travel[0], 4. + scene.travel[1]]), kept(&view))
+    };
+    let (chunks, seat, selected) = show(&scene);
+    let key = scene.labels_key();
+    let now = |scene: &Scene| show(scene);
+    // Dropped twice before the document has it.
+    let gone = [12.5, -3.25];
+    scene.shift = gone;
+    assert_eq!(now(&scene), (chunks.clone(), seat, selected));
+    let bounds = scene.content_bounds().unwrap();
+    let ready = scene.ready(moved(&scene, gone), Some(gone));
+    assert!(ready.moved());
+    scene.shift = [0.; 2];
+    assert!(scene.land(ready));
+    assert!(scene.content_bounds().unwrap().iter().zip(bounds).all(|(a, b)| (a - b).abs() < 1e-9));
+    assert_eq!((now(&scene), scene.labels_key()), ((chunks.clone(), seat, selected), key));
+    // What was drawn is at the same place of the picture, whose view is now as far back.
+    let drawn = view.cache.borrow().as_ref().unwrap().mesh.transform;
+    assert!(drawn.project([3. + gone[0], 4. + gone[1]]).iter().zip(seat).all(|(a, b)| (a - b).abs() < 1e-9));
+    // And once more, from there.
+    let ready = scene.ready(moved(&scene, [1., 1.]), Some([1., 1.]));
+    assert!(scene.land(ready));
+    assert_eq!((now(&scene).0, scene.labels_key()), (chunks.clone(), key));
+    // One that did not come along is drawn again, and the board is not taken for one that only moved.
+    let mut next = moved(&scene, [2., 0.]);
+    let mut items = next.items.to_vec();
+    items[0].shape = Shape::Line([0., 0.], [0., 9.], 0.5);
+    let classes = next.classes.clone();
+    next = Scene::new(items);
+    next.classes = classes;
+    let ready = scene.ready(next.clone(), Some([2., 0.]));
+    assert!(!ready.moved());
+    assert!(!scene.land(ready));
+    assert!(scene.items() == next.items());
+    assert!(now(&scene).0 != chunks);
+}
+
+#[test]
+fn what_was_made_ready_for_another_scene_is_not_taken_for_this_one() {
+    let mut scene = carried_board(20);
+    let next = carried_board(21);
+    let ready = scene.ready(next.clone(), None);
+    let mut other = carried_board(20);
+    other.items = next.items.clone();
+    // Changed since.
+    scene.refresh_from(carried_board(22));
+    assert!(!scene.land(ready));
+    assert!(scene.items() == next.items());
+    assert_eq!(scene.revisions.last().unwrap().range.end, next.items.len());
 }

@@ -419,6 +419,7 @@ impl KicadBloodPane {
 
     pub(super) fn go_to_tab(&mut self, at: usize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.all.get(at).cloned() else { return };
+        self.land_moves(true);
         if tab.mode == EditorMode::Schematic {
             let gone = self.activate_schematic_sync(&tab.path, tab.instance.as_deref());
             if gone.is_err() {
@@ -473,6 +474,7 @@ impl KicadBloodPane {
     }
     pub(super) fn close_tab(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.tabs.all.get(at).cloned() else { return };
+        self.land_moves(true);
         let of = id.clone();
         let at_now = |this: &Self, id: &Tab| this.tabs.all.iter().position(|t| t.is(id.mode, &id.path, id.instance.as_deref()));
         self.before_closing(move |this, cx| {
@@ -1452,6 +1454,10 @@ impl KicadBloodPane {
         if pointed.is_none() && self.probed.0.revision != now.revision {
             self.hover = None;
         }
+        // What the others are told of it is asked of the document, which they are better told of once it is done.
+        if self.sheet().is_ok_and(|s| s.doc.has_pending_commit()) {
+            return;
+        }
         let chosen = self.probed.0 != now;
         if !chosen && self.probed.1 == self.hover {
             return self.send_waiting_probes(cx);
@@ -1513,6 +1519,7 @@ impl KicadBloodPane {
     /// What is shown changed since the last picture, or was left for the others to know.
     pub(super) fn keep_up(&mut self, cx: &mut Context<Self>) {
         let _span = crate::profiler::scope("edit", "keep_up");
+        self.await_moves(cx);
         self.follow_tab();
         self.follow_library_tab(cx);
         self.tell_others(cx);

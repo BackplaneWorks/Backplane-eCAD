@@ -14,7 +14,7 @@ pub(super) struct SchGroupMeta {
     pub(super) locked: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Groups {
     parent: HashMap<u64, u64>,
     count: HashMap<u64, usize>,

@@ -276,11 +276,13 @@ impl Doc {
 
 impl Document {
     pub fn tune_start(&mut self, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> Result<Option<Tuned>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.tune_start(&self.path, at, layer, reach, spec)
     }
     /// What the meanders from there to `to` come to.
     pub fn tune_lead(&mut self, start: &Tuned, to: XY, spec: &TuneSpec) -> Result<Tuned, String> {
+        self.settle();
         let _turn = agents::person();
         let pattern = spec.pattern(tuning::DRAFT, start.from, to);
         let key = self.engine.uuid(start.track).ok().and_then(|u| uuid_words(&u));
@@ -292,6 +294,7 @@ impl Document {
     }
     /// The same for one that is on the board, with other settings or ends.
     pub fn retune_lead(&mut self, ids: &[u64], pattern: &str) -> Result<Tuned, String> {
+        self.settle();
         let _turn = agents::person();
         let node = crate::editors::sexpr::parse(pattern).map_err(|e| format!("{e:?}"))?;
         self.engine.tune_lead(&Tuned { track: 0, net: node.get("last_netname").map(|n| n.arg(0)).unwrap_or_default(), ..Tuned::default() }, &node).map(|t| Tuned { track: ids.first().copied().unwrap_or(0), ..t })

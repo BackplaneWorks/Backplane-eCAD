@@ -700,22 +700,48 @@ impl Teller {
     }
     /// `changes` are the engine's, `kind` is "pcb" or "sch".
     pub fn edited(&self, kind: &str, changes: &Value) {
-        let mut state = self.queue.state();
-        for c in changes.as_array().into_iter().flatten() {
-            let detail = json!({
-                "seq": c["revision"], "doc": kind, "actor": c["actor"], "description": c["label"],
-                "created": c["created"], "modified": c["modified"], "deleted": c["deleted"],
-                "rebased": c["rebased"], "undo": c["undo"],
-            });
-            state.push(Kind::Edited, None, &detail.to_string(), &[]);
-        }
-        drop(state);
-        self.queue.rang.notify_all();
+        self.edits().edited(kind, changes);
+    }
+    /// For another thread that looks up what was edited.
+    pub fn edits(&self) -> Edits {
+        Edits { queue: self.queue.clone() }
     }
     /// `detail` is KiCad's JSON: kind, title, detail and error.
     pub fn notice(&self, detail: &str) {
         self.queue.state().push(Kind::Notice, None, detail, &[]);
         self.queue.rang.notify_all();
+    }
+}
+
+/// Tells of edits without being a pane.
+pub struct Edits {
+    queue: Arc<Queue>,
+}
+impl Edits {
+    /// `Teller::edited`. The state is not held while an edit of a whole board is written out.
+    pub fn edited(&self, kind: &str, changes: &Value) {
+        let all: Vec<String> = changes.as_array().into_iter().flatten().map(|c| json!({
+            "seq": c["revision"], "doc": kind, "actor": c["actor"], "description": c["label"],
+            "created": c["created"], "modified": c["modified"], "deleted": c["deleted"],
+            "rebased": c["rebased"], "undo": c["undo"],
+        }).to_string()).collect();
+        let mut state = self.queue.state();
+        all.iter().for_each(|detail| state.push(Kind::Edited, None, detail, &[]));
+        drop(state);
+        self.queue.rang.notify_all();
+    }
+    /// Does this on one thread for all, so that edits are told of in their order.
+    pub fn later(self, tell: impl FnOnce(&Self) + Send + 'static) {
+        type Job = Box<dyn FnOnce() + Send>;
+        static JOBS: std::sync::LazyLock<Option<std::sync::mpsc::Sender<Job>>> = std::sync::LazyLock::new(|| {
+            let (send, jobs) = std::sync::mpsc::channel::<Job>();
+            std::thread::Builder::new().name("edits".into()).spawn(move || jobs.into_iter().for_each(|job| job())).ok().map(|_| send)
+        });
+        let job: Job = Box::new(move || tell(&self));
+        match &*JOBS {
+            Some(jobs) => _ = jobs.send(job),
+            None => job(),
+        }
     }
 }
 
@@ -961,6 +987,20 @@ mod tests {
         assert_eq!(read(&body).0, [(1, 20, String::new())]);
         let told: Value = serde_json::from_slice(part(part(&body, 1).unwrap(), 4).unwrap()).unwrap();
         assert_eq!(told, json!({ "seq": 5, "doc": "pcb", "actor": "", "description": "Rotate", "created": [], "modified": ["u"], "deleted": [], "rebased": false, "undo": true }));
+        // Those of large boards are looked up on another thread, and told of in the order they were made in.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        one.edits().later(move |e| { wait.recv().unwrap(); e.edited("pcb", &json!([{ "revision": 6 }, { "revision": 7 }])) });
+        two.edits().later(|e| e.edited("pcb", &json!([{ "revision": 8 }])));
+        assert!(read(&queue.next(1, Duration::ZERO, 9)).0.is_empty(), "nobody waited for the first");
+        go.send(()).unwrap();
+        let mut seen = vec![];
+        while seen.len() < 3 {
+            let body = queue.next(1 + seen.len() as u64, Duration::from_secs(5), 1);
+            assert!(!read(&body).0.is_empty(), "{seen:?}");
+            let told: Value = serde_json::from_slice(part(part(&body, 1).unwrap(), 4).unwrap()).unwrap();
+            seen.push(told["seq"].as_u64().unwrap());
+        }
+        assert_eq!(seen, [6, 7, 8]);
     }
 
     #[test]

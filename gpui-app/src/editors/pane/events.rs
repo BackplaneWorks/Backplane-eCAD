@@ -81,11 +81,19 @@ impl KicadBloodPane {
     fn tell_edits(&mut self) {
         for (mode, sheet) in self.sheets.iter_mut().map(|(m, s)| (*m, s)).chain(self.parked_schematics.values_mut().map(|s| (EditorMode::Schematic, s))) {
             let Some(since) = self.events.news(sheet.doc.handle(), sheet.doc.revision()) else { continue };
-            if let Ok(log) = sheet.doc.changes(since, 1024) {
-                // One that this view has not caught up with is told when it has.
-                let until = sheet.doc.revision();
+            let kind = if mode == EditorMode::Pcb { "pcb" } else { "sch" };
+            // One that this view has not caught up with is told when it has.
+            let until = sheet.doc.revision();
+            let seen = move |log: Value| -> Value {
                 let news: Vec<_> = log["changes"].as_array().into_iter().flatten().filter(|c| c["revision"].as_u64().is_some_and(|r| r <= until)).cloned().collect();
-                self.events.edited(if mode == EditorMode::Pcb { "pcb" } else { "sch" }, &news.into());
+                news.into()
+            };
+            if sheet.scene.items().len() >= canvas::LARGE {
+                // An edit of a whole board has tens of thousands of names, which no frame can wait for.
+                let (log, events) = (sheet.doc.changes_later(since, 1024), self.events.edits());
+                events.later(move |events| if let Ok(log) = log() { events.edited(kind, &seen(log)) });
+            } else if let Ok(log) = sheet.doc.changes(since, 1024) {
+                self.events.edited(kind, &seen(log));
             }
         }
     }
@@ -107,6 +115,10 @@ impl KicadBloodPane {
         let mode = self.mode();
         let kind = match mode { EditorMode::Pcb => 1, EditorMode::Schematic => 2, _ => return };
         let Some(sheet) = self.sheets.get_mut(&mode) else { return };
+        // Names are asked of the document: they are told once its moves are made.
+        if sheet.doc.has_pending_commit() {
+            return;
+        }
         let chosen = sheet.tools.ordered_shared();
         // The same wire has another net on another copy of its sheet.
         let place = told_on(mode, sheet, &self.hierarchy);

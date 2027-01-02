@@ -1281,6 +1281,7 @@ impl Document {
     }
     /// The same with the place on the grid that is nearest to `at`.
     pub fn pair_start_on(&mut self, at: XY, grid: Option<XY>, layer: &str, reach: impl Into<Joining>) -> Result<PairStart, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.pair_start(&self.path, at, grid, layer, reach.into())
     }
@@ -1288,6 +1289,7 @@ impl Document {
     pub fn pair_lead(
         &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: impl Into<Joining>, vias: Option<&Span>,
     ) -> Result<PairLead, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.pair_lead(nets, leg, sizes, to, raw, straight, way, reach.into(), vias)
     }

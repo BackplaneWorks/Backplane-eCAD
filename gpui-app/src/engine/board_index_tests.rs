@@ -2,7 +2,7 @@ use super::*;
 
 /// A footprint with two pads, a track, a via and another track, on two nets and without one.
 fn doc() -> Doc {
-    let mut doc = Doc { kind: KB_DOC_BOARD, rev: 1, strings: b"GNDVCCGND".to_vec(), ..Doc::default() };
+    let mut doc = Doc { kind: KB_DOC_BOARD, rev: 1, strings: b"GNDVCCGND".to_vec().into(), ..Doc::default() };
     let item = |kind: u32, net: (u32, u32), x: i64, parent: u32| Raw {
         kind, net_off: net.0, net_len: net.1, x0: x, x1: x + 500_000, y0: -3, y1: 400_000, parent, uuid_hi: x as u64 + 1, uuid_lo: 7, ..Raw::default()
     };
@@ -14,8 +14,8 @@ fn doc() -> Doc {
         item(KB_ITEM_VIA, (0, 0), 4_000_000, KB_NONE),
         // The name of a net may stand in the list of texts more than once.
         item(KB_ITEM_TRACK, (6, 3), 5_000_000, KB_NONE),
-    ];
-    doc.ids = vec![4, 4, 9, 4, 2, 3];
+    ].into();
+    doc.ids = vec![4, 4, 9, 4, 2, 3].into();
     doc
 }
 

@@ -35,6 +35,10 @@ impl PartialEq for Joinable {
 pub fn together<T>(change: impl FnOnce() -> T) -> T {
     onto(None, change)
 }
+/// Whether what is done here now is a part of something larger.
+pub(super) fn joining() -> bool {
+    SAME.with_borrow(Option::is_some)
+}
 /// The same as a part of a step there is already. That has to be the last one of the files it is in.
 pub fn onto<T>(step: Option<Joinable>, change: impl FnOnce() -> T) -> T {
     if SAME.with_borrow(Option::is_some) {

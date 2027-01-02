@@ -53,7 +53,8 @@ fn take(person: bool) -> Turn {
         if person {
             t.people.push(me);
         }
-        while t.owner.is_some() || (!person && !t.people.is_empty()) {
+        // Another thread may lend its own meanwhile.
+        while t.owner != Some(me) && (t.owner.is_some() || (!person && !t.people.is_empty())) {
             t = NEXT.wait(t).unwrap_or_else(|e| e.into_inner());
         }
         t.people.retain(|p| *p != me);
@@ -62,7 +63,7 @@ fn take(person: bool) -> Turn {
     t.depth += 1;
     Turn(())
 }
-pub(super) fn person() -> Turn {
+pub(crate) fn person() -> Turn {
     take(true)
 }
 /// A turn that lets the person go first.
@@ -79,6 +80,30 @@ pub(super) fn person_now() -> Option<Turn> {
     t.owner = Some(me);
     t.depth += 1;
     Some(Turn(()))
+}
+
+/// Waits for what another thread does with the documents, which has this one's turn until it is done, if this has one.
+pub(super) fn lend<T>(to: ThreadId, wait: impl FnOnce() -> T) -> T {
+    struct Lent(Option<(ThreadId, usize)>);
+    impl Drop for Lent {
+        fn drop(&mut self) {
+            if let Some((me, depth)) = self.0 {
+                let mut t = lock(&TURNS);
+                (t.owner, t.depth) = (Some(me), depth);
+            }
+        }
+    }
+    let me = std::thread::current().id();
+    let _back = {
+        let mut t = lock(&TURNS);
+        let lent = (t.owner == Some(me)).then_some((me, t.depth));
+        if lent.is_some() {
+            t.owner = Some(to);
+            NEXT.notify_all();
+        }
+        Lent(lent)
+    };
+    wait()
 }
 
 /// A claim an agent holds, or the person.

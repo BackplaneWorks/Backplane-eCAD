@@ -262,6 +262,11 @@ impl SubGridCache {
         }
     }
 
+    /// Whether the board is known to have none at this revision.
+    pub(crate) fn known_empty(&self, path: &Path, revision: u64) -> bool {
+        self.path == path && self.revision == revision && self.grids.is_empty()
+    }
+
     pub(crate) fn grids_for<F>(&mut self, path: &Path, revision: u64, load_text: F) -> &[SubGrid]
     where
         F: FnOnce() -> Result<String, String>,

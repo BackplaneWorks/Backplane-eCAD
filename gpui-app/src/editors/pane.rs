@@ -99,6 +99,9 @@ mod rule_matches_window_tests;
 #[cfg(test)]
 #[path = "pane/carry_window_tests.rs"]
 mod carry_window_tests;
+mod deferred;
+#[cfg(test)]
+mod deferred_move_tests;
 #[cfg(test)]
 mod ops_profile_tests;
 #[path = "pane/bulk.rs"]
@@ -570,6 +573,8 @@ struct Sheet {
     erc_stamp: Option<ErcCanvasStamp>,
     /// Last canvas theme preset synced onto `scene` (`colors`, `via_color`, `th_pad_color`, `grid_colors`).
     theme_preset: Option<crate::theme::ThemePreset>,
+    /// What came of moves that were made on another thread, for the pane to take note of.
+    landed: Option<Result<(), String>>,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -628,6 +633,9 @@ impl Pick<'_> {
             T::default()
         })
     }
+    fn zones_last(&self, id: u64) -> bool {
+        self.doc.word_of(id).is_ok_and(|k| k == "zone")
+    }
     fn in_entered_scope(&mut self, id: u64) -> bool {
         let Some(members) = &self.entered_members else {
             return true;
@@ -649,6 +657,12 @@ impl Pick<'_> {
     /// What is under the pointer and may be picked, the best first.
     fn hits_allowed(&mut self, at: XY) -> Vec<u64> {
         let _span = crate::profiler::scope("edit", "hit_test");
+        if self.doc.pending_whole() {
+            // The engine is busy moving all of it. What is shown tells what is here.
+            let pads = self.filter.allows_kind("pad", false);
+            let found = deferred::shown_at(self.scene, at, self.tolerance, &mut |id| self.zones_last(id));
+            return found.into_iter().filter(|&id| self.in_entered_scope(id) && (pads && is_pad(id) || self.allowed(id))).collect();
+        }
         // What the filter keeps out does not hide what lies under it.
         let found = self.doc.hits_seen(at, self.tolerance, self.scene);
         // As in KiCad a click takes the pad of a locked footprint, which stays where it is.
@@ -723,11 +737,13 @@ impl Picker for Pick<'_> {
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
         let _span = crate::profiler::scope("edit", "marquee_within");
         let pins = self.scene.pieces.iter().find(|p| !is_sheet_field(p.1)).is_some_and(|p| self.doc.kind(p.1).is_ok_and(|k| k.0.ends_with("pin")));
-        within(self.scene, area, touching, pins, &mut |id| self.allowed(id))
+        let ([l, u], [r, d]) = (self.scene.under([area[0], area[1]]), self.scene.under([area[2], area[3]]));
+        within(self.scene, [l, u, r, d], touching, pins, &mut |id| self.allowed(id))
     }
     fn within_lasso(&mut self, polygon: &[XY], touching: bool) -> Vec<u64> {
         let _span = crate::profiler::scope("edit", "marquee_within");
-        let hits = lassoed(self.scene, polygon, touching);
+        let polygon: Vec<XY> = polygon.iter().map(|p| self.scene.under(*p)).collect();
+        let hits = lassoed(self.scene, &polygon, touching);
         hits.into_iter().filter(|&id| self.allowed(id)).collect()
     }
     fn route_start(&mut self, raw: XY, at: XY, layer: &str, way: super::tools::Way) -> Option<Start> {
@@ -916,7 +932,7 @@ impl Picker for Pick<'_> {
         let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
             let mut merged: Option<Rect> = None;
             for &(leaf, depth) in leaves {
-                let Some([x0, y0, x1, y1]) = places.around(leaf) else { continue };
+                let Some([x0, y0, x1, y1]) = places.around(leaf).map(|b| self.scene.shown(b)) else { continue };
                 let pad = 0.25 * (depth as f64);
                 let b = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
                 merged = Some(merged.map_or(b, |m| shared::union(m, b)));
@@ -944,7 +960,7 @@ impl Picker for Pick<'_> {
         let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
             let mut merged: Option<Rect> = None;
             for &(leaf, depth) in leaves {
-                let Some([x0, y0, x1, y1]) = places.around(leaf) else { continue };
+                let Some([x0, y0, x1, y1]) = places.around(leaf).map(|b| self.scene.shown(b)) else { continue };
                 let pad = 0.25 * (depth as f64);
                 let b = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
                 merged = Some(merged.map_or(b, |m| shared::union(m, b)));
@@ -1166,7 +1182,7 @@ impl Sheet {
             // Those of a board are the view's own. Edit Grids changes them.
             (view.fast_grid_1, view.fast_grid_2) = (1.27, 0.635);
         }
-        let mut sheet = Self { unrouted, sketch: None, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), sch_highlight: Default::default(), highlighted_net_chain: None, highlighted_sch_conn: None, highlight_bus_members: false, lit_later: None, lit_for: Default::default(), sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), marked: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], construction: None, children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None, theme_preset: None };
+        let mut sheet = Self { unrouted, sketch: None, carried: None, dynamic_ratsnest_hidden: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, bright: vec![], highlight_mem: Default::default(), sch_highlight: Default::default(), highlighted_net_chain: None, highlighted_sch_conn: None, highlight_bus_members: false, lit_later: None, lit_for: Default::default(), sim_exclusions: sim_exclusions::SimExclusionCache::default(), held: Default::default(), marked: Default::default(), stale: true, look: true, shown, axis: None, inductor_preview: false, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], construction: None, children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None, theme_preset: None, landed: None };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1212,6 +1228,11 @@ impl Sheet {
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
         let _span = crate::profiler::scope("edit", "sheet_refresh");
+        // Something else was done since, so what was made ready for them is no longer of use.
+        if let Some(landed) = self.doc.flush_pending() {
+            self.note_moves(landed.done);
+        }
+        (self.scene.shift, self.scene.dropped) = ([0.; 2], None);
         self.shown = self.doc.revision();
         let next = self.doc.scene()?;
         let (scene, doc) = (&mut self.scene, &mut self.doc);
@@ -1225,9 +1246,15 @@ impl Sheet {
                 doc.unrouted()
             })
         }?;
-        self.layers = self.doc.layers()?;
-        self.theme_preset = None;
-        self.refresh_net_colors();
+        self.follow_scene(false)
+    }
+    /// What goes by the scene, after it became another. `moved`: all of it is only further on.
+    fn follow_scene(&mut self, moved: bool) -> Result<(), String> {
+        if !moved {
+            self.layers = self.doc.layers()?;
+            self.theme_preset = None;
+            self.refresh_net_colors();
+        }
         self.show_origins();
         self.show_unrouted(Default::default());
         self.show_unseen();
@@ -1237,12 +1264,14 @@ impl Sheet {
         self.tools.spreading.lead = None;
         // A variable of the project can have changed what a label is called.
         self.free_ends = None;
-        let (scene, pieces) = (&self.scene, self.scene.pieces_if(self.tools.selection.iter().copied()));
-        self.tools.selection.retain(|id| scene.places().around(*id).is_some() || pieces.contains(id));
-        if let Some(gid) = self.entered_group
-            && !self.doc.is_group(gid).unwrap_or(false)
-        {
-            self.entered_group = None;
+        if !moved {
+            let (scene, pieces) = (&self.scene, self.scene.pieces_if(self.tools.selection.iter().copied()));
+            self.tools.selection.retain(|id| scene.places().around(*id).is_some() || pieces.contains(id));
+            if let Some(gid) = self.entered_group
+                && !self.doc.is_group(gid).unwrap_or(false)
+            {
+                self.entered_group = None;
+            }
         }
         let doc = &mut self.doc;
         self.children = self.children.drain(..).filter_map(|c| doc.child(&c.address).ok()).collect();
@@ -1290,11 +1319,21 @@ impl Sheet {
     }
     /// Take in what agents did through the KiCad API. True when the canvas changed.
     fn catch_up(&mut self) -> Result<bool, String> {
+        let landed = self.doc.try_poll_pending();
+        if landed.is_none() && self.doc.has_pending_commit() {
+            return Ok(false);
+        }
+        let moved = landed.is_some();
+        let redrawn = self.doc.take_redrawn();
+        if let Some(landed) = landed {
+            self.land(landed)?;
+        }
         let news = self.doc.take_news();
-        let changed = self.doc.take_redrawn() | (self.doc.revision() != self.shown);
+        let changed = (redrawn && !moved) | (self.doc.revision() != self.shown);
         if changed {
             self.refresh()?;
         }
+        let changed = changed | moved;
         for c in news.into_iter().filter(|c| !c.actor.is_empty()) {
             let op = if c.redo { "redo" } else if c.undo { "undo" } else if c.label.is_empty() { "edit" } else { &c.label };
             self.shared.record(&c.actor, op, c.ids);
@@ -1344,8 +1383,9 @@ impl Sheet {
             }
             match self.doc.claim(who, &ids, &areas, CLAIM.as_millis() as u64) {
                 Ok(token) => {
-                    if who.is_none() {
-                        let names: Vec<String> = ids.iter().filter_map(|&i| self.doc.uuid(i).ok()).collect();
+                    // With no one else there, tens of thousands of names would be compared with nothing.
+                    if who.is_none() && !self.others.is_empty() {
+                        let names: HashSet<String> = ids.iter().filter_map(|&i| self.doc.uuid(i).ok()).collect();
                         let hit = |(c, _): &(Claim, Option<Rect>)| {
                             c.uuids.iter().any(|u| names.contains(u))
                                 || c.areas.iter().any(|a| areas.iter().any(|b| overlap(*a, *b)))
@@ -1462,7 +1502,7 @@ impl Sheet {
             return None;
         }
         let scene_boxes = self.scene.boxes();
-        self.scene.among(&ids).map(|(idx, i)| scene_boxes.get(idx).copied().unwrap_or_else(|| i.bounds())).reduce(shared::union)
+        self.scene.among(&ids).map(|(idx, i)| scene_boxes.get(idx).copied().unwrap_or_else(|| i.bounds())).reduce(shared::union).map(|b| self.scene.shown(b))
     }
     /// The items an edit changes and the area it covers.
     fn reach(&mut self, edit: &Edit) -> (Vec<u64>, Option<Rect>) {
@@ -1758,6 +1798,13 @@ impl Sheet {
         let (first, count) = (self.tools.selection.first().copied(), self.tools.selection.len());
         let one = first.filter(|_| count == 1);
         let now = first.map(|id| (self.doc.revision(), id, count));
+        if self.doc.has_pending_commit() {
+            // Its points come once the moves are made.
+            if self.figured.take() != now {
+                self.tools.set_figure(None);
+            }
+            return Ok(());
+        }
         if self.figured != now {
             self.figured = now;
             let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
@@ -2995,6 +3042,8 @@ pub struct KicadBloodPane {
     last_constraint_value: HashMap<geometric_constraints::ConstraintKind, (f64, bool)>,
     constraint_cache: constraint_solver::ConstraintBoardCache,
     sub_grid_cache: sub_grids::SubGridCache,
+    /// Rings when another thread has made moves. The other end is listened to once there are any.
+    moves_made: (async_channel::Sender<()>, Option<async_channel::Receiver<()>>),
     sub_grid_place: Option<sub_grids::SubGridPlaceState>,
     smart_guide_settings: smart_guides::SmartGuideSettings,
     smart_guides_state: smart_guides::SmartGuides,
@@ -3406,6 +3455,7 @@ impl KicadBloodPane {
             last_constraint_value: HashMap::new(),
             constraint_cache: constraint_solver::ConstraintBoardCache::default(),
             sub_grid_cache: sub_grids::SubGridCache::default(),
+            moves_made: { let (ring, rung) = async_channel::unbounded(); (ring, Some(rung)) },
             sub_grid_place: None,
             smart_guide_settings: smart_guides::load_smart_guide_settings(),
             smart_guides_state: smart_guides::SmartGuides::default(),
@@ -4334,6 +4384,8 @@ impl KicadBloodPane {
         self.stale_3d |= mode == EditorMode::Pcb;
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
         sheet.refresh()?;
+        self.heed_moves();
+        let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
         // The board may have more or fewer of them now.
         if mode == self.ui.toolbar.mode && !self.ui.layers.layers.iter().map(|l| &l.name).eq(sheet.layers.iter().map(|l| &l.name)) {
             self.ui.layers.layers = sheet.layer_entries();
@@ -4350,6 +4402,12 @@ impl KicadBloodPane {
         if let [Edit::Stitching { area, was: None, .. }] = &edits[..] {
             let asked = self.open_drafted(area.clone());
             return self.say(asked);
+        }
+        if self.defer_move(&edits) {
+            return;
+        }
+        if !edits.is_empty() {
+            self.land_moves(true);
         }
         let zone_note = match self.deduplicate_person_zone_names(&mut edits) {
             Ok(note) => note,
@@ -5588,7 +5646,13 @@ impl KicadBloodPane {
         if mode == EditorMode::Pcb {
             let path = sheet.doc.path().to_owned();
             let rev = sheet.doc.revision();
-            let grids = self.sub_grid_cache.grids_for(&path, rev, || sheet.doc.text());
+            // The text of a large board takes a while: what has constraints is seen in the same one.
+            let constraints = &mut self.constraint_cache;
+            let grids = self.sub_grid_cache.grids_for(&path, rev, || {
+                let text = sheet.doc.text()?;
+                constraints.learn(&path, rev, &text);
+                Ok(text)
+            });
             let preview = self.sub_grid_place.as_ref().and_then(|s| s.preview_grid());
             if !grids.is_empty() || preview.is_some() {
                 sheet.scene.overlay.extend(sub_grids::build_sub_grid_overlay(grids, preview.as_ref()));
@@ -5631,13 +5695,16 @@ impl KicadBloodPane {
         let _span = crate::profiler::scope("edit", "sync_carry");
         let mode = EditorMode::Pcb;
         let Some(sheet) = self.sheets.get_mut(&mode) else { return false };
-        let Some(_turn) = sheet.doc.turn_now() else { return false };
+        let turn = sheet.doc.turn_now();
+        if turn.is_none() && !sheet.doc.pending_whole() {
+            return false;
+        }
         if sheet.show_tools().is_err() {
             return false;
         }
         self.show_helpers(mode);
         let Some(sheet) = self.sheets.get_mut(&mode) else { return false };
-        if let Some(actor) = sheet.publish() {
+        if turn.is_some() && let Some(actor) = sheet.publish() {
             self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
         }
         let status = &mut self.ui.status_bar;
@@ -5672,12 +5739,13 @@ impl KicadBloodPane {
         (self.carried_on, self.carried_look) = (None, None);
         self.sync_all();
         // Without the engine's turn not all of it was done.
-        if !self.behind {
+        if !self.behind || self.sheets.get(&EditorMode::Pcb).is_some_and(|s| s.doc.pending_whole()) {
             self.carried_on = self.carrying().map(|c| (c, Instant::now()));
             self.carried_look = self.carried_on.as_ref().and_then(|_| self.carry_look());
         }
     }
     fn sync_all(&mut self) {
+        self.land_moves(false);
         let left = self.sheet().map(|s| std::mem::take(&mut s.tools.left)).unwrap_or_default();
         if !left.is_empty() {
             self.commit(left);
@@ -9089,6 +9157,9 @@ impl KicadBloodPane {
 
     pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.message = None;
+        if !self.leaves_moves(command) {
+            self.land_moves(true);
+        }
         self.ui.status_bar.takeover_banner = None;
         // Anything but a step or a look around gives up a turn by hand.
         let goes_on = matches!(command, Command::Rotate | Command::RotateBack | Command::RotateFreely | Command::ZoomIn | Command::ZoomOut | Command::Fit
@@ -10033,6 +10104,10 @@ impl KicadBloodPane {
     /// A click in the chrome.
     fn act(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         self.message = None;
+        // A tool or a command decides for itself.
+        if !matches!(action, UiAction::ZoomIn | UiAction::ZoomOut | UiAction::ToggleLayerVisibility(_) | UiAction::ToggleObjectVisibility(_) | UiAction::ApplyLayerPreset(_) | UiAction::SelectTool(_)) {
+            self.land_moves(true);
+        }
         if !matches!(action, UiAction::ZoomIn | UiAction::ZoomOut) {
             self.forget_waiting();
         }
@@ -11482,6 +11557,14 @@ impl KicadBloodPane {
     /// from what is really there.
     fn my_turn(&mut self) -> Option<agents::Turn> {
         let _span = crate::profiler::scope("edit", "my_turn");
+        if self.goes_on_moving() {
+            // All of the board is still being moved, and nothing is asked here that it is needed for.
+            self.land_moves(false);
+            if self.sheet().is_ok_and(|s| s.doc.has_pending_commit()) {
+                return None;
+            }
+        }
+        self.land_moves(true);
         let sheet = self.sheet().ok()?;
         let result = sheet.doc.turn().and_then(|turn| Ok((turn, sheet.catch_up()?)));
         match result {
@@ -11498,7 +11581,8 @@ impl KicadBloodPane {
     /// Bring the canvas up to date with agents' edits, off this thread.
     fn follow_later(&mut self, cx: &mut Context<Self>) {
         let mode = self.mode();
-        if self.reading || !std::mem::take(&mut self.behind) {
+        // Reading the board before its moves are made would be for nothing.
+        if self.reading || self.sheet().is_ok_and(|s| s.doc.has_pending_commit()) || !std::mem::take(&mut self.behind) {
             return;
         }
         let Some(sheet) = self.sheets.get_mut(&mode) else { return };
@@ -11869,6 +11953,10 @@ impl KicadBloodPane {
         self.see_start(raw, at, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, e.pressed_button.is_none());
         let Ok((sheet, filter)) = self.picked() else { return };
         sheet.tools.moved_to(raw, at, threshold);
+        if sheet.doc.has_pending_commit() && sheet.tools.busy() && !self.goes_on_moving() {
+            self.land_moves(true);
+        }
+        let Ok((sheet, filter)) = self.picked() else { return };
         let dragged_cells = {
             let (tools, mut pick) = sheet.picking(filter);
             tools.drag_cells(&mut pick)
@@ -12129,6 +12217,9 @@ impl KicadBloodPane {
         // Redrawing the old document would hold up the new one.
         let only_opening =
             !requests.is_empty() && requests.iter().all(|r| matches!(r.command, IpcCommand::Open { .. }));
+        if !requests.is_empty() {
+            self.land_moves(true);
+        }
         for request in requests {
             if self.group.exiting.get() {
                 match &request.command {

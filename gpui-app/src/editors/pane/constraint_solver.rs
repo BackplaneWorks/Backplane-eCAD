@@ -34,6 +34,17 @@ impl ConstraintBoardCache {
         }
     }
 
+    /// Whether the board is known to have no constraints at this revision.
+    pub(in crate::editors::pane) fn known_empty(&self, path: &Path, rev: u64) -> bool {
+        !self.has_constraints && self.key.as_ref().is_some_and(|(p, r)| p == path && *r == rev)
+    }
+    /// Takes in the text of the board when it was read for something else.
+    pub(in crate::editors::pane) fn learn(&mut self, path: &Path, rev: u64, text: &str) {
+        if !text.contains("(constraint") {
+            (self.key, self.has_constraints, self.board) = (Some((path.to_path_buf(), rev)), false, None);
+        }
+    }
+
     pub(in crate::editors::pane) fn board_if_constrained(
         &mut self,
         path: &Path,

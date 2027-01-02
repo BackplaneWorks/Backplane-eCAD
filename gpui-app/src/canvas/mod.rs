@@ -481,6 +481,15 @@ pub struct Scene {
     /// Where `selected` is carried to, when the GPU can show it there with the vertices it has: nothing is cloned or
     /// tessellated for a move of the mouse or a turn.
     pub carry: Option<GpuCarryTransform>,
+    /// Where `selected` was dropped, while the document is still being changed: it is shown there, and the board keeps
+    /// what it had until it has the new shapes.
+    pub(crate) dropped: Option<GpuCarryTransform>,
+    /// How far from where its items are the document is shown. All of it was moved, which the items do not know yet.
+    pub(crate) shift: XY,
+    /// How far all of it was moved since `revisions` began, which are still good for it elsewhere.
+    travel: XY,
+    /// The net labels there are, and those that they were before they only moved.
+    labels_moved: Option<[Arc<[NetLabel]>; 2]>,
     /// The hidden pins and fields of a sheet and the marks of its pins with alternates, while they are to be shown.
     pub unseen: Arc<[Item]>,
     /// What someone is asked to look at. Everything else is dimmed.
@@ -565,6 +574,47 @@ impl Probe {
                     self.indices.push(i);
                 }
             }
+        }
+    }
+}
+/// What another thread made ready for `Scene::land`.
+#[derive(Debug)]
+pub(crate) struct Ready {
+    /// The scene it was made for.
+    of: (Arc<()>, Arc<[Run]>, u64),
+    next: Scene,
+    moved: Option<XY>,
+    revisions: Arc<[Run]>,
+}
+impl Ready {
+    pub(crate) fn moved(&self) -> bool {
+        self.moved.is_some()
+    }
+}
+/// A board has whole nanometres, and less than a tenth of a micrometre is not seen.
+const SAME: f64 = 1e-4;
+fn near(a: XY, b: XY) -> bool {
+    is_past(a, b, [0.; 2])
+}
+fn is_past(a: XY, b: XY, by: XY) -> bool {
+    (a[0] - b[0] - by[0]).abs() < SAME && (a[1] - b[1] - by[1]).abs() < SAME
+}
+impl Shape {
+    /// Whether this is `old` further on by this, and otherwise as it was.
+    fn is_moved(&self, old: &Shape, by: XY) -> bool {
+        let at = |a: &XY, b: &XY| is_past(*a, *b, by);
+        let like = |a: f64, b: f64| (a - b).abs() < SAME;
+        let all = |a: &[XY], b: &[XY]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| at(a, b));
+        match (self, old) {
+            (Shape::Line(a, b, w), Shape::Line(c, d, v)) => at(a, c) && at(b, d) && like(*w, *v),
+            (Shape::Circle(a, r, w), Shape::Circle(b, s, v)) => at(a, b) && like(*r, *s) && like(*w, *v),
+            (Shape::Arc(a, r, f, s, w), Shape::Arc(b, q, g, t, v)) => at(a, b) && like(*r, *q) && like(*f, *g) && like(*s, *t) && like(*w, *v),
+            (Shape::Rect(a, s, t, r), Shape::Rect(b, q, u, v)) => at(a, b) && near(*s, *q) && like(*t, *u) && like(*r, *v),
+            // A width of -0 says something else than one of 0.
+            (Shape::Polygon(a, w), Shape::Polygon(b, v)) => w.to_bits() == v.to_bits() && all(a, b),
+            (Shape::Text(a, s, h, f), Shape::Text(b, t, g, e)) => s == t && at(a, b) && like(*h, *g) && like(*f, *e),
+            (Shape::Strokes(a, w, h, s), Shape::Strokes(b, v, g, t)) => s == t && like(*w, *v) && like(*h, *g) && a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| all(a, b)),
+            _ => false,
         }
     }
 }
@@ -708,9 +758,77 @@ impl Scene {
     /// Matching full slices guards against stale or incomplete dirty bounds.
     /// The pictures to be seen: the title block's, and the document's own on layers that are shown.
     fn prints(&self) -> impl Iterator<Item = &pictures::Picture> {
-        self.logos.iter().chain(self.pictures.iter().filter(|p| self.veiled & class::IMAGES == 0 && !self.hidden.contains(&p.layer)))
+        self.logos.iter().chain(self.own_prints())
+    }
+    /// The document's own.
+    fn own_prints(&self) -> impl Iterator<Item = &pictures::Picture> {
+        self.pictures.iter().filter(|p| self.veiled & class::IMAGES == 0 && !self.hidden.contains(&p.layer))
     }
     pub fn refresh_from(&mut self, next: Scene) {
+        self.refresh_with(next, None);
+    }
+    /// What `refresh_from` needs the time for, done on another thread: `next` is this scene, as it was there, once the
+    /// document was changed. `by` is how far what was asked for moves all of it.
+    pub(crate) fn ready(&self, next: Scene, by: Option<XY>) -> Ready {
+        let moved = by.filter(|by| next.is_moved(self, *by));
+        let revisions = match moved {
+            Some(_) => self.revisions.clone(),
+            None => {
+                let mut all = self.clone();
+                all.refresh_from(next.clone());
+                all.revisions
+            }
+        };
+        Ready { of: (self.document.clone(), self.revisions.clone(), self.state), next, moved, revisions }
+    }
+    /// Takes in what another thread made ready. Says whether all of the document only moved, so that what was drawn of
+    /// it is still good.
+    pub(crate) fn land(&mut self, ready: Ready) -> bool {
+        let Ready { of: (document, revisions, state), next, moved, revisions: now } = ready;
+        if !Arc::ptr_eq(&document, &self.document) || !Arc::ptr_eq(&revisions, &self.revisions) || state != self.state {
+            self.refresh_from(next);
+            return false;
+        }
+        let labels = self.net_labels.clone();
+        self.refresh_with(next, Some((now, moved.is_some())));
+        let Some(by) = moved else { return false };
+        let origin = self.labels_moved.take().filter(|m| Arc::ptr_eq(&m[0], &labels)).map_or(labels, |[_, origin]| origin);
+        self.labels_moved = Some([self.net_labels.clone(), origin]);
+        self.travel = [self.travel[0] + by[0], self.travel[1] + by[1]];
+        true
+    }
+    /// Names the net labels for as long as they only move.
+    fn labels_key(&self) -> usize {
+        let labels = self.labels_moved.as_ref().filter(|m| Arc::ptr_eq(&m[0], &self.net_labels)).map_or(&self.net_labels, |m| &m[1]);
+        labels.as_ptr() as usize
+    }
+    /// Whether this is what `old` is, only further on by this.
+    fn is_moved(&self, old: &Scene, by: XY) -> bool {
+        if (self.items.len(), self.pictures.len(), self.net_labels.len(), self.cell_boxes.len()) != (old.items.len(), old.pictures.len(), old.net_labels.len(), old.cell_boxes.len())
+            || self.classes != old.classes
+            || self.nets != old.nets
+            || !self.pictures.is_empty()
+        {
+            return false;
+        }
+        let labels = self.net_labels.iter().zip(old.net_labels.iter()).all(|(a, b)| {
+            (a.kind, a.layer, a.item_id, &a.text) == (b.kind, b.layer, b.item_id, &b.text) && near(a.size, b.size) && is_past(a.pos, b.pos, by) && (a.angle - b.angle).abs() < 1e-6
+        });
+        let same = |at: usize, end: usize| {
+            self.items[at..end].iter().zip(&old.items[at..end]).all(|(a, b)| (a.id, a.layer, a.color) == (b.id, b.layer, b.color) && a.shape.is_moved(&b.shape, by))
+        };
+        let count = self.items.len();
+        if count < LARGE {
+            return labels && same(0, count);
+        }
+        let share = count.div_ceil(std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8));
+        labels && std::thread::scope(|scope| {
+            let parts: Vec<_> = (0..count).step_by(share).map(|at| { let same = &same; scope.spawn(move || same(at, (at + share).min(count))) }).collect();
+            parts.into_iter().all(|part| part.join().unwrap_or(false))
+        })
+    }
+    /// `known` are the revisions and whether nothing but the places of the items is another.
+    fn refresh_with(&mut self, next: Scene, known: Option<(Arc<[Run]>, bool)>) {
         self.worksheet = next.worksheet.clone();
         self.logos = next.logos.clone();
         self.pictures = next.pictures.clone();
@@ -731,6 +849,17 @@ impl Scene {
             Arc::make_mut(probe).resolve(&next);
         }
         let last = std::mem::replace(&mut self.state, next.state);
+        if let Some((revisions, only_moved)) = known {
+            self.revisions = revisions;
+            self.items = next.items;
+            self.boxes = next.boxes;
+            self.places = next.places;
+            self.bounds = next.bounds;
+            if !only_moved {
+                self.forget_gone();
+            }
+            return;
+        }
         if next.base != 0 && next.base == last {
             let mut revisions = self.revisions.to_vec();
             for i in next.dirty.iter() {
@@ -803,6 +932,10 @@ impl Scene {
         self.boxes = next.boxes;
         self.places = next.places;
         self.bounds = next.bounds;
+        self.forget_gone();
+    }
+    /// Nothing is selected or highlighted that is not there any more.
+    fn forget_gone(&mut self) {
         if !self.selected.is_empty() || !self.highlighted.is_empty() {
             let mut apart = self.pieces_if(self.selected.iter().chain(self.highlighted.iter()).copied());
             apart.extend(self.cell_boxes.iter().map(|c| c.0));
@@ -903,13 +1036,22 @@ impl Scene {
         &self.items
     }
     pub fn bounds(&self) -> Rect {
-        match (self.bounds, self.paper) {
+        match (self.content_bounds(), self.paper) {
             (Some(content), Some(page)) => union(content, page),
             (content, page) => content.or(page).unwrap_or([-50., -50., 50., 50.]),
         }
     }
     pub fn content_bounds(&self) -> Option<Rect> {
-        self.bounds
+        self.bounds.map(|b| self.shown(b))
+    }
+    /// Where a box around items is shown.
+    pub(crate) fn shown(&self, [l, u, r, d]: Rect) -> Rect {
+        let [x, y] = self.shift;
+        [l + x, u + y, r + x, d + y]
+    }
+    /// Which place among the items is shown here.
+    pub(crate) fn under(&self, [x, y]: XY) -> XY {
+        [x - self.shift[0], y - self.shift[1]]
     }
     pub fn hide_paper(&mut self) {
         self.paper = None;
@@ -936,7 +1078,7 @@ impl Scene {
     /// Fit the visible probe alone, even while another net is highlighted locally.
     pub fn probe_bounds(&self) -> Option<Rect> {
         self.probe.as_ref()?.indices.iter().copied().filter(|&i| self.shows(i))
-            .filter_map(|i| self.boxes.get(i).copied()).reduce(union)
+            .filter_map(|i| self.boxes.get(i).copied()).reduce(union).map(|b| self.shown(b))
     }
     /// Around all that stands out: of a part that is only its lit pads or highlighted pieces.
     pub fn lit_bounds(&self) -> Option<Rect> {
@@ -947,6 +1089,7 @@ impl Scene {
             .filter(|(i, item)| self.stands_out_held(*i, item, &lit_held))
             .filter_map(|(i, _)| self.boxes.get(i).copied())
             .reduce(union)
+            .map(|b| self.shown(b))
     }
     /// Which shapes belong to these: all of an item, or only what is drawn of a piece.
     pub fn held(&self, ids: &IdSet) -> Held {
@@ -970,7 +1113,7 @@ impl Scene {
             .iter()
             .filter(|c| set.contains(&c.0))
             .map(|&(_, corners)| quad_rect(corners));
-        shapes.chain(cells).reduce(union)
+        shapes.chain(cells).reduce(union).map(|b| self.shown(b))
     }
     pub fn selection_bounds(&self) -> Option<Rect> {
         let shapes = self.among(&self.selected).map(|(i, _)| self.boxes[i]);
@@ -979,7 +1122,7 @@ impl Scene {
             .iter()
             .filter(|c| self.selected.contains(&c.0))
             .map(|&(_, corners)| quad_rect(corners));
-        shapes.chain(cells).reduce(union)
+        shapes.chain(cells).reduce(union).map(|b| self.shown(b))
     }
 }
 

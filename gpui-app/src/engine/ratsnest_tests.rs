@@ -132,7 +132,7 @@ fn tracks_and_vias_cover_what_the_engine_says() {
     doc.refresh().unwrap();
     let scene = doc.scene.clone().unwrap();
     let copper: Vec<usize> = (0..doc.items.len()).filter(|&i| matches!(doc.items[i].kind, KB_ITEM_TRACK | KB_ITEM_VIA)).collect();
-    let (mut over, mut beside, mut slowest) = (0, 0, std::time::Duration::ZERO);
+    let (mut over, mut beside, mut alone, mut slowest) = (0, 0, 0, std::time::Duration::ZERO);
     for (n, &i) in copper.iter().step_by((copper.len() / 300).max(1)).enumerate() {
         let t = doc.items[i];
         let (turn, off) = (n as f64 * 2.4, [0.05, 0.1, 0.2, 0.4][n % 4]);
@@ -147,6 +147,11 @@ fn tracks_and_vias_cover_what_the_engine_says() {
         let near = doc.hits(at, 0.5).unwrap();
         slowest = slowest.max(began.elapsed());
         let under = doc.hits(at, 0.).unwrap();
+        let asked = doc.places_matching(at, 0.1, &scene, |_| true).unwrap();
+        let named: Vec<(u32, u64)> = doc.closer_places(at, 0.5, 0.1, &scene).unwrap();
+        let without = |all: Vec<(u32, u64)>| -> Vec<(u32, u64)> { all.into_iter().filter(|h| doc.items[h.0 as usize].kind != KB_ITEM_ZONE).collect() };
+        alone += usize::from(doc.copper_within(&near, at, 0.1, &scene).is_some());
+        assert_eq!(without(named), without(asked), "{at:?}");
         let near: Vec<u32> = near.into_iter().filter(|k| copper.binary_search(&(*k as usize)).is_ok()).collect();
         let covering = doc.covering(&near, at, &scene).unwrap();
         for k in near {
@@ -155,7 +160,7 @@ fn tracks_and_vias_cover_what_the_engine_says() {
             if ours { over += 1 } else { beside += 1 }
         }
     }
-    assert!(over > 20 && beside > 20);
+    assert!(over > 20 && beside > 20 && alone > 0, "{over} {beside} {alone}");
     eprintln!("fill: {over} over the point, {beside} beside it, slowest hit test {slowest:?}");
 }
 

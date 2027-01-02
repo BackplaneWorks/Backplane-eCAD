@@ -446,7 +446,7 @@ impl Doc {
                         Vec::with_capacity(found.len() + exact_bodies.len() + near_bodies.len());
                     let mut seen: HashSet<u64> = HashSet::new();
                     if t > 0.0 {
-                        for (i, id) in self.places_matching(at, t * 0.2, scene, |_| true)? {
+                        for (i, id) in self.closer_places(at, t, t * 0.2, scene)? {
                             if let Some(p) = self.pieces.of.get(i as usize).copied().filter(|p| *p != 0)
                                 && !is_zone(p)
                                 && seen.insert(p)
@@ -1473,9 +1473,47 @@ impl Doc {
     fn hits_matching(&self, at: XY, t: f64, scene: &Scene, accept: impl Fn(u64) -> bool) -> R<Vec<u64>> {
         Ok(self.places_matching(at, t, scene, accept)?.into_iter().map(|h| h.1).collect())
     }
+    /// `places_matching` within `t` without the zones, when it is known what lies within `wide`, which is more. The
+    /// engine would go over every pour there again, which is nearly all that a hit test takes on a large board.
+    fn closer_places(&self, at: XY, wide: f64, t: f64, scene: &Scene) -> R<Vec<(u32, u64)>> {
+        match self.copper_within(&self.hits(at, wide)?, at, t, scene) {
+            Some(hits) => self.places_of(hits, at, scene, |_| true),
+            None => self.places_matching(at, t, scene, |_| true),
+        }
+    }
+    /// Which of these are within `t`, the zones left out. Only of tracks and vias is that told here.
+    fn copper_within(&self, hits: &[u32], at: XY, t: f64, scene: &Scene) -> Option<Vec<u32>> {
+        if self.kind != KB_DOC_BOARD || self.owners.len() != scene.items().len() {
+            return None;
+        }
+        let mut out = vec![];
+        for &i in hits {
+            let item = self.items.get(i as usize)?;
+            match item.kind {
+                _ if self.pieces.of.get(i as usize).is_some_and(|p| *p != 0) => return None,
+                KB_ITEM_ZONE => {}
+                KB_ITEM_TRACK | KB_ITEM_VIA => {
+                    let shapes = scene.places().of(*self.ids.get(i as usize)?).filter(|&k| self.owners[k] == i);
+                    let far = shapes.map(|k| past(&scene.items()[k].shape, at)).collect::<Option<Vec<f64>>>()?.into_iter().reduce(f64::min)?;
+                    // In nanometres. What is as near to the edge as rounding goes is for the engine to say.
+                    let left = (t * 1e6).round() - far;
+                    if left.abs() < 2. {
+                        return None;
+                    }
+                    if left > 0. {
+                        out.push(i);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
     /// What was hit: its place among the items, and its number or that of the part it is in.
     fn places_matching(&self, at: XY, t: f64, scene: &Scene, accept: impl Fn(u64) -> bool) -> R<Vec<(u32, u64)>> {
-        let mut hits = self.hits(at, t)?;
+        self.places_of(self.hits(at, t)?, at, scene, accept)
+    }
+    fn places_of(&self, mut hits: Vec<u32>, at: XY, scene: &Scene, accept: impl Fn(u64) -> bool) -> R<Vec<(u32, u64)>> {
         self.vias_first(at, &mut hits, scene)?;
         hits.retain(|&i| self.ids.get(i as usize).is_some_and(|&id| accept(id)));
         if self.owners.len() != scene.items().len() || hits.is_empty() {
@@ -1561,6 +1599,25 @@ impl Doc {
 #[cfg(test)]
 #[path = "ratsnest_tests.rs"]
 mod tests;
+
+/// How far `at` is from what a track or via covers, in nanometres, less than 0 within it. `None` for other shapes.
+fn past(shape: &Shape, at: XY) -> Option<f64> {
+    // In whole nanometres, as the engine has them.
+    let nm = |q: XY| q.map(|v| (v * 1e6).round());
+    let at = nm(at);
+    let away = |q: XY| (at[0] - q[0]).hypot(at[1] - q[1]);
+    match shape {
+        Shape::Line(a, b, w) => {
+            let (a, b) = (nm(*a), nm(*b));
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let long = d[0] * d[0] + d[1] * d[1];
+            let along = if long > 0. { (((at[0] - a[0]) * d[0] + (at[1] - a[1]) * d[1]) / long).clamp(0., 1.) } else { 0. };
+            Some(away([a[0] + d[0] * along, a[1] + d[1] * along]) - w * 5e5)
+        }
+        Shape::Circle(c, r, w) => Some(away(nm(*c)) - r * 1e6 - w * 5e5),
+        _ => None,
+    }
+}
 
 fn copper_stack_index(name: &str) -> Option<u32> {
     if name == "F.Cu" {

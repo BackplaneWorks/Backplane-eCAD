@@ -47,6 +47,11 @@ impl Stacks {
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
+    /// Whether the board is known to have nothing generated.
+    pub(super) fn none(&self) -> bool {
+        let known = self.known();
+        known.reading.is_none() && known.keys.is_empty()
+    }
     /// Something generated was written.
     pub(super) fn wrote(&self, n: &Sexpr) {
         if n.key() == "generated" && let Some(key) = key_of(n) {

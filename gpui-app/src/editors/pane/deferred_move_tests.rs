@@ -1,0 +1,573 @@
+//! Moves of many items that are shown at once and made on another thread, on the real engine.
+//!
+//! Whoever holds the engine's turn keeps that thread from starting, so what is done meanwhile can be looked at.
+use super::*;
+use core::prelude::v1::test;
+#[cfg(target_os = "linux")]
+use gpui::{AnyWindowHandle, AppContext, Application, AsyncApp, WindowOptions};
+use std::fmt::Write;
+#[cfg(target_os = "linux")]
+use std::{cell::Cell, rc::Rc};
+
+#[cfg(target_os = "linux")]
+struct Shows(Entity<KicadBloodPane>);
+#[cfg(target_os = "linux")]
+impl Render for Shows {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.0.clone())
+    }
+}
+
+const ALL: usize = 300;
+
+/// `ALL` tracks in rows of 30, a millimetre apart from [20, 20] on, and `more`.
+fn tracks(more: &str) -> String {
+    let mut board = String::from(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup)"#);
+    for i in 0..ALL {
+        let (x, y) = (20 + i % 30, 20 + i / 30);
+        write!(board, r#" (segment (start {x} {y}) (end {x}.5 {y}) (width 0.25) (layer "F.Cu") (uuid "11111111-0000-4000-8000-{i:012}"))"#).unwrap();
+    }
+    board + more + ")"
+}
+
+/// Opens this board in a window that no one sees and lets `check` have it.
+#[cfg(target_os = "linux")]
+fn with_board<F: Future<Output = ()> + 'static>(board: String, check: impl FnOnce(Pane, AsyncApp) -> F + 'static) {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().canonicalize().unwrap().join("many.kicad_pcb");
+    std::fs::write(&file, board).unwrap();
+    with_file(file, check)
+}
+#[cfg(target_os = "linux")]
+fn with_file<F: Future<Output = ()> + 'static>(file: PathBuf, check: impl FnOnce(Pane, AsyncApp) -> F + 'static) {
+    let done = Rc::new(Cell::new(false));
+    let ended = done.clone();
+    gpui::enable_headless_windows();
+    Application::headless().with_assets(crate::ui::icons::Assets).run(move |cx| {
+        let mut made = None;
+        let window = cx
+            .open_window(WindowOptions::default(), |window, cx| {
+                let pane = cx.new(|cx| KicadBloodPane::new(Options { started: Instant::now(), path: Some(file), socket: None, timings: false }, window, cx));
+                made = Some(pane.clone());
+                cx.new(|_| Shows(pane))
+            })
+            .unwrap();
+        let pane = Pane { of: made.unwrap(), window: window.into() };
+        cx.spawn(async move |cx| {
+            pane.until(cx, "the board opens", |p| p.sheets.contains_key(&EditorMode::Pcb) && p.loading.is_none()).await;
+            pane.on(cx, |p, _, _| {
+                // What the person running the tests has set does not count.
+                (p.auto_constraints, p.show_constraints, p.smart_guide_settings.enabled) = (false, false, false);
+                p.ui.status_bar.grid_mm = 1.;
+                p.sync();
+            });
+            check(pane, cx.clone()).await;
+            ended.set(true);
+            cx.update(|cx| cx.quit()).unwrap();
+        })
+        .detach();
+    });
+    assert!(done.get(), "the check did not finish");
+}
+
+#[derive(Clone)]
+#[cfg(target_os = "linux")]
+struct Pane {
+    of: Entity<KicadBloodPane>,
+    window: AnyWindowHandle,
+}
+#[cfg(target_os = "linux")]
+impl Pane {
+    fn on<T>(&self, cx: &mut AsyncApp, f: impl FnOnce(&mut KicadBloodPane, &mut Window, &mut Context<KicadBloodPane>) -> T) -> T {
+        self.window.update(cx, |_, window, cx| self.of.update(cx, |p, cx| f(p, window, cx))).unwrap()
+    }
+    /// Draws the window, as a screen would.
+    fn draw(&self, cx: &mut AsyncApp) {
+        self.window.update(cx, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        }).unwrap();
+    }
+    /// Only looks: what it waits for has to come by itself.
+    async fn until(&self, cx: &mut AsyncApp, what: &str, ready: impl Fn(&KicadBloodPane) -> bool) {
+        for _ in 0..6000 {
+            if self.of.update(cx, |p, _| ready(p)).unwrap() {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_millis(10)).await;
+        }
+        panic!("{what}: {:?}", self.of.update(cx, |p, _| p.message.clone()));
+    }
+    async fn landed(&self, cx: &mut AsyncApp) {
+        self.until(cx, "the moves are taken in", |p| {
+            let sheet = &p.sheets[&EditorMode::Pcb];
+            !sheet.doc.has_pending_commit() && sheet.scene.shift == [0.; 2] && sheet.scene.dropped.is_none() && sheet.shown == sheet.doc.revision()
+        }).await;
+    }
+}
+
+fn all(p: &mut KicadBloodPane) -> Vec<u64> {
+    let ids: std::collections::BTreeSet<u64> = p.sheet().unwrap().scene.items().iter().map(|i| i.id).collect();
+    ids.into_iter().collect()
+}
+fn choose(p: &mut KicadBloodPane, ids: &[u64]) {
+    p.sheet().unwrap().tools.choose(ids);
+    p.sync();
+}
+fn drop_by(p: &mut KicadBloodPane, ids: &[u64], delta: XY) {
+    p.commit(vec![Edit::Move { ids: ids.to_vec(), delta }]);
+}
+fn bounds(p: &mut KicadBloodPane) -> Rect {
+    p.sheet().unwrap().scene.content_bounds().unwrap()
+}
+fn by(r: Rect, d: XY) -> Rect {
+    [r[0] + d[0], r[1] + d[1], r[2] + d[0], r[3] + d[1]]
+}
+#[track_caller]
+fn same(a: Rect, b: Rect) {
+    assert!((0..4).all(|i| (a[i] - b[i]).abs() < 1e-5), "{a:?} {b:?}");
+}
+fn text(p: &mut KicadBloodPane) -> String {
+    p.sheet().unwrap().doc.text().unwrap()
+}
+fn steps(p: &mut KicadBloodPane) -> (bool, bool) {
+    p.sheet().unwrap().doc.steps()
+}
+fn hit(p: &mut KicadBloodPane, at: XY) -> Option<u64> {
+    let (sheet, filter) = p.picked().unwrap();
+    sheet.picking(filter).1.hit(at)
+}
+/// The canvas has what the document has.
+fn is_shown(p: &mut KicadBloodPane) {
+    let sheet = p.sheet().unwrap();
+    let now = sheet.doc.scene().unwrap();
+    assert!(now.items() == sheet.scene.items(), "the canvas shows something else");
+    assert_eq!(sheet.shown, sheet.doc.revision());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_board_dropped_is_there_at_once_and_goes_on_moving() {
+    with_board(tracks(""), async |pane, mut cx| {
+        let cx = &mut cx;
+        let (was, before) = pane.on(cx, |p, _, _| {
+            let ids = all(p);
+            choose(p, &ids);
+            (bounds(p), text(p))
+        });
+        pane.draw(cx);
+        pane.on(cx, |p, _, _| {
+            let hold = agents::person();
+            let ids = all(p);
+            let revision = p.sheet().unwrap().doc.revision();
+            drop_by(p, &ids, [7., 3.]);
+            p.sync();
+            let sheet = p.sheet().unwrap();
+            assert!(sheet.doc.pending_whole() && sheet.doc.revision() == revision, "{:?}", p.message);
+            assert_eq!(p.sheet().unwrap().scene.shift, [7., 3.]);
+            same(bounds(p), by(was, [7., 3.]));
+            // It is picked where it is seen, by a click and by a box.
+            assert_eq!(hit(p, [27.25, 23.]), Some(ids[0]));
+            assert_eq!(hit(p, [20.25, 20.]), None);
+            let (sheet, filter) = p.picked().unwrap();
+            let found = sheet.picking(filter).1.within([26.5, 22.5, 28.9, 24.5], false);
+            assert_eq!(found.len(), 4, "{found:?}");
+            assert_eq!(sheet.bounds_of(&ids[..1]).map(|b| b[0].round()), Some(27.));
+            // And moved again, twice.
+            drop_by(p, &ids, [-2., 1.]);
+            drop_by(p, &ids, [0.5, 0.]);
+            p.sync();
+            same(bounds(p), by(was, [5.5, 4.]));
+            assert!(p.ui.toolbar.can_undo && p.sheet().unwrap().doc.dirty());
+            assert_eq!(p.sheet().unwrap().doc.waits(), 0, "something waited for the moves");
+            drop(hold);
+        });
+        pane.draw(cx);
+        // Nothing but the thread itself says that it is done.
+        pane.landed(cx).await;
+        pane.on(cx, |p, _, _| {
+            assert_eq!(p.message, None);
+            same(bounds(p), by(was, [5.5, 4.]));
+            is_shown(p);
+            assert!(p.stale_3d, "the 3D view has to follow");
+            assert_eq!(p.sheet().unwrap().tools.selection.len(), ALL, "what was selected still is");
+            let log = p.sheet().unwrap().shared.since(0);
+            assert_eq!(log["events"].as_array().unwrap().iter().filter(|e| e["actor"] == HUMAN_ACTOR_ID).count(), 3, "{log}");
+            // Each is a step of its own.
+            for rest in [[5., 4.], [7., 3.], [0., 0.]] {
+                p.history(false).unwrap();
+                same(bounds(p), by(was, rest));
+            }
+            assert!(!steps(p).0);
+            assert!(text(p) == before, "the board is not what it was");
+            p.history(true).unwrap();
+            same(bounds(p), by(was, [7., 3.]));
+            is_shown(p);
+        });
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn undo_waits_for_the_moves_before_it() {
+    with_board(tracks(""), async |pane, mut cx| {
+        pane.on(&mut cx, |p, window, cx| {
+            let before = text(p);
+            let (ids, was) = (all(p), bounds(p));
+            choose(p, &ids);
+            // The one who waits has the turn that the thread needs.
+            let hold = agents::person();
+            drop_by(p, &ids, [4., 0.]);
+            drop_by(p, &ids, [0., 6.]);
+            p.run(Command::Undo, window, cx);
+            assert_eq!(p.message, None);
+            assert!(!p.sheet().unwrap().doc.has_pending_commit());
+            same(bounds(p), by(was, [4., 0.]));
+            is_shown(p);
+            p.run(Command::Undo, window, cx);
+            same(bounds(p), was);
+            assert!(text(p) == before, "the board is not what it was");
+            p.run(Command::Redo, window, cx);
+            p.run(Command::Redo, window, cx);
+            same(bounds(p), by(was, [4., 6.]));
+            assert_eq!(steps(p), (true, false));
+            is_shown(p);
+            drop(hold);
+        });
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_part_of_a_board_is_shown_where_it_was_dropped() {
+    with_board(tracks(""), async |pane, mut cx| {
+        let cx = &mut cx;
+        let (ids, before) = pane.on(cx, |p, _, _| (all(p)[..200].to_vec(), text(p)));
+        pane.on(cx, |p, _, _| {
+            choose(p, &ids);
+            let hold = agents::person();
+            drop_by(p, &ids, [0., 30.]);
+            p.sync();
+            let sheet = p.sheet().unwrap();
+            assert!(sheet.doc.has_pending_commit() && !sheet.doc.pending_whole());
+            assert_eq!(sheet.scene.dropped, Some(canvas::GpuCarryTransform::shift([0., 30.])));
+            assert_eq!((sheet.scene.shift, sheet.scene.carry, sheet.doc.waits()), ([0.; 2], None, 0));
+            drop(hold);
+        });
+        pane.draw(cx);
+        pane.landed(cx).await;
+        pane.on(cx, |p, window, cx| {
+            is_shown(p);
+            assert_eq!(hit(p, [20.25, 50.]), Some(ids[0]));
+            assert_eq!(hit(p, [20.25, 20.]), None);
+            // A second part right after the first: the first is made before it, and both are steps.
+            drop_by(p, &ids, [1., 0.]);
+            drop_by(p, &ids[..150], [1., 0.]);
+            p.run(Command::Undo, window, cx);
+            p.run(Command::Undo, window, cx);
+            p.run(Command::Undo, window, cx);
+            assert!(text(p) == before && !steps(p).0);
+        });
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_else_a_move_touches_has_it_made_at_once() {
+    let locked = r#" (segment (start 20 40) (end 25 40) (width 0.25) (locked yes) (layer "F.Cu") (uuid "22222222-0000-4000-8000-000000000001"))"#;
+    with_board(tracks(locked), async |pane, mut cx| {
+        pane.on(&mut cx, |p, _, _| {
+            let everything = all(p);
+            let held = p.sheet().unwrap().doc.find("22222222-0000-4000-8000-000000000001").unwrap();
+            let ids: Vec<u64> = everything.iter().copied().filter(|i| *i != held).collect();
+            let go = |p: &mut KicadBloodPane, ids: &[u64]| p.defer_move(&[Edit::Move { ids: ids.to_vec(), delta: [1., 0.] }]);
+            assert!(!go(p, &everything), "one of them is locked");
+            assert!(!go(p, &ids[..128]), "few");
+            assert!(!p.defer_move(&[Edit::Move { ids: ids.clone(), delta: [0.; 2] }]), "nowhere");
+            assert!(!p.defer_move(&[Edit::Delete { ids: ids.clone() }]));
+            p.auto_constraints = true;
+            assert!(!go(p, &ids));
+            p.auto_constraints = false;
+            // An agent works here.
+            let area = bounds(p);
+            p.sheet().unwrap().shared.lease("agent", "Agent", area, vec![ids[0]], "edit").unwrap();
+            assert!(!go(p, &ids));
+            p.sheet().unwrap().shared.coedit.leases.clear();
+            // There are constraints, or nobody has looked yet.
+            let cache = std::mem::take(&mut p.constraint_cache);
+            assert!(!go(p, &ids));
+            p.constraint_cache = cache;
+            assert!(!p.sheet().unwrap().doc.has_pending_commit());
+            // Made the old way it is on the board when `commit` is done.
+            p.auto_constraints = true;
+            drop_by(p, &ids, [3., 0.]);
+            assert!(!p.sheet().unwrap().doc.has_pending_commit() && steps(p).0);
+            is_shown(p);
+            p.auto_constraints = false;
+            assert!(go(p, &ids));
+            p.land_moves(true);
+            is_shown(p);
+        });
+    });
+}
+
+/// An agent gets at the board between the drop and the move.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_move_goes_by_what_an_agent_did_just_before_it() {
+    with_board(tracks(""), async |pane, mut cx| {
+        let cx = &mut cx;
+        let agent = |p: &mut KicadBloodPane, edit: Edit| {
+            let path = p.sheet().unwrap().doc.path().to_owned();
+            Document::join(&path).unwrap().apply_actor("agent", &edit).unwrap();
+        };
+        // What it changed is moved with the rest.
+        let was = pane.on(cx, |p, _, _| {
+            let (ids, was) = (all(p), bounds(p));
+            let hold = agents::person();
+            drop_by(p, &ids, [2., 0.]);
+            agent(p, Edit::Move { ids: ids[..1].to_vec(), delta: [-5., 0.] });
+            p.sync();
+            drop(hold);
+            was
+        });
+        pane.draw(cx);
+        pane.landed(cx).await;
+        pane.on(cx, |p, _, _| {
+            assert_eq!(p.message, None);
+            is_shown(p);
+            same(bounds(p), [was[0] - 3., was[1], was[2] + 2., was[3]]);
+        });
+        // What is gone cannot be: all stays where it was, and the person is told.
+        let (was, before) = pane.on(cx, |p, _, _| {
+            let ids = all(p);
+            let hold = agents::person();
+            drop_by(p, &ids, [2., 0.]);
+            drop_by(p, &ids, [2., 0.]);
+            assert!(p.sheet().unwrap().doc.pending_whole());
+            agent(p, Edit::Delete { ids: ids[..1].to_vec() });
+            drop(hold);
+            (was, ids.len())
+        });
+        pane.draw(cx);
+        pane.landed(cx).await;
+        pane.on(cx, |p, _, _| {
+            assert!(p.message.is_some(), "nobody was told");
+            is_shown(p);
+            assert_eq!(all(p).len(), before - 1);
+            same(bounds(p), by(was, [2., 0.]));
+        });
+    });
+}
+
+/// Everything by hand: the window is drawn and the mouse used while the first drop is still being made.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_mouse_does_not_wait_for_a_drop() {
+    with_board(tracks(""), async |pane, mut cx| {
+        let cx = &mut cx;
+        pane.draw(cx);
+        let was = pane.on(cx, |p, _, _| {
+            p.sheet().unwrap().view.set_camera([35., 27.], 15.);
+            let ids = all(p);
+            choose(p, &ids);
+            bounds(p)
+        });
+        pane.draw(cx);
+        let place = |p: &mut KicadBloodPane, [x, y]: XY| {
+            let (view, at) = (&p.sheet().unwrap().view, |x, y| gpui::point(gpui::px(x), gpui::px(y)));
+            let (o, e) = (view.world(at(0., 0.)), view.world(at(100., 100.)));
+            at(((x - o[0]) * 100. / (e[0] - o[0])) as f32, ((y - o[1]) * 100. / (e[1] - o[1])) as f32)
+        };
+        let press = |cx: &mut AsyncApp, at: XY| pane.on(cx, |p, window, cx| {
+            let position = place(p, at);
+            p.mouse_down(&MouseDownEvent { button: MouseButton::Left, position, modifiers: Default::default(), click_count: 1, first_mouse: false }, window, cx)
+        });
+        let drag = |cx: &mut AsyncApp, at: XY| pane.on(cx, |p, window, cx| {
+            let position = place(p, at);
+            p.mouse_move(&MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), modifiers: Default::default() }, window, cx)
+        });
+        let release = |cx: &mut AsyncApp, at: XY| pane.on(cx, |p, window, cx| {
+            let position = place(p, at);
+            p.mouse_up(&MouseUpEvent { button: MouseButton::Left, position, modifiers: Default::default(), click_count: 1 }, window, cx)
+        });
+        let hold = agents::person();
+        for (from, to) in [([20.25, 20.], [24.25, 22.]), ([24.25, 22.], [23.25, 25.])] {
+            press(cx, from);
+            for i in 1..=4 {
+                let part = |a: f64, b: f64| a + (b - a) * f64::from(i) / 4.;
+                drag(cx, [part(from[0], to[0]), part(from[1], to[1])]);
+                pane.draw(cx);
+            }
+            assert!(pane.on(cx, |p, _, _| p.sheet().unwrap().scene.carry.is_some()), "nothing is carried");
+            release(cx, to);
+            pane.draw(cx);
+            pane.on(cx, |p, _, _| {
+                assert!(p.sheet().unwrap().doc.pending_whole(), "{:?}", p.message);
+                same(bounds(p), by(was, [to[0] - 20.25, to[1] - 20.]));
+            });
+        }
+        // A click on one item leaves only that selected, one beside them none.
+        for (at, left) in [([24.25, 25.], 1), ([18., 18.], 0)] {
+            press(cx, at);
+            release(cx, at);
+            pane.draw(cx);
+            assert_eq!(pane.on(cx, |p, _, _| p.sheet().unwrap().tools.selection.len()), left);
+        }
+        // A box over the first two columns.
+        press(cx, [22.5, 24.5]);
+        drag(cx, [24.9, 30.]);
+        drag(cx, [24.9, 34.6]);
+        release(cx, [24.9, 34.6]);
+        pane.on(cx, |p, _, _| {
+            assert_eq!(p.sheet().unwrap().tools.selection.len(), 20);
+            assert_eq!(p.sheet().unwrap().doc.waits(), 0, "something waited for the moves");
+            assert!(p.sheet().unwrap().doc.pending_whole());
+        });
+        drop(hold);
+        pane.landed(cx).await;
+        pane.on(cx, |p, _, _| {
+            is_shown(p);
+            same(bounds(p), by(was, [3., 5.]));
+            assert_eq!(p.sheet().unwrap().tools.selection.len(), 20);
+        });
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claims_are_compared_only_with_those_there_are() {
+    with_board(tracks(""), async |pane, mut cx| {
+        pane.on(&mut cx, |p, _, _| {
+            let (ids, area) = (all(p), bounds(p));
+            let sheet = p.sheet().unwrap();
+            let hold = |sheet: &mut Sheet| sheet.shared.person(Some((area, ids.clone())), true);
+            // Without anybody else on the board nothing is claimed.
+            let _beside = Document::join(sheet.doc.path()).unwrap();
+            assert!(sheet.doc.served());
+            // One that an agent has is taken over by the person, who is told.
+            let claim = Claim { token: 99, actor: "agent".into(), human: false, uuids: vec![sheet.doc.uuid(ids[0]).unwrap()], areas: vec![], expires: Instant::now() + CLAIM };
+            sheet.others = vec![(claim, None)];
+            hold(sheet);
+            assert_eq!(sheet.mirror(), (vec!["agent".to_owned()], Ok(())));
+            assert!(sheet.others.is_empty());
+            // With nobody there the claim is made all the same, and nobody lost one.
+            sheet.shared.person(None, false);
+            assert_eq!(sheet.mirror(), (vec![], Ok(())));
+            assert!(sheet.mirrored.is_empty());
+            hold(sheet);
+            assert_eq!(sheet.mirror(), (vec![], Ok(())));
+            assert_eq!(sheet.mirrored.len(), 1);
+        });
+    });
+}
+
+#[test]
+fn a_document_that_is_closed_waits_for_its_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().canonicalize().unwrap().join("many.kicad_pcb");
+    std::fs::write(&file, tracks("")).unwrap();
+    let mut doc = Document::join(&file).unwrap();
+    let other = Document::join(&file).unwrap();
+    let scene = doc.scene().unwrap();
+    let ids: Vec<u64> = scene.items().iter().map(|i| i.id).collect();
+    let rung = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hold = agents::person();
+    let bell = rung.clone();
+    doc.begin_deferred_move(Edit::Move { ids: ids.clone(), delta: [1., 0.] }, &scene, true, move || _ = bell.fetch_add(1, std::sync::atomic::Ordering::SeqCst)).unwrap();
+    // A part does not join moves of all, nor does anything but a move.
+    assert!(doc.begin_deferred_move(Edit::Move { ids: ids[..200].to_vec(), delta: [1., 0.] }, &scene, false, || ()).is_err());
+    assert!(doc.begin_deferred_move(Edit::Delete { ids }, &scene, true, || ()).is_err());
+    drop(doc);
+    assert_eq!(rung.load(std::sync::atomic::Ordering::SeqCst), 1, "the thread is still there");
+    drop(hold);
+    let mut other = other;
+    drop(other.turn().unwrap());
+    assert!((other.scene().unwrap().content_bounds().unwrap()[0] - 20.875).abs() < 1e-5);
+}
+
+/// What the person waits for, on a board of their own: `KB_TEST_BOARD`, which is copied.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "a measurement, on a large board"]
+fn profile_dropping_a_board() {
+    let board = PathBuf::from(std::env::var_os("KB_TEST_BOARD").expect("KB_TEST_BOARD"));
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().canonicalize().unwrap().join("large.kicad_pcb");
+    for end in ["kicad_pcb", "kicad_pro", "kicad_dru"] {
+        _ = std::fs::copy(board.with_extension(end), file.with_extension(end));
+    }
+    fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
+        let began = Instant::now();
+        let done = f();
+        eprintln!("{what:<44}{:>9.2} ms", began.elapsed().as_secs_f64() * 1e3);
+        done
+    }
+    with_file(file, async |pane, mut cx| {
+        let cx = &mut cx;
+        for _ in 0..40 {
+            pane.draw(cx);
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+        }
+        let ids = pane.on(cx, |p, window, cx| {
+            p.run(Command::SelectAll, window, cx);
+            p.sheet().unwrap().tools.ordered()
+        });
+        let (every, shapes) = pane.on(cx, |p, _, _| (all(p), p.sheet().unwrap().scene.items().len()));
+        eprintln!("{} of {} items, {shapes} shapes", ids.len(), every.len());
+        pane.on(cx, |p, _, _| {
+            let chosen: HashSet<u64> = ids.iter().copied().collect();
+            let mut left = std::collections::BTreeMap::<String, usize>::new();
+            for id in self::all(p).into_iter().filter(|i| !chosen.contains(i)) {
+                let doc = &mut p.sheet().unwrap().doc;
+                *left.entry(format!("{:?}", doc.kind(id))).or_default() += 1;
+            }
+            eprintln!("not chosen: {left:?}");
+        });
+        for _ in 0..40 {
+            pane.draw(cx);
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+        }
+        crate::profiler::start();
+        for (name, ids) in [("all there is", &every[..]), ("all that is selected", &ids[..]), ("a third", &ids[..ids.len() / 3])] {
+            pane.on(cx, |p, _, _| choose(p, ids));
+            for _ in 0..20 {
+                pane.draw(cx);
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+            }
+            let began = Instant::now();
+            pane.on(cx, |p, _, _| {
+                timed(&format!("{name}: commit"), || drop_by(p, ids, [1., 2.]));
+                timed("  sync", || p.sync());
+                eprintln!("  pending {} whole {}", p.sheet().unwrap().doc.has_pending_commit(), p.sheet().unwrap().doc.pending_whole());
+            });
+            timed("  first picture", || pane.draw(cx));
+            timed("  second picture", || pane.draw(cx));
+            if pane.on(cx, |p, _, _| p.sheet().unwrap().doc.pending_whole()) {
+                let middle = pane.on(cx, |p, _, _| { let [l, u, r, d] = bounds(p); [(l + r) / 2., (u + d) / 2.] });
+                pane.on(cx, |p, _, _| timed("  hit meanwhile", || _ = hit(p, middle)));
+                pane.on(cx, |p, _, _| timed("  second drop", || drop_by(p, ids, [1., 0.])));
+                assert_eq!(pane.on(cx, |p, _, _| p.sheet().unwrap().doc.waits()), 0);
+            }
+            loop {
+                cx.background_executor().timer(Duration::from_millis(1)).await;
+                let there = pane.on(cx, |p, _, _| {
+                    let sheet = p.sheet().unwrap();
+                    if sheet.doc.pending_done() {
+                        timed("  landing", || p.land_moves(false));
+                        timed("  sync", || p.sync());
+                    }
+                    !p.sheet().unwrap().doc.has_pending_commit()
+                });
+                if there { break }
+            }
+            eprintln!("  made after {:.0} ms", began.elapsed().as_secs_f64() * 1e3);
+            timed("  first picture after", || pane.draw(cx));
+            timed("  second picture after", || pane.draw(cx));
+            pane.on(cx, |p, _, _| is_shown(p));
+        }
+        for spot in crate::profiler::stop().unwrap().hotspots().into_iter().take(40) {
+            eprintln!("{spot:?}");
+        }
+    });
+}

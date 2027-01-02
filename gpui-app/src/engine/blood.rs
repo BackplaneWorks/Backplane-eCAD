@@ -359,6 +359,41 @@ fn slice<T>(v: &[T], start: u32, n: u32) -> R<&[T]> {
         .ok_or_else(|| "Invalid Blood array range".into())
 }
 
+/// What takes long to copy on a large board and is the same in several readings of it: copied only when one is changed.
+#[derive(Default, PartialEq)]
+struct Lent<T>(std::sync::Arc<T>);
+impl<T> Clone for Lent<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+impl<T> std::ops::Deref for Lent<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T: Clone> std::ops::DerefMut for Lent<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+impl<'a, T> IntoIterator for &'a Lent<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        (&*self.0).into_iter()
+    }
+}
+impl<T> From<T> for Lent<T> {
+    fn from(all: T) -> Self {
+        Self(std::sync::Arc::new(all))
+    }
+}
+
 #[derive(Default)]
 struct Doc {
     h: u64,
@@ -399,18 +434,18 @@ struct Doc {
     folder: PathBuf,
     /// Full path of the open file (used for file-based sheet recursion checks).
     file: PathBuf,
-    items: Vec<Raw>,
+    items: Lent<Vec<Raw>>,
     /// Memory for the next `items`, primitives and points.
-    spare: Vec<Raw>,
+    spare: Lent<Vec<Raw>>,
     prims: Vec<kicad_scene_Prim>,
     points: Vec<kicad_scene_Pt>,
-    ids: Vec<u64>,
-    pieces: pieces::Pieces,
+    ids: Lent<Vec<u64>>,
+    pieces: Lent<pieces::Pieces>,
     /// The pins of the sheet's symbols, for this revision and copy.
     known_pins: Option<((u64, Option<(String, String)>), std::sync::Arc<Vec<pin_swaps::Swappable>>)>,
-    index: HashMap<u64, usize>,
-    stable: HashMap<(u64, u64), u64>,
-    strings: Vec<u8>,
+    index: Lent<HashMap<u64, usize>>,
+    stable: Lent<HashMap<(u64, u64), u64>>,
+    strings: Lent<Vec<u8>>,
     layers: Vec<LayerInfo>,
     scene: Option<Scene>,
     /// For the next scene to be made from this one, on a board that allows it.
@@ -440,6 +475,8 @@ struct Doc {
     classes_known: nets::Classes,
     airwires: ratsnest::Known,
     bodies: std::cell::RefCell<ratsnest::Bodies>,
+    /// The last places of a board that were asked about, by the revision, the place and how near to it, in nanometres.
+    picked: std::cell::RefCell<std::collections::VecDeque<((u64, [i64; 3]), Vec<u32>)>>,
     sheet_nets: std::sync::Arc<sheet_nets::SheetNets>,
     /// Which view this is: each numbers its items by itself.
     view: std::sync::Arc<()>,
@@ -1210,7 +1247,7 @@ impl Doc {
                 Ok(patched) => {
                     let mut scene = patched.scene;
                     self.owners = patched.owners;
-                    self.spare = patched.spare;
+                    self.spare = patched.spare.into();
                     if patched.classes {
                         let classes = self.classes();
                         scene.classes = self.owners.iter().map(|&i| classes[i as usize]).collect();
@@ -1285,9 +1322,12 @@ impl Doc {
             scene.net_labels = if scene.items().len() < paint::FEW {
                 self.drawn_net_labels(&scene)
             } else {
-                // The first click after an edit has the places of all shapes at hand.
+                // The first click after an edit has the places of all shapes at hand, here and in the engine, which
+                // sorts its items when it is first asked where they are. Nothing else asks it meanwhile.
+                let h = self.h;
                 std::thread::scope(|scope| {
                     scope.spawn(|| _ = scene.places());
+                    scope.spawn(move || _ = read(1024, |p, n, r| unsafe { api().kb_hit_test(h, 0, 0, 0, std::ptr::null(), 0, p, n, r) }));
                     self.drawn_net_labels(&scene)
                 })
             };
@@ -1501,6 +1541,21 @@ impl Doc {
     }
     fn hits(&self, [x, y]: XY, t: f64) -> R<Vec<u32>> {
         let (x, y, t) = (units(x)?, units(y)?, units(t)?);
+        // One click asks about the same place several times. A sheet can look otherwise on each of its copies.
+        let asked = (self.rev, [x, y, t]);
+        let board = self.kind == KB_DOC_BOARD;
+        if board && let Some(known) = self.picked.borrow().iter().find(|p| p.0 == asked) {
+            return Ok(known.1.clone());
+        }
+        let found = self.hits_asked([x, y], t)?;
+        if board {
+            let mut picked = self.picked.borrow_mut();
+            picked.truncate(3);
+            picked.push_front((asked, found.clone()));
+        }
+        Ok(found)
+    }
+    fn hits_asked(&self, [x, y]: [i64; 2], t: i64) -> R<Vec<u32>> {
         let _turn = self.shown_scene();
         // Over the pours of a large board a hit test takes milliseconds, and one with too little room is made twice.
         let mut found = read(1024, |p, n, r| unsafe {
@@ -1525,6 +1580,15 @@ impl Doc {
         found.extend(self.pictures_at([mm(x), mm(y)], mm(t)));
         Ok(found)
     }
+}
+
+/// What `Session::changes` gives, for a thread that lets the person go first.
+pub(super) fn changes_of(h: u64, since: u64, limit: u32) -> R<Value> {
+    let raw = {
+        let _turn = agents::background();
+        read(1 << 16, |p, n, r| unsafe { api().kb_changes(h, since, limit, p, n, r) })?
+    };
+    serde_json::from_slice(&raw).map_err(|e| e.to_string())
 }
 
 /// Reads a document's present state on another thread. Rebuilding the scene of a large board takes
@@ -2440,6 +2504,36 @@ impl Session for Doc {
         doc.sheet_nets = self.sheet_nets.clone();
         Reader { base: self.rev, unsaved: false, changes: vec![], doc }
     }
+    fn twin(&self) -> Box<dyn Session + Send> {
+        // All that a move asks for, besides what it reads from the engine. Only this view closes the document.
+        let mut doc = self.reader().doc;
+        doc.kind = self.kind;
+        doc.file = self.file.clone();
+        doc.redo_count = self.redo_count;
+        doc.items = self.items.clone();
+        doc.ids = self.ids.clone();
+        doc.index = self.index.clone();
+        doc.strings = self.strings.clone();
+        doc.groups = self.groups.clone();
+        doc.layers = self.layers.clone();
+        doc.dimensions = self.dimensions.clone();
+        doc.free_wires = self.free_wires;
+        doc.stacks = self.stacks.beside();
+        Box::new(doc)
+    }
+    fn read_since(&mut self, base: u64) -> R<Reader> {
+        let _turn = agents::person();
+        let changes = self.since(base)?;
+        let unsaved = self.unsaved_known()?;
+        Ok(Reader { base, changes, unsaved, doc: std::mem::take(self) })
+    }
+    fn no_stacks(&self) -> bool {
+        self.stacks.none()
+    }
+    fn movable(&self, ids: &[u64]) -> bool {
+        let free = |id: &u64| self.index.get(id).is_some_and(|&i| self.items[i].flags & KB_FLAG_LOCKED == 0) && self.inherited_lock(*id).is_none();
+        self.kind == KB_DOC_BOARD && ids.iter().all(free)
+    }
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
         let Reader { base, unsaved, changes, mut doc } = reader;
         // Item numbers are handed out here too, so a read is only good if nothing was read since.
@@ -2453,34 +2547,42 @@ impl Session for Doc {
             return None;
         }
         self.placed.set(doc.placed.get());
-        self.remote_keys = std::mem::take(&mut doc.remote_keys);
+        std::mem::swap(&mut self.remote_keys, &mut doc.remote_keys);
         self.locked.clear();
         self.version.set(None);
         self.refs = None;
         self.rev = doc.rev;
         self.redo_count = doc.redo_count;
         self.kind = doc.kind;
-        self.groups = std::mem::take(&mut doc.groups);
-        self.items = std::mem::take(&mut doc.items);
+        std::mem::swap(&mut self.groups, &mut doc.groups);
+        std::mem::swap(&mut self.items, &mut doc.items);
         self.cutters = Default::default();
-        self.ids = std::mem::take(&mut doc.ids);
-        self.index = std::mem::take(&mut doc.index);
-        self.stable = std::mem::take(&mut doc.stable);
-        self.pieces = std::mem::take(&mut doc.pieces);
-        self.strings = std::mem::take(&mut doc.strings);
-        self.layers = std::mem::take(&mut doc.layers);
-        self.scene = doc.scene.take();
-        self.keep = doc.keep.take();
-        self.known_dirty = std::mem::take(&mut doc.known_dirty);
-        self.zone_lines = std::mem::take(&mut doc.zone_lines);
-        self.owners = std::mem::take(&mut doc.owners);
-        self.text_boxes = std::mem::take(&mut doc.text_boxes);
-        self.dimensions = std::mem::take(&mut doc.dimensions);
-        self.pictures = std::mem::take(&mut doc.pictures);
-        self.drills = std::mem::take(&mut doc.drills);
-        self.fonts = std::mem::take(&mut doc.fonts);
-        self.looks = std::mem::take(&mut doc.looks);
-        self.sheet_nets = std::mem::take(&mut doc.sheet_nets);
+        std::mem::swap(&mut self.ids, &mut doc.ids);
+        std::mem::swap(&mut self.index, &mut doc.index);
+        std::mem::swap(&mut self.stable, &mut doc.stable);
+        std::mem::swap(&mut self.pieces, &mut doc.pieces);
+        std::mem::swap(&mut self.strings, &mut doc.strings);
+        std::mem::swap(&mut self.layers, &mut doc.layers);
+        std::mem::swap(&mut self.scene, &mut doc.scene);
+        std::mem::swap(&mut self.keep, &mut doc.keep);
+        std::mem::swap(&mut self.known_dirty, &mut doc.known_dirty);
+        std::mem::swap(&mut self.zone_lines, &mut doc.zone_lines);
+        std::mem::swap(&mut self.owners, &mut doc.owners);
+        std::mem::swap(&mut self.text_boxes, &mut doc.text_boxes);
+        std::mem::swap(&mut self.dimensions, &mut doc.dimensions);
+        std::mem::swap(&mut self.pictures, &mut doc.pictures);
+        std::mem::swap(&mut self.drills, &mut doc.drills);
+        std::mem::swap(&mut self.fonts, &mut doc.fonts);
+        std::mem::swap(&mut self.looks, &mut doc.looks);
+        std::mem::swap(&mut self.sheet_nets, &mut doc.sheet_nets);
+        self.repour.append(&mut doc.repour);
+        if !doc.airwires.is_empty() {
+            std::mem::swap(&mut self.airwires, &mut doc.airwires);
+        }
+        // To let go of hundreds of thousands of shapes takes longer than a frame has.
+        if self.items.len() >= crate::canvas::LARGE || self.owners.len() >= crate::canvas::LARGE {
+            _ = std::thread::Builder::new().name("old scene".into()).spawn(move || drop(doc));
+        }
         Some((changes, unsaved))
     }
     fn take_over(&mut self) -> R<String> {

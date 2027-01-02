@@ -131,6 +131,11 @@ pub(super) struct Transform {
 }
 
 impl Transform {
+    /// The same view of what lies further on by this.
+    pub fn moved(self, [x, y]: XY) -> Self {
+        let sx = if self.flipped { -self.scale } else { self.scale };
+        Self { offset: [self.offset[0] + x * sx, self.offset[1] + y * self.scale], ..self }
+    }
     pub fn project(self, [x, y]: XY) -> XY {
         let sx = if self.flipped { -self.scale } else { self.scale };
         [

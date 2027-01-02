@@ -565,19 +565,23 @@ impl super::super::Document {
         })
     }
     pub fn stitchings(&mut self) -> Result<Vec<Placed>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.stitchings()
     }
     /// How an area that is not on the board yet would be with these properties.
     pub fn drafted(&mut self, area: &Area, changes: &[(String, String)]) -> Result<(Area, Properties), String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.drafted(area, changes)
     }
     pub fn generators(&mut self) -> Result<Vec<Generator>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.generators()
     }
     pub fn stitched_by(&mut self, id: u64) -> Result<Option<u64>, String> {
+        self.settle();
         let _turn = agents::person();
         self.engine.stitched_by(id)
     }

@@ -75,6 +75,10 @@ impl Places {
     pub fn of(&self, id: u64) -> impl Iterator<Item = usize> + use<'_> {
         self.entry(id).into_iter().flat_map(|e| self.of_entry(e))
     }
+    /// All items, by number.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.entries.iter().map(|e| e.id)
+    }
     /// The box around all shapes of this item.
     pub fn around(&self, id: u64) -> Option<Rect> {
         self.entry(id).map(|e| e.around)
