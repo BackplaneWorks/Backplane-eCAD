@@ -1449,6 +1449,9 @@ impl Doc {
                 self.known_layer(layer)?;
                 let mut n = plates::make(layer, *what, *ends, text, *height, *pen, *width, *cells)?;
                 crate::editors::text_style::follow(&mut n, &self.board_defaults());
+                let version = self.file_version()?;
+                footprint_format::holds(&n, "kicad_pcb", version)?;
+                footprint_format::lighten(&mut n, version);
                 batch.put.push(n);
             }
             Edit::Plate { what, ends, text, height, width, cells, .. } if self.kind == KB_DOC_SCHEMATIC => {

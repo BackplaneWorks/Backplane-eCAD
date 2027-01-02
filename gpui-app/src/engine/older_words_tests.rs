@@ -70,3 +70,23 @@ fn files_of_kicad_7_are_written_in_their_own_words() {
     let mut again = Document::open(&file).unwrap();
     assert!(!again.dirty() && again.take_notice().is_none());
 }
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn what_an_older_board_has_no_word_for_is_not_drawn() {
+    use crate::editors::tools::Plate;
+    let dir = tempfile::tempdir().unwrap();
+    for (version, table) in [(20240108, false), (20241229, true), (20260206, true)] {
+        let file = dir.path().join(format!("{version}.kicad_pcb"));
+        fs::write(&file, format!(r#"(kicad_pcb (version {version}) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 ""))"#)).unwrap();
+        let mut doc = Document::open(&file).unwrap();
+        let mut draw = |what| doc.apply(&Edit::Plate { layer: "F.SilkS".into(), what, ends: [[50., 50.], [70., 60.]], text: "a".into(), height: 1., pen: 0.15, width: 0.1, cells: [2, 2] });
+        assert_eq!((draw(Plate::Table).is_ok(), draw(Plate::Barcode).is_ok(), draw(Plate::TextBox).is_ok()), (table, version >= 20260206, true), "{version}");
+        if version < 20260206 {
+            assert!(draw(Plate::Barcode).unwrap_err().starts_with("A barcode cannot be on a board of an older format"));
+        }
+        let text = doc.text().unwrap();
+        let board = sexpr::parse(&text).unwrap();
+        assert_eq!(board.get("gr_text_box").unwrap().get("knockout").is_some(), version >= 20260206);
+    }
+}
