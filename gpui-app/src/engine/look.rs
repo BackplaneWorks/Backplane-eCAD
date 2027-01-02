@@ -727,7 +727,7 @@ impl Doc {
             return self.styled(p, id, layer, shape, body);
         }
         let up = if self.is_raised(self.items[p.item as usize]) { RAISED } else { 0. };
-        let ink = self.styled(p, id, layer, Shape::Strokes(vec![].into(), 0., 0., String::new()), body).first().map_or(layer, |s| s.1);
+        let ink = self.styled(p, id, layer, Shape::Strokes(vec![].into(), 0., 0., "".into()), body).first().map_or(layer, |s| s.1);
         vec![(crate::editors::tools::shifted(&shape, [0., -up]), ink)]
     }
 

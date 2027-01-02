@@ -54,9 +54,14 @@ person is told why. Picking and snapping see the snapshot through the overlay.
    - Done: `engine/delta.rs`. Each reading of a document keeps what changed since the last one, so that whoever follows
      asks neither the engine nor the thread that has it. The scene of a board, the texts of tracks, the groups, the
      constraints and the sub-grids go by it.
-   - Next: `carried` and `regions`, which the engine has to say; reading only what changed (`kb_scene_export` can give
-     it) and a scene in parts that the next one shares; then the ratsnest, the lookup of a board (`board_index.rs`), net
-     colours, the outline and the 3D view.
+   - Done: what is made from the items. `Followed` (`engine/recycle.rs`) finds the items again that a step left alone, and
+     the numbers of items, the pieces, the names of nets and the look for drill charts go by it. A `Delta` names the nets
+     it touched, and the ratsnest looks at no others. The names on copper are not kept at all: `canvas/labels.rs` makes
+     those in sight when they are drawn. Shapes, words and airwires are shared with the state before, not copied.
+   - Next: `carried` and `regions`, which the engine has to say; a scene in parts that the next one shares; then the
+     lookup of a board (`board_index.rs`), net colours, the outline and the 3D view.
+   - Reading only what changed (`kb_scene_export`) is worth little now: to copy all items, strings, primitives and points
+     of 100 000 items out of the engine takes about 2 ms of an edit.
 2. Snapshots, and reads moved to them, until no read needs `settle()`.
 3. The writer thread for all edits; the overlay taken from the tools' previews; `engine/deferred.rs` goes.
 4. Agents and undo through the same queue.
@@ -67,7 +72,7 @@ person is told why. Picking and snapping see the snapshot through the overlay.
   after each step everything that followed deltas equals the same thing built from nothing.
 - **Scaling.** Each operation at 1, 100 and all items, on generated documents of about 1k, 10k and 100k items of
   different make (many small parts, few large pours, dense text, deep sheets). The test fails on growth with the document
-  where the change stayed the same, not on a time of one machine. Real boards are a second check, not the target.
+  where the change stayed the same, not on a time of one machine. (`engine/scaling_tests.rs` measures it so far.) Real boards are a second check, not the target.
 - **Slow engine.** With an engine that takes a second for each step, every tool goes on working, in the right order, and
   refusals take back just what they should.
 - **Window's thread.** It never calls the engine. A debug build fails when it does.
@@ -76,8 +81,13 @@ person is told why. Picking and snapping see the snapshot through the overlay.
 
 To be kept true as the work goes on:
 
-- `Doc::refresh` copies all items and strings of the scene; `Scene::refresh_with` and `Scene::is_moved` compare all items.
-- The ratsnest of a board, `read_letterings`, and `Board` in `engine/board_index.rs`, which is made anew for each revision.
+- `Doc::refresh` copies all items and strings of the scene and walks over them a few times, without hashing and without
+  looking into any shape. An edit that adds or removes something also lists all shapes again (`Carry::merge`), and
+  `Scene::refresh_with` and `Scene::is_moved` compare all of them, by reference where nothing changed.
+- The ratsnest walks over all items to find those of the nets it looks at, and gives the whole list of airwires back.
+- `read_letterings`, and `Board` in `engine/board_index.rs`, which is made anew for each revision.
+- In the engine: an edit of the sections for layers, teardrops or nets, boards older than 20200922 and every edit of a
+  schematic make the whole scene anew, and most edits other than of tracks the routing board.
 - `net_numbers.rs::number_nets` writes and parses the whole board for each edit that names a net, on boards of KiCad 9
   and older.
 - A board that has constraints is written and parsed after every edit; one without is not.

@@ -1,6 +1,8 @@
 //! GPUI drawing surface. Input belongs to the embedding pane so that menus,
 //! keyboard focus and tools can share one editor state.
 mod anchors;
+mod labels;
+pub(crate) use labels::NetName;
 mod paint;
 pub(crate) mod pictures;
 mod places;
@@ -184,33 +186,6 @@ pub(crate) const PAD_HOLE: u32 = 0x0a0e15ff;
 /// single-layer SMD pad colors.
 pub(crate) const TH_PAD_COLOR: u32 = 0xecb028fe;
 
-/// Kind of copper item carrying a zoom-adaptive KiCad net name overlay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NetLabelKind {
-    Pad,
-    Track,
-    Via,
-}
-
-/// Net name label drawn dynamically on pads, tracks, and vias when zoomed in enough to read.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NetLabel {
-    pub kind: NetLabelKind,
-    /// Board layer id for single-layer items, or `-1` for multi-layer through-hole pads/vias.
-    pub layer: i32,
-    /// Owner item id (footprint/track/via) for selection/highlight contrast.
-    pub item_id: u64,
-    /// World center in mm.
-    pub pos: XY,
-    /// Pad: `[width, height]` mm; Track: `[length, width]` mm; Via: `[outer_diameter, drill]` mm.
-    pub size: XY,
-    /// Rotation angle in degrees (counter-clockwise, KiCad convention).
-    pub angle: f64,
-    /// Net name text (interned across items sharing a net).
-    pub text: Arc<str>,
-    /// Precomputed Newstroke width (`text_width(&text).max(0.75)`) so per-frame painting never rescans text.
-    pub text_w: f64,
-}
 /// Signed-zero width sentinel on `Shape::Polygon` marking a filled ink polygon (outline-font
 /// glyphs and knockout text plates). `-0.0 == 0.0` keeps every geometric/measurement consumer
 /// treating it as a normal zero-width filled polygon, while `is_ink_fill` lets Light mode and
@@ -259,7 +234,7 @@ pub mod class {
 
 /// World units are mm. Angles are in degrees, positive counter-clockwise
 /// (KiCad rotation). A zero stroke on a closed contour requests solid fill.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Shape {
     Line(XY, XY, f64),
     Circle(XY, f64, f64),
@@ -268,9 +243,25 @@ pub enum Shape {
     Text(XY, String, f64, f64),
     /// Letters as lines for a round pen of this width, their height, and the words. Scenes share the
     /// lines, as an edit leaves most texts alone.
-    Strokes(Arc<[Vec<XY>]>, f64, f64, String),
+    Strokes(Arc<[Vec<XY>]>, f64, f64, Arc<str>),
     Rect(XY, XY, f64, f64),
     Arc(XY, f64, f64, f64, f64),
+}
+
+impl PartialEq for Shape {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Shape::Line(a, b, w), Shape::Line(c, d, v)) => (a, b, w) == (c, d, v),
+            (Shape::Circle(a, r, w), Shape::Circle(b, q, v)) => (a, r, w) == (b, q, v),
+            // What an edit leaves alone is the same list, which need not be read.
+            (Shape::Polygon(a, w), Shape::Polygon(b, v)) => w == v && (Arc::ptr_eq(a, b) || a == b),
+            (Shape::Text(a, s, h, d), Shape::Text(b, t, g, e)) => (a, s, h, d) == (b, t, g, e),
+            (Shape::Strokes(a, w, h, s), Shape::Strokes(b, v, g, t)) => (w, h) == (v, g) && (Arc::ptr_eq(a, b) || a == b && s == t),
+            (Shape::Rect(a, b, d, w), Shape::Rect(c, e, f, v)) => (a, b, d, w) == (c, e, f, v),
+            (Shape::Arc(a, r, d, e, w), Shape::Arc(b, q, f, g, v)) => (a, r, d, e, w) == (b, q, f, g, v),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -325,6 +316,14 @@ impl GpuCarryTransform {
     }
 }
 impl Shape {
+    /// What it says, if it is a text.
+    pub fn words(&self) -> Option<&str> {
+        match self {
+            Shape::Text(_, words, ..) => Some(words),
+            Shape::Strokes(.., words) => Some(words),
+            _ => None,
+        }
+    }
     pub fn is_text(&self) -> bool {
         matches!(self, Shape::Text(..) | Shape::Strokes(..))
     }
@@ -493,8 +492,8 @@ pub struct Scene {
     pub(crate) shift: XY,
     /// How far all of it was moved since `revisions` began, which are still good for it elsewhere.
     travel: XY,
-    /// The net labels there are, and those that they were before they only moved.
-    labels_moved: Option<[Arc<[NetLabel]>; 2]>,
+    /// Names the net labels for as long as they only move.
+    labels: u64,
     /// The hidden pins and fields of a sheet and the marks of its pins with alternates, while they are to be shown.
     pub unseen: Arc<[Item]>,
     /// What someone is asked to look at. Everything else is dimmed.
@@ -508,8 +507,8 @@ pub struct Scene {
     pub th_pad_color: Option<u32>,
     /// Optional `(dot_rgba, line_rgba)` override for the canvas grid.
     pub grid_colors: Option<(u32, u32)>,
-    /// Zoom-adaptive KiCad net name labels for pads, tracks, and vias on a PCB.
-    pub(crate) net_labels: Arc<[NetLabel]>,
+    /// The name of each net of a board and how wide it is, by `net_key`. Which labels there are is for `labels_in` to say.
+    pub(crate) net_names: Arc<IdMap<u64, NetName>>,
     /// High-contrast inactive-layer display mode.
     pub high_contrast: HighContrastMode,
     /// Active layer ID for high-contrast dimming/hiding.
@@ -678,6 +677,7 @@ impl Scene {
             boxes,
             bounds,
             state: state(),
+            labels: state(),
             ..Self::default()
         }
     }
@@ -726,6 +726,7 @@ impl Scene {
             classes: self.classes.clone(),
             nets: self.nets.clone(),
             state: state(),
+            labels: state(),
             base: self.state,
             dirty,
             ..Self::default()
@@ -827,15 +828,6 @@ impl Scene {
             ..c
         }))
     }
-    /// Whether the net label is out of sight, whatever is selected.
-    fn hides_label(&self, label: &NetLabel) -> bool {
-        let class = match label.kind {
-            NetLabelKind::Pad => class::PADS,
-            NetLabelKind::Track => class::TRACKS,
-            NetLabelKind::Via => class::VIAS,
-        };
-        self.veiled & class != 0 || label.layer >= 0 && self.hidden.contains(&label.layer)
-    }
     /// Merge the confirmed display list for this same document, preserving
     /// camera-independent state. Do not pass a router's speculative world.
     /// Matching full slices guards against stale or incomplete dirty bounds.
@@ -879,18 +871,12 @@ impl Scene {
             return false;
         }
         self.brought = part.map(|(ids, by)| Arc::new(Brought { was: revisions, now: now.clone(), ids, by }));
-        let labels = self.net_labels.clone();
+        let labels = self.labels;
         self.refresh_with(next, Some((now, moved.is_some())));
         let Some(by) = moved else { return false };
-        let origin = self.labels_moved.take().filter(|m| Arc::ptr_eq(&m[0], &labels)).map_or(labels, |[_, origin]| origin);
-        self.labels_moved = Some([self.net_labels.clone(), origin]);
+        self.labels = labels;
         self.travel = [self.travel[0] + by[0], self.travel[1] + by[1]];
         true
-    }
-    /// Names the net labels for as long as they only move.
-    fn labels_key(&self) -> usize {
-        let labels = self.labels_moved.as_ref().filter(|m| Arc::ptr_eq(&m[0], &self.net_labels)).map_or(&self.net_labels, |m| &m[1]);
-        labels.as_ptr() as usize
     }
     /// Whether all shapes of `ids` are what they are in `old`, only further on by this, and in the same order.
     fn has_moved(&self, old: &Scene, ids: &IdSet, by: XY) -> bool {
@@ -911,7 +897,7 @@ impl Scene {
     }
     /// Whether this is what `old` is, only further on by this; if so, whether something that `old` hides stayed.
     fn is_moved(&self, old: &Scene, by: XY) -> Option<bool> {
-        if (self.items.len(), self.pictures.len(), self.net_labels.len(), self.cell_boxes.len()) != (old.items.len(), old.pictures.len(), old.net_labels.len(), old.cell_boxes.len())
+        if (self.items.len(), self.pictures.len(), self.cell_boxes.len()) != (old.items.len(), old.pictures.len(), old.cell_boxes.len())
             || self.classes != old.classes
             || self.nets != old.nets
             || !self.pictures.is_empty()
@@ -925,10 +911,6 @@ impl Scene {
             }
             hidden
         };
-        let labels = self.net_labels.iter().zip(old.net_labels.iter()).all(|(a, b)| {
-            (a.kind, a.layer, a.item_id, &a.text) == (b.kind, b.layer, b.item_id, &b.text) && near(a.size, b.size) && (a.angle - b.angle).abs() < 1e-6
-                && (is_past(a.pos, b.pos, by) || near(a.pos, b.pos) && stays(old.hides_label(b)))
-        });
         let same = |at: usize, end: usize| {
             self.items[at..end].iter().zip(&old.items[at..end]).enumerate().all(|(i, (a, b))| {
                 (a.id, a.layer, a.color) == (b.id, b.layer, b.color)
@@ -937,10 +919,10 @@ impl Scene {
         };
         let count = self.items.len();
         if count < LARGE {
-            return (labels && same(0, count)).then(|| left.into_inner());
+            return same(0, count).then(|| left.into_inner());
         }
         let share = count.div_ceil(std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8));
-        let all = labels && std::thread::scope(|scope| {
+        let all = std::thread::scope(|scope| {
             let parts: Vec<_> = (0..count).step_by(share).map(|at| { let same = &same; scope.spawn(move || same(at, (at + share).min(count))) }).collect();
             parts.into_iter().all(|part| part.join().unwrap_or(false))
         });
@@ -960,7 +942,8 @@ impl Scene {
             !Arc::ptr_eq(&classes, &next.classes) && classes.get(old) != next.classes.get(now)
         };
         self.nets = next.nets.clone();
-        self.net_labels = next.net_labels.clone();
+        self.net_names = next.net_names.clone();
+        self.labels = next.labels;
         self.pieces = next.pieces.clone();
         self.cell_boxes = next.cell_boxes.clone();
         self.tethers = next.tethers.clone();
@@ -1075,6 +1058,7 @@ impl Scene {
             return;
         }
         self.state = 0;
+        self.labels = state();
         self.places = Default::default();
         let mut edits: IdMap<u64, VecDeque<usize>> = removed_ids
             .iter()

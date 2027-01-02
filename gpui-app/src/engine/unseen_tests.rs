@@ -43,10 +43,7 @@ fn hidden_things_of_real_sheets_are_drawn() {
         let start = std::time::Instant::now();
         let (pins, fields) = (doc.unseen(true, true, false).unwrap(), doc.unseen(false, true, true).unwrap());
         let took = start.elapsed();
-        let mut said: Vec<String> = pins.iter().chain(&fields).filter_map(|i| match &i.shape {
-            Shape::Text(_, s, ..) | Shape::Strokes(_, _, _, s) => Some(s.clone()),
-            _ => None,
-        }).collect();
+        let mut said: Vec<String> = pins.iter().chain(&fields).filter_map(|i| i.shape.words().map(str::to_owned)).collect();
         said.dedup();
         said.truncate(12);
         let scene = doc.scene().unwrap();

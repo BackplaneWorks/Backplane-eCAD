@@ -87,10 +87,7 @@ fn a_sheet_gets_the_references_that_were_chosen() {
         let numbers = Some(crate::editors::tools::Numbers { taken: was.clone(), copies: copies.clone(), ..Default::default() });
         let paste = Edit::Paste { text, from: [0.; 2], to: [500., 0.], numbers };
         // What hangs on the pointer says the same.
-        let said: BTreeSet<String> = doc.ghost(std::slice::from_ref(&paste)).unwrap().iter().filter_map(|i| match &i.shape {
-            Shape::Text(_, s, ..) | Shape::Strokes(_, _, _, s) => Some(s.clone()),
-            _ => None,
-        }).collect();
+        let said: BTreeSet<String> = doc.ghost(std::slice::from_ref(&paste)).unwrap().iter().filter_map(|i| i.shape.words().map(str::to_owned)).collect();
         let made = doc.apply(&paste).unwrap();
         let now = read(&mut doc, &made);
         assert_eq!(now.len(), was.len());

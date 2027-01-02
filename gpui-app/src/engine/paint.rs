@@ -305,7 +305,7 @@ mod tests {
             assert!(a.nets == b.nets && a.classes == b.classes && a.pieces == b.pieces);
         };
         compare(&mut doc);
-        let ids: Vec<u64> = doc.index.keys().copied().filter(|&id| doc.uuid_of(id)).collect();
+        let ids: Vec<u64> = doc.index.iter().map(|(id, _)| id).filter(|&id| doc.uuid_of(id)).collect();
         doc.apply("", &Edit::Move { ids, delta: [3., -2.] }).unwrap();
         compare(&mut doc);
     }

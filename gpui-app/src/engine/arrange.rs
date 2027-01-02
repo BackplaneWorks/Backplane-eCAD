@@ -305,7 +305,7 @@ impl Doc {
         // What is at both ends of each open connection on these nets, and how long it is.
         let mut lines: Vec<([Vec<u32>; 2], f64)> = vec![];
         for open in self.unrouted()?.into_iter().filter(|o| nets.contains(&o.net)) {
-            for [a, b] in open.lines {
+            for [a, b] in open.lines.iter().copied() {
                 let mut ends = [vec![], vec![]];
                 for (end, p) in ends.iter_mut().zip([a, b]) {
                     for i in self.hits(p, 0.0005)? {
@@ -345,7 +345,7 @@ impl Doc {
                 }
                 Ok(found)
             };
-            for [a, b] in &open.lines {
+            for [a, b] in open.lines.iter() {
                 let (a, b) = (parts(*a)?, parts(*b)?);
                 for (here, there) in [(&a, &b), (&b, &a)] {
                     if here.iter().any(|h| h.0) {

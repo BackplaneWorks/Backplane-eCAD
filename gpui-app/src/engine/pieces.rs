@@ -29,6 +29,8 @@ pub fn is_pad(id: u64) -> bool {
 
 /// In the number of a table cell beside `FIRST`.
 const CELL: u64 = 1 << 48;
+/// The part of a piece's number that counts them.
+const COUNT: u64 = CELL - 1;
 pub fn is_table_cell(id: u64) -> bool {
     is_piece(id) && id & (FIELD | PAD | CELL) == CELL
 }
@@ -77,7 +79,7 @@ pub(super) struct Pieces {
     /// Those handed out so far, 0 for what only looks like a text. One that is gone comes back with its
     /// number when that is undone.
     numbers: HashMap<Name, u64>,
-    places: HashMap<u64, usize>,
+    places: by_id::ById,
     /// The number of each item, 0 for what is none.
     pub of: Vec<u64>,
     /// Table cell pieces indexed by piece ID.
@@ -87,6 +89,13 @@ pub(super) struct Pieces {
     /// Top-level empty-name text item IDs already confirmed not to be tables, so `read_pieces`
     /// never calls `self.source()` for plain texts on subsequent edits.
     non_tables: HashSet<u64>,
+}
+
+impl Pieces {
+    /// The item that is this piece.
+    fn place(&self, id: u64) -> Option<usize> {
+        self.places.get(&(id & COUNT)).copied().filter(|&i| self.of[i] == id)
+    }
 }
 
 enum Texts {
@@ -121,16 +130,26 @@ impl Doc {
         let owner = crate::editors::sexpr::parse(&source).unwrap_or_else(|_| atom(""));
         Texts::These(owner.items().iter().filter(|n| is_text(n)).filter_map(|n| uuid_words(&identity(n)?.arg(0))).collect())
     }
-    pub(super) fn read_pieces(&mut self) {
+    /// Find the pieces. Those of an item that is as it was are taken over.
+    pub(super) fn read_pieces(&mut self, followed: Option<&recycle::Followed>) {
         let mut pieces = std::mem::take(&mut self.pieces);
         pieces.places.clear();
-        pieces.of.clear();
+        let known = std::mem::take(&mut pieces.of);
         pieces.of.resize(self.items.len(), 0);
+        let was = |i: usize| followed.and_then(|f| f.was(i));
+        for (i, old) in (0..self.items.len()).filter_map(|i| Some((i, was(i)?))) {
+            let id = known.get(old).copied().unwrap_or(0);
+            pieces.of[i] = id;
+            if id != 0 {
+                pieces.places.insert(id & COUNT, i);
+            }
+        }
+        // (the cells of a table say where it is)
         pieces.cells.clear();
         pieces.table_cells.clear();
         let mut seen: HashMap<Name, u32> = HashMap::new();
         let mut texts: HashMap<u32, Texts> = HashMap::new();
-        for (i, t) in self.items.iter().enumerate().filter(|(_, t)| self.may_stand_alone(t)) {
+        for (i, t) in self.items.iter().enumerate().filter(|(i, t)| was(*i).is_none() && self.may_stand_alone(t)) {
             let field = self.kind == KB_DOC_SCHEMATIC && t.kind == KB_ITEM_FIELD;
             // One of a schematic has no UUID and goes by its name.
             let uuid = if field { sheet_fields::key_of(self.text_at(t.name_off, t.name_len).unwrap_or_default()) } else { (t.uuid_hi, t.uuid_lo) };
@@ -149,7 +168,7 @@ impl Doc {
             if id == 0 {
                 continue;
             }
-            pieces.places.insert(id, i);
+            pieces.places.insert(id & COUNT, i);
             pieces.of[i] = id;
         }
         // Synthesize selectable piece IDs for every `(table_cell ...)` of top-level tables
@@ -408,11 +427,11 @@ impl Doc {
         out.into()
     }
     pub(super) fn piece_at(&self, id: u64) -> R<usize> {
-        self.pieces.places.get(&id).copied().ok_or_else(|| format!("Unknown item {id}"))
+        self.pieces.place(id).ok_or_else(|| format!("Unknown item {id}"))
     }
     /// The piece with this UUID, if there is one and only one. Pads are pointed out by `find_child`.
     pub(super) fn piece_named(&self, uuid: (u64, u64)) -> Option<u64> {
-        let mut all = self.pieces.places.iter().filter(|(id, _)| !is_pad(**id)).filter(|(_, i)| (self.items[**i].uuid_hi, self.items[**i].uuid_lo) == uuid);
+        let mut all = self.pieces.of.iter().zip(&self.items).filter(|(id, t)| **id != 0 && !is_pad(**id) && (t.uuid_hi, t.uuid_lo) == uuid);
         if let Some((id, _)) = all.next().filter(|_| all.next().is_none()) {
             return Some(*id);
         }
@@ -965,7 +984,7 @@ impl Doc {
     /// near and wait their turn before what they belong to. One that is not drawn is not there. Fields that are only
     /// near are taken out and given back, as they count when nothing else does.
     pub(super) fn pins_first(&self, at: XY, found: &mut Vec<u64>) -> R<Vec<u64>> {
-        let pin = |id: &u64| self.pieces.places.get(id).copied();
+        let pin = |id: &u64| self.pieces.place(*id);
         if !found.iter().any(is_piece_ref) {
             return Ok(vec![]);
         }

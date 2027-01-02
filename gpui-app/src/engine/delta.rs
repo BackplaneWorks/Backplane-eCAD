@@ -20,6 +20,9 @@ pub(crate) struct Delta {
     /// Those of `added` and `changed` that no scene shows, such as constraints, with the word that their text begins
     /// with. Sections of the file are not among them.
     pub undrawn: Vec<(Uuid, String)>,
+    /// The nets, by `net_key`, that any of these is on or was on. Nothing when only the engine was asked, or when a
+    /// section of the file changed, which may say anything about nets.
+    pub nets: Option<Vec<u64>>,
 }
 
 /// A section of the file has an id of version 8, which the engine gives it. It may say how anything is drawn.
@@ -143,12 +146,18 @@ impl Deltas {
             return self.steps.back().cloned();
         }
         let (mut net, mut heads) = (Net::default(), HashMap::new());
+        let mut nets = Some(std::collections::BTreeSet::<u64>::new());
         for d in self.steps.iter().skip(first) {
             net.follow(d);
             heads.extend(d.undrawn.iter().cloned());
+            nets = nets.zip(d.nets.as_ref()).map(|(mut all, more)| {
+                all.extend(more.iter().copied());
+                all
+            });
         }
         let mut all = net.delta(from, to);
         all.undrawn = all.there().filter_map(|id| Some((id, heads.remove(&id)?))).collect();
+        all.nets = nets.map(|nets| nets.into_iter().collect());
         Some(Arc::new(all))
     }
 }

@@ -426,14 +426,14 @@ mod tests {
     #[test]
     #[ignore = "KICAD_TEST_FILE"]
     fn places_as_shown() {
-        use crate::{canvas::Shape, engine::Document};
+        use crate::engine::Document;
         let tree = HierarchyTree::from_root(std::env::var_os("KICAD_TEST_FILE").unwrap().as_ref()).unwrap();
         for n in &tree.nodes {
             let mut doc = Document::open(&n.file).unwrap();
             doc.show_copy("P", &tree.kicad_instance_path(n)).unwrap();
             doc.show_place(place(&tree, &n.instance_path).unwrap()).unwrap();
             for item in doc.scene().unwrap().items() {
-                if let Shape::Strokes(_, _, _, t) | Shape::Text(_, t, ..) = &item.shape {
+                if let Some(t) = item.shape.words() {
                     println!("SAYS {}|{t}", tree.name_path(&n.instance_path));
                 }
             }
@@ -559,10 +559,7 @@ fn cross_sheet_live_fields() {
     root.refresh().unwrap();
     let check = |root: &mut Sheet, parked: &mut HashMap<PathBuf, Sheet>, expected: &str| {
         follow_fields(&tree, "issue24044", root, parked).unwrap();
-        assert!(root.doc.scene().unwrap().items().iter().any(|item| match &item.shape {
-            Shape::Strokes(_, _, _, t) | Shape::Text(_, t, ..) => t == expected,
-            _ => false,
-        }), "missing {expected}");
+        assert!(root.doc.scene().unwrap().items().iter().any(|item| item.shape.words() == Some(expected)), "missing {expected}");
         assert!(root.doc.text().unwrap().contains(text));
     };
     check(&mut root, &mut parked, "Other=R");

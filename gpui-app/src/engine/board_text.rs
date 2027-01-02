@@ -501,10 +501,10 @@ impl Doc {
             (origin, s, c, local)
         });
         let letters = |lines: Vec<Vec<XY>>, cut| if outlined {
-            let over = (!bars.is_empty()).then(|| (Shape::Strokes(bars.clone().into(), pen, mm(p.y1), String::new()), cut));
+            let over = (!bars.is_empty()).then(|| (Shape::Strokes(bars.clone().into(), pen, mm(p.y1), "".into()), cut));
             lines.into_iter().map(|l| (Shape::Polygon(l.into(), crate::canvas::INK_FILL), cut)).chain(over).collect()
         } else {
-            vec![(Shape::Strokes(lines.into(), pen, mm(p.y1), text.to_owned()), cut)]
+            vec![(Shape::Strokes(lines.into(), pen, mm(p.y1), text.into()), cut)]
         };
         if p.flags & KB_FLAG_KNOCKOUT == 0 || lines.is_empty() {
             return Ok((letters(lines, false), level_box));

@@ -1,6 +1,7 @@
 //! What is still to be connected on a board, net by net, and where a route or a carried part is
 //! heading. Only nets whose copper changed are worked out again after an edit.
 use super::review::{Copper, join_with_ids, pieces};
+use crate::id_hash::IdSet;
 use super::*;
 use std::collections::HashSet;
 
@@ -16,8 +17,8 @@ pub struct RouteTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unrouted {
     pub net: String,
-    pub lines: Vec<[XY; 2]>,
-    pub meta: Vec<crate::canvas::AirwireMeta>,
+    pub lines: std::sync::Arc<[[XY; 2]]>,
+    pub meta: std::sync::Arc<[crate::canvas::AirwireMeta]>,
 }
 /// A net of some carried items: the ends that move, and those that stay.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -43,7 +44,19 @@ fn boxes_by_run(shapes: impl Iterator<Item = (u64, [f64; 4])>) -> HashMap<u64, [
 }
 
 /// By net, a digest of its copper, the lines found for it, and per-endpoint copper/owner metadata.
-pub(super) type Known = HashMap<String, (u64, Vec<[XY; 2]>, Vec<crate::canvas::AirwireMeta>)>;
+type Known = HashMap<String, (u64, std::sync::Arc<[[XY; 2]]>, std::sync::Arc<[crate::canvas::AirwireMeta]>)>;
+/// What is still to be joined, as it was when somebody asked.
+#[derive(Default)]
+pub(super) struct Airwires {
+    /// The document and its revision.
+    of: Option<(u64, u64)>,
+    known: Known,
+}
+impl Airwires {
+    pub(super) fn made(&self) -> bool {
+        self.of.is_some()
+    }
+}
 
 /// The bodies of footprints that were under the pointer, with the drawing and the revision they are of.
 pub(super) type Bodies = (Option<(u64, u64)>, HashMap<u64, Body>);
@@ -121,15 +134,44 @@ impl Doc {
         Ok((names, of))
     }
 
+    /// The same for these nets alone, by `net_key`.
+    fn numbered_among(&self, nets: &IdSet) -> R<(Vec<&str>, Vec<u32>)> {
+        let (mut names, mut by_name, mut of) = (vec![], HashMap::new(), vec![KB_NONE; self.items.len()]);
+        let keys = self.keep.as_ref().map(|k| k.nets()).filter(|k| k.len() == self.items.len());
+        for (i, t) in self.items.iter().enumerate().filter(|(i, t)| t.net_len != 0 && keys.is_none_or(|k| nets.contains(&k[*i]))) {
+            let name = self.text_at(t.net_off, t.net_len)?;
+            if keys.is_some() || nets.contains(&crate::canvas::net_key(name)) {
+                of[i] = *by_name.entry(name).or_insert_with(|| {
+                    names.push(name);
+                    names.len() as u32 - 1
+                });
+            }
+        }
+        Ok((names, of))
+    }
+
     pub(super) fn unrouted(&mut self) -> R<Vec<Unrouted>> {
         let jumpers = self.jumpers()?;
         // A board has many more shapes than items and nets, so what goes for each shape is looked up by number.
         let scene = self.scene.as_ref().filter(|scene| self.kind == KB_DOC_BOARD && self.owners.len() == scene.items().len());
-        let (names, net_of) = if scene.is_some() { self.numbered_nets()? } else { Default::default() };
+        // Only the nets that something changed on since are looked at again.
+        let stale: Option<IdSet> = match self.airwires.of {
+            Some(of) if of == (self.h, self.rev) => Some(IdSet::default()),
+            Some((h, rev)) if h == self.h && self.deltas.at() == Some(self.rev) => self.deltas.since(rev).and_then(|d| d.nets.as_ref().map(|n| n.iter().copied().collect())),
+            _ => None,
+        };
+        let stale = stale.filter(|_| scene.is_some());
+        let (names, net_of) = if scene.is_none() || stale.as_ref().is_some_and(|s| s.is_empty()) {
+            Default::default()
+        } else if let Some(stale) = &stale {
+            self.numbered_among(stale)?
+        } else {
+            self.numbered_nets()?
+        };
         let copper_layers: HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
         // By net, the places of its copper shapes, each with the number of its pad.
         let mut work: Vec<(usize, Vec<(u32, u64)>)> = (0..names.len()).map(|net| (net, vec![])).collect();
-        if let Some(scene) = scene {
+        if let Some(scene) = scene.filter(|_| !names.is_empty()) {
             let (pieces, owners) = (&scene.pieces, &self.owners);
             let found = |range: std::ops::Range<usize>, put: &mut dyn FnMut(u32, u32, u64)| {
                 let mut pads = pieces[pieces.partition_point(|p| (p.0 as usize) < range.start)..].iter().filter(|p| super::is_pad(p.1)).peekable();
@@ -183,7 +225,7 @@ impl Doc {
             let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8).min(work.len().div_ceil(16)).min(count.div_ceil(2048));
             let work = std::sync::Mutex::new(work);
             let found = std::sync::Mutex::new(vec![]);
-            let (items, owners, airwires, jumpers, names) = (&self.items, &self.owners, &self.airwires, &jumpers, &names);
+            let (items, owners, airwires, jumpers, names) = (&self.items, &self.owners, &self.airwires.known, &jumpers, &names);
             let run = || loop {
                 let Some((net, places)) = work.lock().unwrap().pop() else { break };
                 let shapes = || places.iter().map(|&(i, pad)| {
@@ -208,7 +250,7 @@ impl Doc {
                 let raw_pieces = pieces(&copper);
                 // Most nets are in one piece, with nothing to join.
                 if raw_pieces.len() < 2 {
-                    found.lock().unwrap().push((net, (digest, vec![], vec![])));
+                    found.lock().unwrap().push((net, (digest, [].into(), [].into())));
                     continue;
                 }
                 // Keep per-island endpoint metadata separate so two disconnected islands at
@@ -242,7 +284,7 @@ impl Doc {
                     let (lb, ob, pb) = island_maps[ib].get(&b.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0, 0));
                     meta.push(crate::canvas::AirwireMeta { layers: [la, lb], owners: [oa, ob], pads: [pa, pb], net: net_hash });
                 }
-                found.lock().unwrap().push((net, (digest, lines, meta)));
+                found.lock().unwrap().push((net, (digest, lines.into(), meta.into())));
             };
             std::thread::scope(|s| {
                 (1..threads).for_each(|_| drop(s.spawn(run)));
@@ -250,13 +292,21 @@ impl Doc {
             });
             known.extend(found.into_inner().unwrap().into_iter().map(|(net, of)| (names[net].to_owned(), of)));
         }
+        if let Some(stale) = stale {
+            let mut all = std::mem::take(&mut self.airwires.known);
+            if !stale.is_empty() {
+                all.retain(|name, _| !stale.contains(&crate::canvas::net_key(name)));
+            }
+            all.extend(known);
+            known = all;
+        }
         let mut out: Vec<Unrouted> = known
             .iter()
             .filter(|(_, k)| !k.1.is_empty())
             .map(|(net, k)| Unrouted { net: net.clone(), lines: k.1.clone(), meta: k.2.clone() })
             .collect();
         out.sort_by(|a, b| a.net.cmp(&b.net));
-        self.airwires = known;
+        self.airwires = Airwires { of: Some((self.h, self.rev)), known };
         Ok(out)
     }
 

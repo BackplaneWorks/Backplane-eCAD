@@ -531,8 +531,8 @@ fn assemble<'a>(parts: impl IntoIterator<Item = &'a Batch>, workers: usize) -> B
 /// Cached GPU-resident net name labels so panning/slight zooming never rebuilds label geometry per frame.
 #[derive(Debug)]
 pub(super) struct LabelCache {
-    labels_ptr: usize,
-    labels_len: usize,
+    /// See `Scene::labels`.
+    labels: u64,
     /// How far the document had been moved when this was drawn or last shown.
     travel: XY,
     transform: Transform,
@@ -550,8 +550,7 @@ pub(super) struct LabelCache {
 
 impl LabelCache {
     fn matches(&self, scene: &Scene, t: Transform, [x, y, w, h]: Rect, light: bool) -> bool {
-        if self.labels_ptr != scene.labels_key()
-            || self.labels_len != scene.net_labels.len()
+        if self.labels != scene.labels
             || self.light != light
             || self.veiled != (scene.veiled & (super::class::PADS | super::class::TRACKS | super::class::VIAS))
             || self.high_contrast != scene.high_contrast
@@ -2022,7 +2021,6 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     }
     let last = view.stats.get();
     let frame = last.frames + 1;
-    let total_labels = scene.net_labels.len();
     let total_airwires = scene.airwires.len();
     let scale = t.scale;
     view.stats.set(super::FrameStats {
@@ -2045,7 +2043,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             if prof {
                 let dt_ms = latest.present_interval.map_or(0.0, |d| d.as_secs_f64() * 1000.0);
                 eprintln!(
-                    "canvas frame {frame} dt={dt_ms:.1}ms complete={} mesh={miss_reason} prev={using_prev} stream={streaming} unsent={unsent_chunks} scale={scale:.2} z={mesh_zoom:.3} | paint={:.2}ms (grid={:.2}ms/{grid_paths}p/{grid_verts}v ensure={:.2}ms mesh={:.2}ms/{mesh_chunks}c/{mesh_paths}p/{mesh_verts}v labels={:.2}ms/{total_labels}n/{label_verts}v over={:.2}ms/{total_airwires}aw/{over_paths}p/{over_verts}v submit={:.2}ms) present={:.2}ms",
+                    "canvas frame {frame} dt={dt_ms:.1}ms complete={} mesh={miss_reason} prev={using_prev} stream={streaming} unsent={unsent_chunks} scale={scale:.2} z={mesh_zoom:.3} | paint={:.2}ms (grid={:.2}ms/{grid_paths}p/{grid_verts}v ensure={:.2}ms mesh={:.2}ms/{mesh_chunks}c/{mesh_paths}p/{mesh_verts}v labels={:.2}ms/{label_verts}v over={:.2}ms/{total_airwires}aw/{over_paths}p/{over_verts}v submit={:.2}ms) present={:.2}ms",
                     latest.complete,
                     (submitted - start).as_secs_f64() * 1000.0,
                     (t_grid - start).as_secs_f64() * 1000.0,
@@ -2925,7 +2923,7 @@ fn paint_net_labels(
     frame: Rect,
     light: bool,
 ) -> usize {
-    if scene.net_labels.is_empty() || t.scale < 5.0 {
+    if scene.net_names.is_empty() || t.scale < LABELLED {
         view.labels.borrow_mut().take();
         return 0;
     }
@@ -2953,8 +2951,7 @@ fn paint_net_labels(
         );
         batch.flush();
         *slot = Some(LabelCache {
-            labels_ptr: scene.labels_key(),
-            labels_len: scene.net_labels.len(),
+            labels: scene.labels,
             travel: scene.travel,
             transform,
             size: [width, height],
@@ -2981,15 +2978,14 @@ fn paint_net_labels(
     cache.batch.vertices()
 }
 
+/// Pixels for a millimetre. Below it nothing on a typical board is wide enough to carry readable net text.
+const LABELLED: f64 = 5.0;
+
 /// Draw zoom-adaptive KiCad net name labels on pads, tracks, and vias in 2 color-batched passes
 /// (backdrops first, foreground second) so hundreds of labels collapse into ~2 GPU draw calls.
 fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect, light: bool) {
-    if scene.net_labels.is_empty() {
-        return;
-    }
     let s = t.scale;
-    // Below ~5 px/mm nothing on a typical board is wide enough to carry readable net text.
-    if s < 5.0 {
+    if s < LABELLED {
         return;
     }
     let (r, b) = (x + width, y + height);
@@ -3000,14 +2996,15 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
     // Collect visible labels first so backdrops draw in one contiguous pass and foregrounds in the next.
     let mut backdrops: Vec<(u32, XY, &str, f64, f64, f64)> = Vec::new();
     let mut foregrounds: Vec<(u32, XY, &str, f64, f64, f64)> = Vec::new();
-    for label in scene.net_labels.iter() {
-        if scene.hides_label(label) {
+    let (from, to) = (t.inverse([x, y]), t.inverse([r, b]));
+    for label in scene.labels_in([from[0].min(to[0]), from[1].min(to[1]), from[0].max(to[0]), from[1].max(to[1])]) {
+        if scene.hides_label(&label) {
             continue;
         }
         // Fast size + viewport cull before selection/highlight HashSet lookups.
-        let text_w = if label.text_w > 0.0 { label.text_w } else { super::text_width(&label.text).max(0.75) };
+        let (text, text_w) = (&*label.name.text, label.name.width);
         match label.kind {
-            super::NetLabelKind::Pad => {
+            super::labels::NetLabelKind::Pad => {
                 let w_px = label.size[0] * s;
                 let h_px = label.size[1] * s;
                 let max_dim = w_px.max(h_px);
@@ -3048,11 +3045,11 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                 let dark_ink = standing_out || light;
                 let col = if dark_ink { 0x10121600 | alpha } else { 0xffffff00 | alpha };
                 if !dark_ink && label.layer < 0 {
-                    backdrops.push((0x08090b00 | (alpha / 2), [p[0] + 0.75, p[1] + 0.75], &label.text, text_w, th, ang));
+                    backdrops.push((0x08090b00 | (alpha / 2), [p[0] + 0.75, p[1] + 0.75], text, text_w, th, ang));
                 }
-                foregrounds.push((col, p, &label.text, text_w, th, ang));
+                foregrounds.push((col, p, text, text_w, th, ang));
             }
-            super::NetLabelKind::Track => {
+            super::labels::NetLabelKind::Track => {
                 let w_px = label.size[1] * s;
                 let len_px = label.size[0] * s;
                 if w_px < 9.0 || len_px < 32.0 {
@@ -3092,7 +3089,7 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                 let step = (label_px * 2.2).max(180.0);
                 if len_px <= step * 1.35 {
                     if p[0] >= x - label_px && p[0] <= r + label_px && p[1] >= y - label_px && p[1] <= b + label_px {
-                        foregrounds.push((col, p, &label.text, text_w, th, ang));
+                        foregrounds.push((col, p, text, text_w, th, ang));
                     }
                 } else {
                     let (sa, ca) = (-ang).to_radians().sin_cos();
@@ -3103,12 +3100,12 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                         let d = start + (k as f64) * step;
                         let q = [p[0] + ca * d, p[1] + sa * d];
                         if q[0] >= x - label_px && q[0] <= r + label_px && q[1] >= y - label_px && q[1] <= b + label_px {
-                            foregrounds.push((col, q, &label.text, text_w, th, ang));
+                            foregrounds.push((col, q, text, text_w, th, ang));
                         }
                     }
                 }
             }
-            super::NetLabelKind::Via => {
+            super::labels::NetLabelKind::Via => {
                 let d_px = label.size[0] * s;
                 if d_px < 20.0 {
                     continue;
@@ -3123,9 +3120,9 @@ fn draw_net_labels(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width,
                 }
                 let col = if light { 0x101216e6 } else { 0xfffffff0 };
                 if !light {
-                    backdrops.push((0x08090b99, [p[0] + 0.75, p[1] + 0.75], &label.text, text_w, th, 0.0));
+                    backdrops.push((0x08090b99, [p[0] + 0.75, p[1] + 0.75], text, text_w, th, 0.0));
                 }
-                foregrounds.push((col, p, &label.text, text_w, th, 0.0));
+                foregrounds.push((col, p, text, text_w, th, 0.0));
             }
         }
     }
@@ -4627,10 +4624,10 @@ fn profile_board_pipeline() {
         t_prep.as_secs_f64() * 1000.0,
     );
     eprintln!(
-        "SCENE: items={} revisions={} net_labels={} worksheet={} | MESH(1x): chunks={chunks} (nonempty={non_empty_chunks}) raw_paths={raw_paths} draw_paths={draw_paths} verts={total_verts} max_path={max_path_verts}",
+        "SCENE: items={} revisions={} nets={} worksheet={} | MESH(1x): chunks={chunks} (nonempty={non_empty_chunks}) raw_paths={raw_paths} draw_paths={draw_paths} verts={total_verts} max_path={max_path_verts}",
         scene.items.len(),
         scene.revisions.len(),
-        scene.net_labels.len(),
+        scene.net_names.len(),
         scene.worksheet.len(),
     );
 
@@ -4793,7 +4790,7 @@ fn net_color_mode_cycles_and_overrides_copper_and_ratsnest() {
 
 #[test]
 fn upright_angle_and_net_labels_draw_when_zoomed_in() {
-    use super::{NetLabel, NetLabelKind};
+    use super::{Item, class};
     assert!((upright_angle(0.0) - 0.0).abs() < 1e-6);
     assert!((upright_angle(45.0) - 45.0).abs() < 1e-6);
     assert!((upright_angle(90.0) - 90.0).abs() < 1e-6);
@@ -4803,12 +4800,12 @@ fn upright_angle_and_net_labels_draw_when_zoomed_in() {
     assert!((upright_angle(-90.0) - 90.0).abs() < 1e-6);
     assert!((upright_angle(-45.0) - (-45.0)).abs() < 1e-6);
 
-    let mut scene = Scene::default();
-    scene.net_labels = vec![
-        NetLabel { kind: NetLabelKind::Pad, layer: 0, item_id: 1, pos: [10.0, 10.0], size: [1.6, 0.8], angle: 0.0, text: "GND".into(), text_w: super::text_width("GND") },
-        NetLabel { kind: NetLabelKind::Track, layer: 0, item_id: 2, pos: [20.0, 10.0], size: [6.0, 0.5], angle: 0.0, text: "+48V".into(), text_w: super::text_width("+48V") },
-        NetLabel { kind: NetLabelKind::Via, layer: -1, item_id: 3, pos: [30.0, 10.0], size: [0.8, 0.4], angle: 0.0, text: "GND".into(), text_w: super::text_width("GND") },
-    ].into();
+    let item = |id, shape| Item { id, layer: 0, color: 0xff, shape };
+    let scene = super::labels::named(vec![
+        (item(1, Shape::Rect([10.0, 10.0], [1.6, 0.8], 0., 0.)), class::PADS, "GND"),
+        (item(2, Shape::Line([17.0, 10.0], [23.0, 10.0], 0.5)), class::TRACKS, "+48V"),
+        (item(3, Shape::Circle([30.0, 10.0], 0.4, 0.)), class::VIAS, "GND"),
+    ]);
     let count = |scale: f64| {
         let mut b = Batch::default();
         draw_net_labels(&mut b, &scene, Transform { scale, offset: [0.0, 0.0], flipped: false }, [0.0, 0.0, 2000.0, 1000.0], false);
@@ -4897,7 +4894,7 @@ fn toggle_bounding_boxes_draws_visible_item_boxes_only() {
 
 #[test]
 fn assembled_mesh_and_zoom_octave_reduce_draw_calls() {
-    use super::{Item, NetLabel, NetLabelKind};
+    use super::{Item, class};
     let scene = Scene::new(vec![Item { id: 1, layer: 0, color: 0xc4302eff, shape: Shape::Line([0., 0.], [400., 0.5], 0.1) }]);
     let chunks: Vec<Batch> = (0..70)
         .map(|i| {
@@ -4923,20 +4920,8 @@ fn assembled_mesh_and_zoom_octave_reduce_draw_calls() {
     assert!(!mesh.covers_zoomed(Transform { scale: 10.0 * 2.2, offset: [0.0, 0.0], flipped: false }, frame, &scene));
     assert!(!mesh.covers_zoomed(Transform { scale: 10.0, offset: [0.0, 0.0], flipped: true }, frame, &scene));
 
-    let mut label_scene = Scene::default();
-    label_scene.net_labels = (0..40)
-        .map(|i| NetLabel {
-            kind: NetLabelKind::Via,
-            layer: -1,
-            item_id: i as u64 + 1,
-            pos: [i as f64 * 2.0, 10.0],
-            size: [0.8, 0.4],
-            angle: 0.0,
-            text: "GND".into(),
-            text_w: super::text_width("GND"),
-        })
-        .collect::<Vec<_>>()
-        .into();
+    let via = |i: u64| Item { id: i + 1, layer: 0, color: 0xff, shape: Shape::Circle([i as f64 * 2.0, 10.0], 0.4, 0.) };
+    let label_scene = super::labels::named((0..40).map(|i| (via(i), class::VIAS, "GND")).collect());
     let mut lb = Batch::default();
     draw_net_labels(&mut lb, &label_scene, Transform { scale: 50.0, offset: [0.0, 0.0], flipped: false }, [0.0, 0.0, 5000.0, 1000.0], false);
     lb.flush();
@@ -5398,7 +5383,6 @@ fn pours_kept_for_later_make_way_for_others() {
 
 #[test]
 fn a_board_that_was_moved_is_drawn_with_what_there_is() {
-    use super::{NetLabel, NetLabelKind};
     let (view, frame) = (Viewport::default(), [0., 0., 800., 600.]);
     view.measure(frame);
     let moved = |scene: &Scene, [dx, dy]: XY| {
@@ -5410,11 +5394,9 @@ fn a_board_that_was_moved_is_drawn_with_what_there_is() {
         }, ..i.clone() }).collect();
         let mut next = Scene::new(items);
         next.classes = scene.classes.clone();
-        next.net_labels = scene.net_labels.iter().map(|l| NetLabel { pos: go(&l.pos), ..l.clone() }).collect::<Vec<_>>().into();
         next
     };
     let mut scene = carried_board(300);
-    scene.net_labels = (0..40).map(|i| NetLabel { kind: NetLabelKind::Via, layer: -1, item_id: i + 10, pos: [i as f64, 4.], size: [0.8, 0.4], angle: 0., text: "GND".into(), text_w: super::text_width("GND") }).collect::<Vec<_>>().into();
     let t = view.transform();
     let show = |scene: &Scene| {
         ensure_mesh(None, &view, &view.cache, scene, frame);
@@ -5424,7 +5406,7 @@ fn a_board_that_was_moved_is_drawn_with_what_there_is() {
         (mesh.chunks.iter().map(Arc::as_ptr).collect::<Vec<_>>(), mesh.transform.project([3. + scene.travel[0], 4. + scene.travel[1]]), kept(&view))
     };
     let (chunks, seat, selected) = show(&scene);
-    let key = scene.labels_key();
+    let key = scene.labels;
     let now = |scene: &Scene| show(scene);
     // Dropped twice before the document has it.
     let gone = [12.5, -3.25];
@@ -5436,14 +5418,14 @@ fn a_board_that_was_moved_is_drawn_with_what_there_is() {
     scene.shift = [0.; 2];
     assert!(scene.land(ready));
     assert!(scene.content_bounds().unwrap().iter().zip(bounds).all(|(a, b)| (a - b).abs() < 1e-9));
-    assert_eq!((now(&scene), scene.labels_key()), ((chunks.clone(), seat, selected), key));
+    assert_eq!((now(&scene), scene.labels), ((chunks.clone(), seat, selected), key));
     // What was drawn is at the same place of the picture, whose view is now as far back.
     let drawn = view.cache.borrow().as_ref().unwrap().mesh.transform;
     assert!(drawn.project([3. + gone[0], 4. + gone[1]]).iter().zip(seat).all(|(a, b)| (a - b).abs() < 1e-9));
     // And once more, from there.
     let ready = scene.ready(moved(&scene, [1., 1.]), Some([1., 1.]));
     assert!(scene.land(ready));
-    assert_eq!((now(&scene).0, scene.labels_key()), (chunks.clone(), key));
+    assert_eq!((now(&scene).0, scene.labels), (chunks.clone(), key));
     // One that did not come along is drawn again, and the board is not taken for one that only moved.
     let mut next = moved(&scene, [2., 0.]);
     let mut items = next.items.to_vec();

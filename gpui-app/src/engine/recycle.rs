@@ -30,6 +30,33 @@ pub(super) struct Keep {
     older: Option<Scene>,
 }
 
+/// What an edit left of the items that there were.
+pub(super) struct Followed {
+    /// Where each item was, or `KB_NONE` for what was not there or is not as it was.
+    was: Vec<u32>,
+    /// The nets that something was on, or is on now, that is not as it was.
+    pub nets: Vec<u64>,
+}
+impl Followed {
+    pub(super) fn was(&self, i: usize) -> Option<usize> {
+        self.was.get(i).filter(|was| **was != KB_NONE).map(|was| *was as usize)
+    }
+    /// The items that are not as they were, each with its place.
+    pub(super) fn anew<'a>(&'a self, items: &'a [Raw]) -> impl Iterator<Item = (usize, &'a Raw)> {
+        items.iter().enumerate().filter(|(i, _)| self.was(*i).is_none())
+    }
+}
+/// Each item that lies by itself, with all that belongs to it.
+fn roots(items: &[Raw]) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let start = at;
+        items.get(start)?;
+        at = items[start + 1..].iter().position(|t| t.parent == KB_NONE).map_or(items.len(), |n| start + 1 + n);
+        Some(start..at)
+    })
+}
+
 /// How the items of two scenes belong together.
 pub(super) struct Carry {
     before: Before,
@@ -81,6 +108,44 @@ impl Doc {
         anew.extend(touched());
         anew.sort_unstable();
         Some(Before { items: std::mem::take(&mut self.items), owners: std::mem::take(&mut self.owners), scene, layers: self.layers.clone(), keep, anew })
+    }
+
+    /// Find the items again that a step left alone. What was made from them alone still holds.
+    pub(super) fn followed(&self, before: &Before, step: &delta::Delta) -> R<Followed> {
+        // What has no id cannot be told from others.
+        let alone = |t: &Raw| (t.uuid_hi, t.uuid_lo) != (0, 0) && !step.touches((t.uuid_hi, t.uuid_lo));
+        let mut nets: crate::id_hash::IdSet = Default::default();
+        let mut stay = vec![];
+        for root in roots(&before.items) {
+            if alone(&before.items[root.start]) {
+                stay.push(root);
+            } else {
+                nets.extend(before.keep.nets.get(root).into_iter().flatten());
+            }
+        }
+        let mut was = vec![KB_NONE; self.items.len()];
+        let mut stay = stay.into_iter().peekable();
+        for root in roots(&self.items) {
+            let t = &self.items[root.start];
+            if !alone(t) {
+                for t in self.items[root].iter().filter(|t| t.net_len != 0) {
+                    nets.insert(crate::canvas::net_key(self.text_at(t.net_off, t.net_len)?));
+                }
+                continue;
+            }
+            // They are in the order they were in. One that is not counts as new.
+            let same = |old: &Range<usize>| {
+                let o = &before.items[old.start];
+                (o.uuid_hi, o.uuid_lo, o.kind, old.len()) == (t.uuid_hi, t.uuid_lo, t.kind, root.len())
+            };
+            if let Some(old) = stay.next_if(same) {
+                was[root].iter_mut().zip(old).for_each(|(was, o)| *was = o as u32);
+            }
+        }
+        nets.remove(&0);
+        let mut nets: Vec<u64> = nets.into_iter().collect();
+        nets.sort_unstable();
+        Ok(Followed { was, nets })
     }
 
     /// When every item has the place it had and only some changed: which, so that the rest need not be looked at again.

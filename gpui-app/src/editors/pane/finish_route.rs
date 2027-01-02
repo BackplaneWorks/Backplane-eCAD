@@ -40,7 +40,7 @@ fn same(a: XY, b: XY) -> bool {
 fn ends_of(unrouted: &[Unrouted], id: u64) -> VecDeque<End> {
     let mut out = VecDeque::new();
     for u in unrouted {
-        for (line, meta) in u.lines.iter().zip(&u.meta) {
+        for (line, meta) in u.lines.iter().zip(u.meta.iter()) {
             // As in KiCad one that goes from the item to itself counts once.
             if let Some(i) = (0..2).find(|&i| meta.pads[i] == id || meta.pads[i] == 0 && meta.owners[i] == id) {
                 out.push_back(End { net: u.net.clone(), at: line[i], layers: meta.layers[i] });

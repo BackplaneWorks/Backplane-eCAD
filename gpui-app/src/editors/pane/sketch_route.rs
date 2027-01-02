@@ -439,7 +439,7 @@ impl Sheet {
     fn see_ratlines(&mut self) {
         let Some(mut sketch) = self.sketch.take() else { return };
         let mut lines = vec![];
-        let all: Vec<(String, [XY; 2], [u64; 2])> = self.unrouted.iter().flat_map(|u| u.lines.iter().zip(&u.meta).map(|(at, m)| {
+        let all: Vec<(String, [XY; 2], [u64; 2])> = self.unrouted.iter().flat_map(|u| u.lines.iter().zip(u.meta.iter()).map(|(at, m)| {
             (u.net.clone(), *at, [0, 1].map(|i| if m.pads[i] == 0 { m.owners[i] } else { m.pads[i] }))
         })).collect();
         let ends: HashSet<u64> = all.iter().flat_map(|l| l.2).filter(|id| *id != 0).collect();

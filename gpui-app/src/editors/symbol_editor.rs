@@ -1524,10 +1524,7 @@ mod tests {
         let named_derived = doc.cell(doc.parts()[3].0).unwrap();
         let unit = Unit { number: 1, style: 1 };
         let has_text = |items: &[Item], needle: &str| {
-            items.iter().any(|i| match &i.shape {
-                Shape::Text(_, s, ..) | Shape::Strokes(_, _, _, s) => s == needle,
-                _ => false,
-            })
+            items.iter().any(|i| i.shape.words() == Some(needle))
         };
 
         // Default: pin_numbers hidden by symbol, hidden pins/fields & electrical types shown;

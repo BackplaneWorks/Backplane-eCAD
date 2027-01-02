@@ -786,8 +786,9 @@ impl Doc {
     pub(super) fn known(&mut self, key: (u64, u64)) -> u64 {
         let next = self.stable.len() as u64 + 1;
         let id = *self.stable.entry(key).or_insert(next);
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(id) {
-            slot.insert(self.items.len());
+        if !self.index.contains_key(&id) {
+            let at = self.items.len();
+            self.index.insert(id, at);
             self.ids.push(id);
             self.items.push(Raw { uuid_hi: key.0, uuid_lo: key.1, parent: KB_NONE, ..Raw::default() });
         }

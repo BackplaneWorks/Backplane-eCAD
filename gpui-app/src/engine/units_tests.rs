@@ -52,7 +52,7 @@ fn a_part_placed_unit_by_unit() {
     let numbers = crate::editors::tools::Numbers { copies: vec![("/11111111-1111-4111-8111-111111111111".into(), 0)], ..Default::default() };
     let paste = Edit::Paste { text: clip, from: [0.; 2], to: [0., 50.8], numbers: Some(numbers) };
     let names = |items: &[crate::canvas::Item]| {
-        let mut all: Vec<String> = items.iter().filter_map(|i| match &i.shape { crate::canvas::Shape::Strokes(.., t) if t.starts_with('U') => Some(t.clone()), _ => None }).collect();
+        let mut all: Vec<String> = items.iter().filter_map(|i| match &i.shape { crate::canvas::Shape::Strokes(.., t) if t.starts_with('U') => Some(t.to_string()), _ => None }).collect();
         all.sort();
         all
     };
@@ -90,7 +90,7 @@ fn a_part_turned_over_is_drawn_as_it_is_placed() {
     let drawn = |items: &[Item]| {
         let near = |p: &[f64; 2]| p.map(|v| (v * 1000.).round() as i64);
         let mut all: Vec<_> = items.iter().filter(|i| !matches!(&i.shape, Shape::Strokes(.., t) if t.starts_with('U'))).map(|i| (i.layer, match &i.shape {
-            Shape::Strokes(lines, _, _, text) => (text.clone(), lines.iter().flatten().map(near).collect()),
+            Shape::Strokes(lines, _, _, text) => (text.to_string(), lines.iter().flatten().map(near).collect()),
             _ => (String::new(), { let [x, y, r, b] = i.bounds(); vec![near(&[x, y]), near(&[r, b])] }),
         })).collect();
         all.sort();

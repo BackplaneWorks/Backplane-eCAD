@@ -1180,14 +1180,14 @@ impl Sheet {
         let (unrouted, picture) = (unrouted?, picture.map_err(|_| "Drawing the file failed unexpectedly")?);
         if prof {
             eprintln!(
-                "sheet read {:?}: scene={:.1}ms layers={:.1}ms unrouted+prepare={:.1}ms total={:.1}ms items={} net_labels={} airwires={}",
+                "sheet read {:?}: scene={:.1}ms layers={:.1}ms unrouted+prepare={:.1}ms total={:.1}ms items={} nets={} airwires={}",
                 doc.path().file_name().unwrap_or_default(),
                 t_scene.as_secs_f64() * 1000.0,
                 (t_layers - t_scene).as_secs_f64() * 1000.0,
                 (t0.elapsed() - t_layers).as_secs_f64() * 1000.0,
                 t0.elapsed().as_secs_f64() * 1000.0,
                 scene.items().len(),
-                scene.net_labels.len(),
+                scene.net_names.len(),
                 unrouted.len(),
             );
         }

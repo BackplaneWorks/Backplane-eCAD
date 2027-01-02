@@ -78,7 +78,7 @@ impl Doc {
             let centred = p.flags & (KB_FLAG_TOP | KB_FLAG_BOTTOM) == 0;
             let at = if upright { [if centred { line[0] } else { middle[0] }, edge(t, b)] } else { [edge(l, r), if centred { line[1] } else { middle[1] }] };
             // The lines have the colour of the name, which is another on a part that is not to be fitted.
-            let ink = self.inked(p, 0, color, Shape::Strokes(vec![].into(), 0., 0., String::new()), None).first().map_or(color, |s| s.1);
+            let ink = self.inked(p, 0, color, Shape::Strokes(vec![].into(), 0., 0., "".into()), None).first().map_or(color, |s| s.1);
             out.extend(arrows(at, size, upright).into_iter().map(|shape| Item { id: 0, layer, color: ink, shape }));
         }
         Ok(out)

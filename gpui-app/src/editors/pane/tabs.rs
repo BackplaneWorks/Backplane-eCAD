@@ -2632,7 +2632,7 @@ mod beside_tests {
                 let part = |p: &KicadBloodPane| {
                     let items = p.sheets.get(&EditorMode::Schematic)?.scene.items();
                     items.iter().find_map(|i| match &i.shape {
-                        crate::canvas::Shape::Strokes(lines, .., t) if t.starts_with('U') => Some((t.clone(), lines.first()?.first()?[0].round())),
+                        crate::canvas::Shape::Strokes(lines, .., t) if t.starts_with('U') => Some((t.to_string(), lines.first()?.first()?[0].round())),
                         _ => None,
                     })
                 };

@@ -617,10 +617,9 @@ mod tests {
     #[test]
     #[ignore = "KICAD_TEST_FILE"]
     fn texts_as_shown() {
-        use crate::canvas::Shape;
         let mut doc = crate::engine::Document::open(std::env::var_os("KICAD_TEST_FILE").unwrap().as_ref()).unwrap();
         for item in doc.scene().unwrap().items() {
-            if let Shape::Strokes(_, _, _, t) | Shape::Text(_, t, ..) = &item.shape {
+            if let Some(t) = item.shape.words() {
                 println!("SHOWN {}", serde_json::to_string(t).unwrap());
             }
         }

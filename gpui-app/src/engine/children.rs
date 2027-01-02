@@ -34,7 +34,7 @@ impl Doc {
             parts.push(Child { address: uuid.clone(), uuid: Some(uuid), parent, number, bounds: [mm(t.x0), mm(t.y0), mm(t.x1), mm(t.y1)] });
         }
         if parts.len() < rest.len() {
-            for (&id, &i) in &self.index {
+            for (id, i) in self.index.iter() {
                 let item = self.items[i];
                 if matches!(item.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE | KB_ITEM_GRAPHIC | KB_ITEM_DIMENSION | KB_ITEM_GROUP | KB_ITEM_STITCHING | KB_ITEM_IMAGE) {
                     continue;

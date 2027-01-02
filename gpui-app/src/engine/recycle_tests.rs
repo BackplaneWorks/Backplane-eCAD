@@ -22,6 +22,10 @@ const BOARD: &str = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (gener
 fn same(doc: &mut Doc, what: &str) {
     let (scene, owners, ids, index) = (doc.scene.clone().unwrap(), doc.owners.clone(), doc.ids.clone(), doc.index.clone());
     let pieces = doc.pieces.of.clone();
+    let joined = format!("{:?}", doc.unrouted().unwrap());
+    doc.airwires = Default::default();
+    assert!(joined == format!("{:?}", doc.unrouted().unwrap()), "{what}: airwires");
+    assert!(scene.nets.iter().all(|net| *net == 0 || scene.net_names.contains_key(net)), "{what}: names of nets");
     // Nothing new to tell, so this one is drawn as a whole.
     doc.refresh().unwrap();
     let whole = doc.scene.as_ref().unwrap();
@@ -30,6 +34,7 @@ fn same(doc: &mut Doc, what: &str) {
     assert!(scene.items() == whole.items(), "{what}: shapes");
     assert!(scene.boxes() == whole.boxes() && scene.bounds() == whole.bounds(), "{what}: bounds");
     assert!(scene.nets == whole.nets && scene.classes == whole.classes, "{what}: nets and classes");
+    assert!(doc.pieces.of.iter().enumerate().all(|(i, id)| *id == 0 || doc.piece_at(*id) == Ok(i)), "{what}: places of pieces");
     assert!(pieces == doc.pieces.of && scene.pieces == whole.pieces, "{what}: pieces");
     assert!(scene.tethers == whole.tethers, "{what}: tethers");
 }

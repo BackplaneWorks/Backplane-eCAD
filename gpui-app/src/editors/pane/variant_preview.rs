@@ -238,7 +238,7 @@ fn alternate_preview() {
                 located
                     .items()
                     .iter()
-                    .any(|item| matches!(&item.shape,canvas::Shape::Strokes(_,_,_,s) if s==&shown))
+                    .any(|item| matches!(&item.shape,canvas::Shape::Strokes(_,_,_,s) if **s==*shown))
             );
             if let Some(dir) = std::env::var_os("KB_VARIANT_SHOTS") {
                 let png = canvas::capture_png(&located, ([112., 89.], 33.), 960, 500).unwrap();
@@ -261,13 +261,13 @@ fn alternate_preview() {
             rendered
                 .items()
                 .iter()
-                .any(|item| matches!(&item.shape, canvas::Shape::Strokes(_,_,_,s) if s==&label))
+                .any(|item| matches!(&item.shape, canvas::Shape::Strokes(_,_,_,s) if **s==*label))
         );
         assert!(
             scene
                 .items()
                 .iter()
-                .any(|item| matches!(&item.shape,canvas::Shape::Strokes(_,_,_,s) if s==expected))
+                .any(|item| matches!(&item.shape,canvas::Shape::Strokes(_,_,_,s) if **s==*expected))
         );
     }
 }

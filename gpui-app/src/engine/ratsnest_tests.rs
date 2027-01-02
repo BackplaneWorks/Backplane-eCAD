@@ -55,10 +55,10 @@ fn hidden_things_are_left_alone() {
     for (item, &c) in scene.items().iter().zip(scene.classes.iter()) {
         let (Shape::Strokes(.., text), Some((reference, value))) = (&item.shape, names.get(&item.id)) else { continue };
         if c & class::REFERENCES != 0 {
-            assert_eq!(text, reference, "{:?}", (reference, value));
+            assert_eq!(**text, **reference, "{:?}", (reference, value));
             refs += 1;
         } else if c & class::VALUES != 0 {
-            assert_eq!(text, value, "{:?}", (reference, value));
+            assert_eq!(**text, **value, "{:?}", (reference, value));
             values += 1;
         }
     }

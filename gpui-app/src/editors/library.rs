@@ -1388,7 +1388,7 @@ impl Pen {
                     self.push(id, color, Shape::Polygon(ring.into(), canvas::INK_FILL));
                 }
                 if !bars.is_empty() {
-                    self.push(id, color, Shape::Strokes(bars.into(), thick, h, String::new()));
+                    self.push(id, color, Shape::Strokes(bars.into(), thick, h, "".into()));
                 }
                 return;
             }
@@ -1412,7 +1412,7 @@ impl Pen {
             };
             let lines: Vec<Vec<XY>> = canvas::letter_lines(row, tilt).into_iter().map(|l| l.into_iter().map(place).collect()).collect();
             if !lines.is_empty() {
-                self.push(id, color, Shape::Strokes(lines.into(), thick, h, row.to_string()));
+                self.push(id, color, Shape::Strokes(lines.into(), thick, h, (*row).into()));
             }
         }
     }
@@ -1785,7 +1785,7 @@ fn letters_are_drawn_as_their_font_says() {
     // Height comes first. The three widths are KiCad's: written in an older file, in a newer one, and of its own.
     for (font, heavy, width) in [("(size 2 1) (thickness 0.1) bold", 1., 0.1), ("(size 2 1) (thickness 0.1) (bold yes)", 1.6, 0.16), ("(size 2 1) (bold yes)", 1.6, 0.2), ("(size 1 2) (bold yes)", 1.6, 0.25), ("(size 2 1) (thickness 0.1)", 1.6, 0.1), ("(size 1 1)", 1.6, 0.125)] {
         let (_, w, h, words) = of(drawn(font, "", heavy));
-        assert_eq!((w, h, words.as_str()), (width, if font.starts_with("(size 1") { 1. } else { 2. }, "I"), "{font}");
+        assert_eq!((w, h, &*words), (width, if font.starts_with("(size 1") { 1. } else { 2. }, "I"), "{font}");
     }
     // An italic leans by an eighth of its height, whatever its width; mirrored, the other way.
     let lean = |font: &str, just: &str| {

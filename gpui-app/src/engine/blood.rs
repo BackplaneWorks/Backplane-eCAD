@@ -9,6 +9,8 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "by_id.rs"]
+mod by_id;
 #[path = "children.rs"]
 mod children;
 pub use children::Child;
@@ -456,7 +458,7 @@ struct Doc {
     pieces: Lent<pieces::Pieces>,
     /// The pins of the sheet's symbols, for this revision and copy.
     known_pins: Option<((u64, Option<(String, String)>), std::sync::Arc<Vec<pin_swaps::Swappable>>)>,
-    index: Lent<HashMap<u64, usize>>,
+    index: Lent<by_id::ById>,
     stable: Lent<HashMap<(u64, u64), u64>>,
     strings: Lent<Vec<u8>>,
     layers: Vec<LayerInfo>,
@@ -488,7 +490,9 @@ struct Doc {
     cutters: recut::Cutters,
     optimized: track_drag::optimize::Tally,
     classes_known: nets::Classes,
-    airwires: ratsnest::Known,
+    airwires: ratsnest::Airwires,
+    /// The nets that the scene names, by `net_key`.
+    net_names: std::sync::Arc<crate::id_hash::IdMap<u64, crate::canvas::NetName>>,
     bodies: std::cell::RefCell<ratsnest::Bodies>,
     /// The last places of a board that were asked about, by the revision, the place and how near to it, in nanometres.
     picked: std::cell::RefCell<std::collections::VecDeque<((u64, [i64; 3]), Vec<u32>)>>,
@@ -799,6 +803,7 @@ impl Doc {
         self.refs = None;
         self.locked.clear();
         self.version.set(None);
+        let followed = before.as_ref().zip(step.as_ref()).map(|(b, step)| self.followed(b, step)).transpose()?;
         let (mut steady, before) = match before.map(|b| self.steady(b, info.prim_count as usize)) {
             Some(Ok(steady)) => (Some(steady), None),
             Some(Err(before)) => (None, Some(before)),
@@ -807,10 +812,10 @@ impl Doc {
         // Lists that are made by looking at every item hold as long as none of their kind changed.
         let calm = |kinds: &[u32]| steady.as_ref().is_some_and(|s| kinds.iter().all(|k| !s.kinds.contains(k)));
         let in_place = steady.is_some() || before.as_ref().is_some_and(|b| self.in_place(b));
-        if !in_place {
-            self.ids.clear();
+        let numbered = if in_place { vec![] } else {
             self.index.clear();
-        }
+            std::mem::take(&mut *self.ids)
+        };
         for (i, t) in self.items.iter().enumerate().filter(|_| !in_place) {
             let id = if t.parent != KB_NONE {
                 *self
@@ -819,7 +824,9 @@ impl Doc {
                     .ok_or("Invalid Blood parent")?
             } else {
                 let next = self.stable.len() as u64 + 1;
-                let id = if (t.uuid_hi, t.uuid_lo) == (0, 0) {
+                let id = if let Some(&id) = followed.as_ref().and_then(|f| numbered.get(f.was(i)?)) {
+                    id
+                } else if (t.uuid_hi, t.uuid_lo) == (0, 0) {
                     (1 << 63) | i as u64
                 } else {
                     *self.stable.entry((t.uuid_hi, t.uuid_lo)).or_insert(next)
@@ -829,12 +836,16 @@ impl Doc {
             };
             self.ids.push(id)
         }
-        self.note_step(info.revision, step);
+        profile.mark("scene_ids");
+        self.name_nets(followed.as_ref())?;
+        self.note_step(info.revision, step.map(|step| delta::Delta { nets: followed.as_ref().map(|f| f.nets.clone()), ..step }));
+        profile.mark("scene_step");
         // Which place is a piece holds as long as no part and no text changed.
         let same_pieces = calm(&[KB_ITEM_TEXT, KB_ITEM_FIELD, KB_ITEM_FOOTPRINT, KB_ITEM_PIN, KB_ITEM_SHEET_PIN, KB_ITEM_SYMBOL, KB_ITEM_SHEET]);
         if !same_pieces {
-            self.read_pieces();
+            self.read_pieces(followed.as_ref());
         }
+        profile.mark("scene_pieces");
         if self.kind == KB_DOC_SCHEMATIC || !calm(&[KB_ITEM_GROUP]) {
             self.groups = groups::Groups::read(self)?;
         }
@@ -865,7 +876,8 @@ impl Doc {
             self.dimensions = self.read_dimensions();
         }
         let no_pictures = calm(&[KB_ITEM_IMAGE]) && !steady.as_ref().is_some_and(|s| s.before().has_pictures());
-        let no_drills = self.drills.is_empty() && steady.as_ref().is_some_and(|s| s.changed(&self.items).all(|t| matches!(self.charted(t), Ok(None))));
+        // There were none, and nothing that came is one.
+        let no_drills = self.drills.is_empty() && followed.as_ref().is_some_and(|f| f.anew(&self.items).all(|(_, t)| matches!(self.charted(t), Ok(None))));
         let (pictures, frames) = if no_pictures { Default::default() } else { self.read_pictures() };
         let drills = std::mem::take(&mut self.drills);
         let plain = frames.is_empty() && drills.is_empty();
@@ -1249,6 +1261,7 @@ impl Doc {
             let dots = joints.dots(&self.items, &passes[1], |id| self.looks.dot(id, None));
             passes[5].extend(dots);
         }
+        profile.mark("scene_dots");
         // Texts in fonts that were not looked up yet are drawn anew with the rest.
         if self.lay_out_wanted()? {
             return self.refresh();
@@ -1343,21 +1356,22 @@ impl Doc {
     }
     /// What a scene has apart from the shapes of the items.
     fn finish(&mut self, mut scene: Scene) -> R<()> {
+        let mut profile = Profile::start();
         if self.kind == KB_DOC_BOARD {
             scene.copper_layers = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
             scene.tethers = self.drawn_tethers();
-            scene.net_labels = if scene.items().len() < paint::FEW {
-                self.drawn_net_labels(&scene)
-            } else {
+            profile.mark("finish_tethers");
+            scene.net_names = self.net_names.clone();
+            if scene.items().len() >= paint::FEW {
                 // The first click after an edit has the places of all shapes at hand, here and in the engine, which
                 // sorts its items when it is first asked where they are. Nothing else asks it meanwhile.
                 let h = self.h;
                 std::thread::scope(|scope| {
                     scope.spawn(|| _ = scene.places());
-                    scope.spawn(move || _ = read(1024, |p, n, r| unsafe { api().kb_hit_test(h, 0, 0, 0, std::ptr::null(), 0, p, n, r) }));
-                    self.drawn_net_labels(&scene)
-                })
-            };
+                    _ = read(1024, |p, n, r| unsafe { api().kb_hit_test(h, 0, 0, 0, std::ptr::null(), 0, p, n, r) });
+                });
+            }
+            profile.mark("finish_places");
             scene.hidden.extend(
                 self.layers
                     .iter()
@@ -1373,130 +1387,38 @@ impl Doc {
         if matches!(self.kind, KB_DOC_BOARD | KB_DOC_SCHEMATIC) {
             self.worksheet(&mut scene);
         }
+        profile.mark("finish_sheet");
         self.scene = Some(scene);
         Ok(())
     }
 
-    /// Build zoom-adaptive KiCad net name labels for pads, tracks, and vias on a board.
-    fn drawn_net_labels(&self, scene: &Scene) -> std::sync::Arc<[crate::canvas::NetLabel]> {
-        use crate::canvas::{NetLabel, NetLabelKind};
-        let copper: std::collections::HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
-        let mut interned: HashMap<(u32, u32), (std::sync::Arc<str>, f64)> = HashMap::new();
-        let mut seen_owner: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        let mut labels = Vec::new();
-        for (item, &owner) in scene.items().iter().zip(self.owners.iter()) {
-            if !copper.contains(&item.layer) {
+    /// Spell the nets of what is not as it was, or of everything.
+    fn name_nets(&mut self, followed: Option<&recycle::Followed>) -> R<()> {
+        use crate::canvas::{NetName, net_key};
+        if self.kind != KB_DOC_BOARD {
+            return Ok(());
+        }
+        let mut names = std::mem::take(&mut self.net_names);
+        if followed.is_none() {
+            names = Default::default();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let anew: Box<dyn Iterator<Item = &Raw>> = match followed {
+            Some(f) => Box::new(f.anew(&self.items).map(|(_, t)| t)),
+            None => Box::new(self.items.iter()),
+        };
+        for t in anew.filter(|t| t.net_len != 0) {
+            if !seen.insert((t.net_off, t.net_len)) {
                 continue;
             }
-            let Some(t) = self.items.get(owner as usize) else {
-                continue;
-            };
-            if t.net_len == 0 {
-                continue;
-            }
-            let kind = match t.kind {
-                KB_ITEM_PAD => NetLabelKind::Pad,
-                KB_ITEM_TRACK => NetLabelKind::Track,
-                KB_ITEM_VIA => NetLabelKind::Via,
-                _ => continue,
-            };
-            if matches!(kind, NetLabelKind::Pad | NetLabelKind::Via) && !seen_owner.insert(owner) {
-                continue;
-            }
-            let (text, text_w) = if let Some((s, w)) = interned.get(&(t.net_off as u32, t.net_len as u32)) {
-                (s.clone(), *w)
-            } else {
-                let Ok(raw) = self.text_at(t.net_off, t.net_len) else { continue };
-                if raw.is_empty() {
-                    continue;
-                }
-                let arc: std::sync::Arc<str> = std::sync::Arc::from(raw);
-                let w = crate::canvas::text_width(raw).max(0.75);
-                interned.insert((t.net_off as u32, t.net_len as u32), (arc.clone(), w));
-                (arc, w)
-            };
-            match (kind, &item.shape) {
-                (NetLabelKind::Track, Shape::Line(a, b, w)) => {
-                    let dx = b[0] - a[0];
-                    let dy = b[1] - a[1];
-                    let len = dx.hypot(dy);
-                    if len > 1e-4 && *w > 1e-4 {
-                        labels.push(NetLabel {
-                            kind,
-                            layer: item.layer,
-                            item_id: item.id,
-                            pos: [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5],
-                            size: [len, *w],
-                            angle: (-dy).atan2(dx).to_degrees(),
-                            text,
-                            text_w,
-                        });
-                    }
-                }
-                (NetLabelKind::Via, Shape::Circle(p, r, _)) => {
-                    if *r > 1e-4 {
-                        labels.push(NetLabel {
-                            kind,
-                            layer: -1,
-                            item_id: item.id,
-                            pos: *p,
-                            size: [*r * 2.0, *r * 2.0],
-                            angle: 0.0,
-                            text,
-                            text_w,
-                        });
-                    }
-                }
-                (NetLabelKind::Pad, shape) => {
-                    let layer = if item.color == crate::canvas::TH_PAD_COLOR { -1 } else { item.layer };
-                    let pad_angle = mm(t.angle.into());
-                    let geom = match shape {
-                        Shape::Circle(p, r, _) if *r > 1e-4 => Some((*p, [*r * 2.0, *r * 2.0], 0.0)),
-                        Shape::Rect(p, sz, ang, _) if sz[0] > 1e-4 && sz[1] > 1e-4 => Some((*p, *sz, *ang)),
-                        Shape::Line(a, b, w) if *w > 1e-4 => {
-                            let dx = b[0] - a[0];
-                            let dy = b[1] - a[1];
-                            let len = dx.hypot(dy) + *w;
-                            Some((
-                                [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5],
-                                [len, *w],
-                                (-dy).atan2(dx).to_degrees(),
-                            ))
-                        }
-                        Shape::Polygon(pts, _) if pts.len() >= 3 => {
-                            // Project vertices into the pad's rotated local frame to recover true [w, h].
-                            let (sa, ca) = pad_angle.to_radians().sin_cos();
-                            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
-                            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
-                            for &[px, py] in pts.iter() {
-                                let u = px * ca - py * sa;
-                                let v = px * sa + py * ca;
-                                min_u = min_u.min(u);
-                                max_u = max_u.max(u);
-                                min_v = min_v.min(v);
-                                max_v = max_v.max(v);
-                            }
-                            let cu = (min_u + max_u) * 0.5;
-                            let cv = (min_v + max_v) * 0.5;
-                            let cx = cu * ca + cv * sa;
-                            let cy = -cu * sa + cv * ca;
-                            let (w, h) = (max_u - min_u, max_v - min_v);
-                            if w > 1e-4 && h > 1e-4 {
-                                Some(([cx, cy], [w, h], pad_angle))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some((pos, size, angle)) = geom {
-                        labels.push(NetLabel { kind, layer, item_id: item.id, pos, size, angle, text, text_w });
-                    }
-                }
-                _ => {}
+            let name = self.text_at(t.net_off, t.net_len)?;
+            let key = net_key(name);
+            if !names.contains_key(&key) {
+                std::sync::Arc::make_mut(&mut names).insert(key, NetName::new(name));
             }
         }
-        labels.into()
+        self.net_names = names;
+        Ok(())
     }
     fn worksheet(&mut self, scene: &mut Scene) {
         use crate::editors::page_settings::parse_page_settings;
@@ -1742,7 +1664,7 @@ impl Doc {
         if self.kind != KB_DOC_SCHEMATIC || self.here.is_none() {
             return Ok(out);
         }
-        for (&id, &i) in &self.index {
+        for (id, i) in self.index.iter() {
             let t = self.items[i];
             if t.kind != KB_ITEM_SYMBOL || (t.uuid_hi, t.uuid_lo) == (0, 0) {
                 continue;
@@ -2350,7 +2272,7 @@ impl Session for Doc {
         // address from a component's value or the visible text primitives.
         if self.refs.is_none() {
             let mut refs = HashMap::new();
-            for (&id, &i) in &self.index {
+            for (id, i) in self.index.iter() {
                 let t = self.items[i];
                 if !matches!(t.kind, KB_ITEM_FOOTPRINT | KB_ITEM_SYMBOL)
                     || (t.uuid_hi, t.uuid_lo) == (0, 0)
@@ -2624,9 +2546,10 @@ impl Session for Doc {
         std::mem::swap(&mut self.looks, &mut doc.looks);
         std::mem::swap(&mut self.sheet_nets, &mut doc.sheet_nets);
         self.repour.append(&mut doc.repour);
-        if !doc.airwires.is_empty() {
+        if doc.airwires.made() {
             std::mem::swap(&mut self.airwires, &mut doc.airwires);
         }
+        std::mem::swap(&mut self.net_names, &mut doc.net_names);
         // To let go of hundreds of thousands of shapes takes longer than a frame has.
         if self.items.len() >= crate::canvas::LARGE || self.owners.len() >= crate::canvas::LARGE {
             _ = std::thread::Builder::new().name("old scene".into()).spawn(move || drop(doc));

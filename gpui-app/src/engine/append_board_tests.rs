@@ -307,10 +307,7 @@ fn text_variables_stay_project_only_with_and_without_project() {
 	(embedded_fonts no)
 )"#;
     let rendered_words = |scene: &crate::canvas::Scene, id: u64| -> String {
-        scene.items().iter().find(|it| it.id == id).map(|it| match &it.shape {
-            crate::canvas::Shape::Strokes(_, _, _, words) | crate::canvas::Shape::Text(_, words, _, _) => words.clone(),
-            other => panic!("expected text shape, got {other:?}"),
-        }).expect("text item missing from scene")
+        scene.items().iter().find(|it| it.id == id).map(|it| it.shape.words().expect("a text").to_owned()).expect("text item missing from scene")
     };
 
     // Case 1: Board WITH `.kicad_pro` (REV=A): incoming SUB/ESC are reported as missing, REV collision is reported,
