@@ -13,7 +13,9 @@ priv struct RouteSnapshot {
 
 priv fn route_snapshot(move board: pcbnew.board.Board, seq: u64, structure: str) -> RouteSnapshot {
     let _ = pcbnew.router.add_regions_from(mut board, structure)
-    RouteSnapshot { seq, regions: !structure.is_empty(), snapshot: pcbnew.router.snapshot(move board) }
+    let snapshot = pcbnew.router.snapshot(move board)
+    pcbnew.router.index_ids(mut snapshot)
+    RouteSnapshot { seq, regions: !structure.is_empty(), snapshot: move snapshot }
 }
 
 // Session is exclusively leased during dispatch. Keep at most one
@@ -276,12 +278,7 @@ priv fn keep_up_commit(mut s: Session, was: u64, deltas: [KeepDelta]) {
         if deltas[0].before is .Some(bef) && deltas[0].after is .Some(aft) {
             if slid(bef, aft) is .Some(d) {
                 let id = deltas[0].id.clone()
-                let at: Option<u64> = .None
-                {
-                    let b = pcbnew.router.board_view(s.routing[0].snapshot)
-                    for i in 0..b.items.len() { if b.items[i].uuid == id { at = .Some(i); break } }
-                }
-                if at is .Some(i) {
+                if pcbnew.router.slot_of(mut s.routing[0].snapshot, id) is .Some(i) {
                     if !pcbnew.router.translate_snapshot(mut s.routing[0].snapshot, i, id, d) { s.routing.clear(); return }
                     s.routing[0].seq = seq
                     clear_zone_cache(mut s.routing[0])
@@ -292,8 +289,6 @@ priv fn keep_up_commit(mut s: Session, was: u64, deltas: [KeepDelta]) {
     }
 
     // Fast path 2: batch mixed via translations + straight-track reshapes, deletions, and additions.
-    // Collect only replacement UUIDs first so pure add/delete skips scanning board.items completely,
-    // and replacements never allocate a full-board UUID map.
     let need_ids: Vec<str> = []
     let via_deltas: Vec<(str, pcbnew.geom.P)> = []
     let seg_deltas: Vec<(str, pcbnew.geom.P, pcbnew.geom.P, i64)> = []
@@ -330,32 +325,12 @@ priv fn keep_up_commit(mut s: Session, was: u64, deltas: [KeepDelta]) {
     let reshaped: Vec<pcbnew.router.TrackEdit> = []
     let added: Vec<pcbnew.router.NewTrack> = []
     {
-        let b = pcbnew.router.board_view(s.routing[0].snapshot)
-        // Resolve only the changed replacement UUIDs (O(items) single pass, zero full-board map).
         let found: Map<str, u64> = Map.new()
-        if !need_ids.is_empty() {
-            let wanted: Set<str> = Set.new()
-            for id in need_ids {
-                if !wanted.insert(id.clone()) { return }
-            }
-            for i in 0..b.items.len() {
-                let u = b.items[i].uuid
-                if u.is_empty() { continue }
-                if need_ids.len() <= 8 {
-                    for k in 0..need_ids.len() {
-                        if u == need_ids[k] {
-                            if found.contains(u) { return }
-                            found.insert(u.clone(), i)
-                            break
-                        }
-                    }
-                } else if wanted.contains(u) {
-                    if found.contains(u) { return }
-                    found.insert(u.clone(), i)
-                }
-            }
-            if found.len() != wanted.len() { return }
+        for id in need_ids {
+            let .Some(i) = pcbnew.router.slot_of(mut s.routing[0].snapshot, id) else { return }
+            found.insert(id.clone(), i)
         }
+        let b = pcbnew.router.board_view(s.routing[0].snapshot)
         for v in via_deltas {
             let .Some(item) = found.lookup(v.0) else { return }
             moved_vias.push((item, v.0.clone(), v.1))

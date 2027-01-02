@@ -1,0 +1,198 @@
+/// Random edits of every kind: after each, the scene that was brought up to date has to be the one
+/// that the whole text gives.
+namespace kicad_ffi
+
+priv struct Dice { at: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.at = d.at * 6364136223846793005 + 1442695040888963407
+    (d.at >> 33) % n
+}
+
+priv fn nid(n: u64) -> str {
+    let d = "$n"
+    while d.len() < 12 { d = "0$d" }
+    "20000000-0000-4000-8000-$d"
+}
+
+/// Item `n` of some sort, in the words of that version.
+priv fn thing(mut d: Dice, version: u64, n: u64, id: str) -> str {
+    let (x, y) = (d.roll(90), d.roll(70))
+    let own = if version < 20240108 { "(tstamp $id)" } else { "(uuid \"$id\")" }
+    let k = d.roll(3)
+    let net = if version >= 20251101 { "(net \"N$k\")" } else { "(net $k)" }
+    let pad_net = if version >= 20251101 { net.clone() } else { "(net $k \"N$k\")" }
+    let layer = ["F.Cu", "B.Cu"][d.roll(2)]
+    let stroke = if version < 20211014 { "(width 0.1)" } else { "(stroke (width 0.1) (type solid))" }
+    match n % 10 {
+        0 | 1 => {
+            let s = "(${if version < 20200922 { "module" } else { "footprint" }} \"R\" (layer \"$layer\") $own (at $x $y ${d.roll(4) * 90}) (fp_text reference \"R$n\" (at 0 -1) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))))"
+            if version >= 20240108 { s = s.replace("(fp_text reference", "(property \"Reference\"") }
+            for p in 0..d.roll(5) { s.push(" (pad \"$p\" smd trapezoid (at $p 0.3) (size 1 1) (rect_delta 0.2 0) (layers \"$layer\") $pad_net)") }
+            s.push(" (fp_line (start -1 0) (end 1 0.5) $stroke (layer \"F.SilkS\")))")
+            s
+        }
+        2 | 3 | 4 => "(segment (start $x $y) (end ${d.roll(90)} ${d.roll(70)}) (width 0.2) (layer \"$layer\") $net $own)",
+        5 => "(via (at $x $y) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") $net $own)",
+        6 => "(zone $net (net_name \"N$k\") (layer \"$layer\") $own (hatch edge 0.5) (polygon (pts (xy $x $y) (xy ${x + 9} $y) (xy ${x + 9} ${y + 1 + d.roll(9)}))) (filled_polygon (layer \"$layer\") (pts (xy $x $y) (xy ${x + 8} $y) (xy ${x + 8} ${y + 1}))))",
+        7 => "(gr_text \"T$n\" (at $x $y 30) (layer \"F.SilkS\") $own (effects (font (size 1.5 1.2) (thickness 0.2))))",
+        8 => "(group \"g$n\" ${if version < 20240108 { "(id $id)" } else { own.clone() }} (members))",
+        _ => "(gr_poly (pts (xy $x $y) (xy ${x + 3} $y) (xy ${x + 3} ${y + 3}) ${if d.roll(2) == 0 { "(xy $x ${y + 2})" } else { "" }}) $stroke (layer \"Edge.Cuts\") $own)",
+    }
+}
+
+priv fn letters(s: kicad_scene.Scene, off: u32, len: u32) -> str { std.text.from_utf8_lossy(s.strings.view_of()[off.to_u64()..(off + len).to_u64()]) }
+
+/// The first thing that two scenes say differently, "" when nothing.
+priv fn unlike(a: kicad_scene.Scene, b: kicad_scene.Scene) -> str {
+    if a.items.len() != b.items.len() || a.prims.len() != b.prims.len() { return "${a.items.len()} items ${a.prims.len()} prims, ${b.items.len()} ${b.prims.len()}" }
+    for i in 0..a.items.len() {
+        let (p, q) = (a.items[i], b.items[i])
+        if p.uuid_hi != q.uuid_hi || p.uuid_lo != q.uuid_lo || p.kind != q.kind || p.parent != q.parent || p.layer != q.layer || p.angle != q.angle || p.flags != q.flags ||
+           p.first_prim != q.first_prim || p.prim_count != q.prim_count || p.at_x != q.at_x || p.at_y != q.at_y || p.x0 != q.x0 || p.y0 != q.y0 || p.x1 != q.x1 || p.y1 != q.y1 ||
+           letters(a, p.name_off, p.name_len) != letters(b, q.name_off, q.name_len) || letters(a, p.net_off, p.net_len) != letters(b, q.net_off, q.net_len) { return "item $i" }
+    }
+    for i in 0..a.prims.len() {
+        let (p, q) = (a.prims[i], b.prims[i])
+        if p.kind != q.kind || p.layer != q.layer || p.item != q.item || p.flags != q.flags || p.count != q.count || p.width != q.width ||
+           p.x0 != q.x0 || p.y0 != q.y0 || p.x1 != q.x1 || p.y1 != q.y1 || p.x2 != q.x2 || p.y2 != q.y2 { return "prim $i" }
+        if p.kind == kicad_scene.TEXT { if letters(a, p.first, p.count) != letters(b, q.first, q.count) { return "text $i" } }
+        if p.kind != kicad_scene.POLYGON && p.kind != kicad_scene.POLYLINE && p.kind != kicad_scene.BEZIER { continue }
+        for k in 0..p.count.to_u64() {
+            let (u, v) = (a.points[p.first.to_u64() + k], b.points[q.first.to_u64() + k])
+            if u.x != v.x || u.y != v.y { return "points of $i" }
+        }
+    }
+    ""
+}
+
+/// The same for what is found in them.
+priv fn found_unlike(mut a: kicad_scene.Scene, b: kicad_scene.Scene, mut d: Dice) -> str {
+    let want: Option<kicad_geom.Box> = .None
+    for t in b.items {
+        if t.parent != kicad_scene.NONE || t.prim_count == 0 { continue }
+        let at = kicad_geom.Box { lo: kicad_geom.Point { x: t.x0, y: t.y0 }, hi: kicad_geom.Point { x: t.x1, y: t.y1 } }
+        want = .Some(if want is .Some(w) { kicad_geom.merge(w, at) } else { at })
+    }
+    if kicad_scene.cover(a) != want { return "cover" }
+    kicad_scene.ready(mut a)
+    if kicad_scene.cover(a) != want { return "cover when ready" }
+    for _ in 0..4 {
+        let (x, y) = (d.roll(90).to_i64() * 1_000_000, d.roll(70).to_i64() * 1_000_000)
+        let far = d.roll(30).to_i64() * 1_000_000
+        if kicad_scene.within(a, x, y, x + far, y + far, far % 2 == 0) != kicad_scene.within(b, x, y, x + far, y + far, far % 2 == 0) { return "within" }
+        if kicad_scene.pick(a, x, y, 900_000, []) != kicad_scene.pick(b, x, y, 900_000, []) { return "pick" }
+    }
+    ""
+}
+
+/// One edit of any kind of item `n`, or the item anew when it is gone.
+priv fn disturb(mut s: Session, mut d: Dice, tx: u64, version: u64, n: u64) {
+    let id = nid(n)
+    let (hi, lo) = kicad_scene.uuid_parts(id)
+    let .Some(now) = staged(s, tx, id) else { return stage(mut s, 0, id, thing(mut d, version, n, id)) }
+    let (dx, dy) = (d.roll(9_000_000).to_i64() - 4_000_000, d.roll(9_000_000).to_i64() - 4_000_000)
+    match d.roll(9) {
+        0 | 1 | 2 => { let _ = turn(mut s, tx, hi, lo, 0, 0, 0, dx, dy) }
+        3 => { let _ = turn(mut s, tx, hi, lo, 90_000_000, 40_000_000, 30_000_000, 0, 0) }
+        4 => { let _ = remove(mut s, tx, hi, lo) }
+        5 => stage(mut s, 0, id, kicad_scene.moved(now, dx, dy, version < 20260616) ?? now),
+        // To the other side, without mirroring: the layers are what matters here.
+        6 => stage(mut s, 0, id, now.replace("\"F.Cu\"", "\"X\"").replace("\"B.Cu\"", "\"F.Cu\"").replace("\"X\"", "\"B.Cu\"")),
+        7 => stage(mut s, 0, id, now.replace("\"R$n\"", "\"R$n$n\"").replace("0.2", "0.3")),
+        _ => stage(mut s, 0, id, thing(mut d, version, n, id)),
+    }
+}
+
+priv fn whole_text(s: Session) -> str {
+    let t = text_of(s) ?? ""
+    if s.scene.version < 20200922 { kicad_cli.plot.known_layers(t) } else { t }
+}
+
+priv fn random_board(mut d: Dice, version: u64, count: u64) -> str {
+    let (back, silk, edge) = if version >= 20241229 { ("2", "5", "25") } else { ("31", "37", "44") }
+    let s = "(kicad_pcb (version $version) (layers (0 \"F.Cu\" signal) ($back \"B.Cu\" signal) ($silk \"F.SilkS\" user) ($edge \"Edge.Cuts\" user))"
+    if version < 20251101 { s.push(" (net 0 \"\") (net 1 \"N1\") (net 2 \"N2\")") }
+    for n in 0..count {
+        s.push("\n${thing(mut d, version, n, nid(n))}")
+        // One without an id now and then, which nothing can name.
+        if n % 7 == 3 { s.push("\n(gr_line (start $n 0) (end 0 $n) (width 0.1) (layer \"Edge.Cuts\"))") }
+    }
+    s.push("\n${thing(mut d, version, 3, nid(900))}\n${thing(mut d, version, 3, nid(900))})")
+    s
+}
+
+test "after any edits, undone and redone, the scene is that of the whole text" {
+    provide { std.sys.Host } {
+        for version in [20171130u64, 20200922, 20211014, 20221018, 20240108, 20241229, 20251101, 20261031] {
+            for seed in 0..6u64 {
+                let d = Dice { at: version * 31 + seed }
+                let count = 12 + d.roll(60)
+                let s = seat(random_board(mut d, version, count))?
+                assert version >= 20200922 || refresh(mut s)
+                let rev: u64 = 0
+                for round in 0..40u64 {
+                    let what = d.roll(8)
+                    if what < 5 {
+                        let tx = begin(mut s, "", "edit")
+                        // Few mostly, then nearly all.
+                        let many = if what == 4 { count } else { 1 + d.roll(5) }
+                        for _ in 0..many {
+                            let n = d.roll(count + 20)
+                            disturb(mut s, mut d, tx, version, n)
+                        }
+                        let want: Vec<kicad_doc.Region> = []
+                        for k in 0..s.txs[0].edits.len() { claimed(s, k, mut want) }
+                        let before = kicad_doc.sequence(s.source.doc)
+                        let code = commit(mut s, tx, mut rev)
+                        assert code == OK
+                        if rev > before {
+                            let c = kicad_doc.changes(s.source.doc, rev - 1)
+                            // Edits that come to nothing are left out of the step, so only the full list compares.
+                            if c[0].regions.len() == want.len() { assert c[0].regions == want }
+                            else { for r in c[0].regions { assert want.contains(r) } }
+                        }
+                    } else { let _ = step(mut s, "", what < 7) }
+                    // Several steps at once, too.
+                    if d.roll(3) == 0 { continue }
+                    let wholes = s.wholes
+                    assert refresh(mut s) && (version < 20200922 || s.wholes == wholes)
+                    let text = whole_text(s)
+                    let fresh = kicad_scene.build(text.clone())?
+                    assert unlike(s.scene, fresh) == ""
+                    assert found_unlike(mut s.scene, fresh, mut d) == ""
+                }
+                // All the way back gives the bytes of the file.
+                while kicad_doc.undo_count(s.source.doc) > 0 { assert step(mut s, "", true) == OK }
+                assert text_of(s) == .Some(s.source.text.clone())
+                while kicad_doc.redo_count(s.source.doc) > 0 { assert step(mut s, "", false) == OK }
+                let fresh = { assert refresh(mut s); kicad_scene.build(whole_text(s))? }
+                assert unlike(s.scene, fresh) == "" && found_unlike(mut s.scene, fresh, mut d) == ""
+            }
+        }
+    }
+}
+
+test "undoing a move slides the item back, and undoing a delete puts it where it was" {
+    provide { std.sys.Host } {
+        let d = Dice { at: 5 }
+        let s = seat(random_board(mut d, 20261031, 40))?
+        let rev: u64 = 0
+        let (hi, lo) = kicad_scene.uuid_parts(nid(10))
+        let tx = begin(mut s, "", "move")
+        assert turn(mut s, tx, hi, lo, 0, 0, 0, 7, 8) == OK && commit(mut s, tx, mut rev) == OK && refresh(mut s)
+        for back in [true, false] {
+            let from = kicad_doc.sequence(s.source.doc)
+            assert step(mut s, "", back) == OK
+            let told = kicad_doc.deltas(mut s.source, from) ?? []
+            assert told.len() == 1 && told[0].text is .None && told[0].shift == .Some(if back { kicad_doc.Shift { x: -7, y: -8 } } else { kicad_doc.Shift { x: 7, y: 8 } })
+            assert refresh(mut s) && s.wholes == 0
+        }
+        let cut = begin(mut s, "", "delete")
+        for n in [0u64, 4, 5, 6, 39] { let (h, l) = kicad_scene.uuid_parts(nid(n)); assert remove(mut s, cut, h, l) == OK }
+        assert commit(mut s, cut, mut rev) == OK && refresh(mut s)
+        assert step(mut s, "", true) == OK && refresh(mut s) && s.wholes == 0
+        assert unlike(s.scene, kicad_scene.build(whole_text(s))?) == ""
+    }
+}

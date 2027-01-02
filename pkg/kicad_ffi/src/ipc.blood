@@ -68,7 +68,7 @@ priv fn join(mut desk: Desk, doc: u64, path: str) -> i32 needs { std.sys.Fs, std
     if other && r.is_ok() {
         // Another document is in its place, whose revisions may have the same numbers.
         s.fresh = false
-        s.shown = kicad_doc.sequence(s.source.doc) + 1
+        s.shown = std.u64.MAX
         s.routing.clear()
         s.ready.clear()
         s.answers.clear()

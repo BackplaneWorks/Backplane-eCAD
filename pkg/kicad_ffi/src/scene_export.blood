@@ -33,10 +33,21 @@ priv struct Ready { revision: u64, since: u64, format: u32, bytes: std.bytes.Byt
 priv struct Cut {
     delta: bool
     base: u64
+    /// In the order of the scene.
     items: Vec<u32>
-    /// New index of each item, NONE for one that stays home.
-    place: Vec<u32>
     removed: Vec<Uuid>
+}
+
+/// The new index of an item that goes out.
+priv fn place(c: Cut, item: u32) -> u32 {
+    if !c.delta { return item }
+    let (lo, hi) = (0u64, c.items.len())
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if c.items[m] < item { lo = m + 1 } else { hi = m }
+    }
+    if lo < c.items.len() { if c.items[lo] == item { return lo.to_u32() } }
+    kicad_scene.NONE
 }
 
 /// Scene of the document, or what changed after revision `since`. The reply
@@ -65,7 +76,7 @@ priv fn export_scene(mut s: Session, format: u32, since: u64, mut out: [u8], mut
     let kept = !s.ready.is_empty() && s.ready[0].revision == now && s.ready[0].since == since && s.ready[0].format == format
     if !kept {
         s.ready.clear()
-        let c = cut(s, since)
+        let c = cut(mut s, since)
         let b = if format == SCENE_BINARY { pack(s.scene, c, now) } else { tell(s.scene, c, now, format == SCENE_CBOR) }
         s.ready.push(Ready { revision: now, since, format, bytes: move b })
     }
@@ -74,8 +85,8 @@ priv fn export_scene(mut s: Session, format: u32, since: u64, mut out: [u8], mut
     code
 }
 
-priv fn cut(s: Session, since: u64) -> Cut {
-    let c = Cut { delta: false, base: 0, items: [], place: [], removed: [] }
+priv fn cut(mut s: Session, since: u64) -> Cut {
+    let c = Cut { delta: false, base: 0, items: [], removed: [] }
     let n = s.scene.items.len()
     if since <= kicad_doc.sequence(s.source.doc) && !kicad_doc.lost(s.source.doc, since) {
         let touched: Set<(u64, u64)> = Set.new()
@@ -84,34 +95,19 @@ priv fn cut(s: Session, since: u64) -> Cut {
                 for id in list { touched.insert(halves(id)) }
             }
         }
-        let there: Set<(u64, u64)> = Set.new()
-        let take: Vec<bool> = Vec.with_capacity(n)
-        for i in 0..n {
-            let t = s.scene.items[i]
-            if t.parent != kicad_scene.NONE {
-                let up = take[t.parent.to_u64()]
-                take.push(up)
-                continue
-            }
-            let hit = touched.contains((t.uuid_hi, t.uuid_lo))
-            if hit { there.insert((t.uuid_hi, t.uuid_lo)) }
-            take.push(hit)
-        }
         c.delta = true
         c.base = since
+        let found: Vec<(u64, u64)> = []
         for u in touched.items_view() {
             c.removed.push(Uuid { hi: u.0, lo: u.1 })
+            if kicad_scene.whereabouts(mut s.scene, u.0, u.1) is .Some(r) { found.push(r) }
             // Still in the document yet drawn nowhere by itself: a definition,
-            // which other items are drawn with.
-            if !there.contains(u) && kicad_doc.item(s.source.doc, kicad_scene.uuid_text(u.0, u.1)).is_some() { c.delta = false }
+            // which other items are drawn with. Or there are several of it.
+            else if kicad_doc.item(s.source.doc, kicad_scene.uuid_text(u.0, u.1)).is_some() { c.delta = false }
         }
         if c.delta {
-            for i in 0..n {
-                if take[i] {
-                    c.place.push(c.items.len().to_u32())
-                    c.items.push(i.to_u32())
-                } else { c.place.push(kicad_scene.NONE) }
-            }
+            found.sort_by { a, b => a.0.cmp(b.0) }
+            for r in found { for i in r.0..r.1 { c.items.push(i.to_u32()) } }
             return c
         }
         c.base = 0
@@ -119,7 +115,6 @@ priv fn cut(s: Session, since: u64) -> Cut {
     }
     for i in 0..n {
         c.items.push(i.to_u32())
-        c.place.push(i.to_u32())
     }
     c
 }
@@ -179,7 +174,7 @@ priv fn pack(s: kicad_scene.Scene, c: Cut, revision: u64) -> std.bytes.Bytes {
         b.push_u64_le(t.uuid_lo)
         for v in [t.x0, t.y0, t.x1, t.y1, t.at_x, t.at_y] { i64_le(mut b, v) }
         b.push_u32_le(t.kind)
-        b.push_u32_le(if t.parent == kicad_scene.NONE { t.parent } else { c.place[t.parent.to_u64()] })
+        b.push_u32_le(if t.parent == kicad_scene.NONE { t.parent } else { place(c, t.parent) })
         i32_le(mut b, t.layer)
         i32_le(mut b, t.angle)
         let n = own(s, k).to_u32()
@@ -201,7 +196,7 @@ priv fn pack(s: kicad_scene.Scene, c: Cut, revision: u64) -> std.bytes.Bytes {
             if q.item != k { continue }
             b.push_u32_le(q.kind)
             i32_le(mut b, q.layer)
-            b.push_u32_le(c.place[k.to_u64()])
+            b.push_u32_le(place(c, k))
             b.push_u32_le(q.flags)
             for v in [q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.width] { i64_le(mut b, v) }
             if uses_points(q.kind) {
@@ -354,7 +349,7 @@ priv fn tell(s: kicad_scene.Scene, c: Cut, revision: u64, cbor: bool) -> std.byt
         words_of(mut p, if t.uuid_hi == 0 && t.uuid_lo == 0 { "" } else { kicad_scene.uuid_text(t.uuid_hi, t.uuid_lo) })
         number(mut p, "kind", t.kind.to_i64())
         key(mut p, "parent")
-        if t.parent == kicad_scene.NONE { simple(mut p, 0xf6, "null") } else { whole(mut p, c.place[t.parent.to_u64()].to_i64()) }
+        if t.parent == kicad_scene.NONE { simple(mut p, 0xf6, "null") } else { whole(mut p, place(c, t.parent).to_i64()) }
         number(mut p, "layer", t.layer.to_i64())
         number(mut p, "angle", t.angle.to_i64())
         key(mut p, "at")
@@ -385,7 +380,7 @@ priv fn tell(s: kicad_scene.Scene, c: Cut, revision: u64, cbor: bool) -> std.byt
             open(mut p, true, if more { 7 } else { 6 })
             number(mut p, "kind", q.kind.to_i64())
             number(mut p, "layer", q.layer.to_i64())
-            number(mut p, "item", c.place[k.to_u64()].to_i64())
+            number(mut p, "item", place(c, k).to_i64())
             number(mut p, "flags", q.flags.to_i64())
             number(mut p, "width", q.width)
             key(mut p, "xy")

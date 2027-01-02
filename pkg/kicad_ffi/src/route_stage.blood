@@ -71,7 +71,7 @@ priv fn stage_route(mut s: Session, input: str, mut out: [u8], mut needed: u64) 
     let reply = "{\"ok\":$good,\"uuids\":${std.json.encode(ids)},\"hits\":${std.json.encode(hits)}}"
     let code = copy_bytes(reply, mut out, mut needed)
     if code != OK || !good { return code }
-    for id in r.remove { s.txs[k].edits.push(kicad_doc.Edit { id: id.clone(), value: .None }) }
+    for id in r.remove { add_edit(mut s.txs[k], kicad_doc.Edit { id: id.clone(), value: .None }) }
     for i in 0..ids.len() { stage(mut s, k, ids[i], texts[i].clone()) }
     OK
 }

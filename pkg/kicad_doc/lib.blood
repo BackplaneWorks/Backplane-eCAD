@@ -5,14 +5,23 @@ pub struct Item {
     pub fields: Map<str, str>
 }
 
+/// How far an item went, in nanometres.
+@derive(Copy, Eq)
+pub struct Shift { pub x: i64, pub y: i64 }
+
 pub struct Edit {
     // Supplied by the scene adapter, in old and proposed coordinates.
     pub regions: Vec<Region> = []
     pub id: str
     pub value: Option<Item>
+    /// Set when `value` is the committed item of this id moved that far and not changed otherwise,
+    /// so that a scene can move it as well instead of drawing it anew. Who makes the edit vouches for it.
+    pub shift: Option<Shift> = .None
 }
 
 pub struct Change {
+    /// How far each of `modified` was moved, in the same order. Empty when none was only moved.
+    pub shifts: Vec<Option<Shift>> = []
     pub regions: Vec<Region>
     pub dirty_bbox: Option<Region>
     pub touched_nets: Vec<str>
@@ -59,7 +68,14 @@ priv struct Pending {
     edit: Edit
 }
 
+/// When an item first came that was not there on opening: the revision, and a count over all of them.
+@derive(Copy)
+priv struct Birth { seq: u64, n: u64 }
+
 pub struct Document {
+    /// Of every item that came since, also of one that is gone: `render` keeps them in this order,
+    /// so that undoing a delete puts the item back where it was.
+    born: Map<str, Birth> = Map.new()
     coedit_undo: bool = false
     // Sheets and symbol libraries: definitions are items, by definition_id.
     definitions: bool = false
@@ -94,6 +110,19 @@ pub fn new() -> Document {
 
 pub fn item(doc: Document, id: str) -> Option<Item> { doc.items.lookup(id) }
 pub fn sequence(doc: Document) -> u64 { doc.seq }
+/// The serialized text of an item, without copying it.
+pub fn sexpr(doc: Document, id: str) -> Option<view str> from { doc } {
+    if doc.items.get_view(id) is .Some(v) { return v.fields.get_view("sexpr") }
+    .None
+}
+/// The revision that last wrote this item, 0 for none since the document was opened.
+pub fn written(doc: Document, id: str) -> u64 {
+    if doc.writes.get_view(id) is .Some(w) { return w.seq }
+    0
+}
+/// How many steps there are to undo and to redo, whoever made them.
+pub fn undo_count(doc: Document) -> u64 { doc.history.len() }
+pub fn redo_count(doc: Document) -> u64 { doc.future.len() }
 pub fn pending_count(doc: Document) -> u64 { doc.pending.len() }
 
 pub fn valid_uuid(id: str) -> bool {
@@ -138,7 +167,7 @@ priv fn notify(mut doc: Document, actor: str, kind: str, id: str) {
 priv enum ApplyMode { Commit, Undo, Redo }
 
 // Apply an already validated group and produce its inverse.
-priv fn apply(mut doc: Document, g: Group, rebased: bool, mode: ApplyMode) -> Group {
+priv fn apply(mut doc: Document, move g: Group, rebased: bool, mode: ApplyMode) -> Group {
     // Keep the historical undo flag true for both directions.
     let undoing = !(mode is .Commit)
     let cleared = !undoing && discard_redo(mut doc, g)
@@ -150,29 +179,48 @@ priv fn apply(mut doc: Document, g: Group, rebased: bool, mode: ApplyMode) -> Gr
         replay_of: if undoing { g.seq } else { 0 }, redo: mode is .Redo, redo_cleared: cleared
     }
     let inverse: Vec<Edit> = []
+    let slid = false
+    for e in g.edits { if e.shift is .Some(_) { slid = true; break } }
     let seen_nets: Set<str> = Set.new()
     let expected: Vec<u64> = []
     let restore_versions: Vec<u64> = []
     for i in 0..g.edits.len() {
-        let e = g.edits[i]
-        let previous = doc.versions.get(e.id) ?? 0
+        let id = g.edits[i].id.clone()
+        let shift = g.edits[i].shift
+        let stays = g.edits[i].value.is_some()
+        let next = std.mem.replace(mut g.edits[i].value, .None) ?? Item { fields: Map.new() }
+        let previous = doc.versions.get(id) ?? 0
         let version = if undoing { g.restore_versions[i] } else { doc.seq }
         restore_versions.push(previous)
         expected.push(version)
-        doc.versions.insert(e.id.clone(), version)
-        doc.writes.insert(e.id.clone(), Stamp { seq: doc.seq, actor: g.actor.clone() })
-        // An item that stays keeps its place: `render` puts new ones after the file's in this order.
-        let old = if e.value.is_some() { doc.items.lookup(e.id) } else { doc.items.remove(e.id) }
-        collect_nets(mut c.touched_nets, mut seen_nets, old)
-        collect_nets(mut c.touched_nets, mut seen_nets, e.value)
-        if e.value is .Some(v) {
-            if old is .Some(_) { c.modified.push(e.id.clone()) }
-            else { c.created.push(e.id.clone()) }
-            let next = v.clone()
-            if !undoing && old is .Some(previous) { invalidate_glyphs(mut next, previous) }
-            doc.items.insert(e.id.clone(), move next)
-        } else { c.deleted.push(e.id.clone()) }
-        inverse.push(Edit { id: e.id.clone(), value: move old })
+        doc.versions.insert(id.clone(), version)
+        doc.writes.insert(id.clone(), Stamp { seq: doc.seq, actor: g.actor.clone() })
+        let known = false
+        if doc.items.get_view(id) is .Some(old) {
+            known = true
+            collect_nets(mut c.touched_nets, mut seen_nets, old)
+            if stays && !undoing { invalidate_glyphs(mut next, old) }
+        }
+        // One that only moved has the nets it had.
+        if stays && (shift is .None || !known) { collect_nets(mut c.touched_nets, mut seen_nets, next) }
+        let back: Option<Shift> = .None
+        let old: Option<Item> = .None
+        if stays {
+            if known {
+                c.modified.push(id.clone())
+                if slid { c.shifts.push(shift) }
+                if shift is .Some(d) { back = .Some(Shift { x: 0 - d.x, y: 0 - d.y }) }
+            }
+            else {
+                c.created.push(id.clone())
+                if !doc.born.contains(id) { doc.born.insert(id.clone(), Birth { seq: doc.seq, n: doc.born.len() + 1 }) }
+            }
+            old = doc.items.replace(id.clone(), move next)
+        } else {
+            old = doc.items.remove(id)
+            c.deleted.push(id.clone())
+        }
+        inverse.push(Edit { id: move id, value: move old, shift: back })
     }
     if doc.log.len() == 4096 {
         doc.log[(doc.seq - 1) % 4096] = move c
@@ -194,8 +242,8 @@ priv fn discard_redo(mut doc: Document, g: Group) -> bool {
     doc.future.len() < before
 }
 
-priv fn commit(mut doc: Document, g: Group, rebased: bool) {
-    let inverse = apply(mut doc, g, rebased, .Commit)
+priv fn commit(mut doc: Document, move g: Group, rebased: bool) {
+    let inverse = apply(mut doc, move g, rebased, .Commit)
     doc.history.push(move inverse)
 }
 

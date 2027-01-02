@@ -596,6 +596,7 @@ priv fn blank_rules() -> Rules {
 pub fn route_local(b: pcbnew.board.Board,dru: str,root: std.json.Value) -> Option<Rules> {
     let r = blank_rules()
     assign(mut r,b,root)
+    r.ties = Vec.with_capacity(b.items.len() + 2)
     for i in 0..b.items.len() { r.ties.push(tie_nets(b,i)) }
     assign_components(mut r,b,root)
     load(mut r,b,dru)

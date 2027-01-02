@@ -70,13 +70,22 @@ pub fn atomic(mut doc: Document, expected: u64, actor: str, description: str, ed
 }
 
 pub fn atomic_at(mut doc: Document, expected: u64, actor: str, description: str, edits: [Edit], regions: [Region], now: u64) -> Outcome {
+    let own: Vec<Edit> = Vec.with_capacity(edits.len())
+    for e in edits { own.push(e.clone()) }
+    atomic_owned(mut doc, expected, actor, description, move own, regions, now)
+}
+
+/// The same with the edits handed over, which spares a copy of every text.
+pub fn atomic_owned(mut doc: Document, expected: u64, actor: str, description: str, move edits: Vec<Edit>, regions: [Region], now: u64) -> Outcome {
     advance_time(mut doc, now)
     if expected > doc.seq { return outcome(doc, "STALE", 0) }
     if doc.barrier.seq > expected { return conflict(doc, "STALE", "", doc.barrier, expected) }
     let boxes = envelopes(edits, regions)
     if blocked(doc, actor, edits, boxes, expected) is .Some(failure) { return failure.clone() }
-    let staged: Map<str, Edit> = Map.new()
-    for e in edits {
+    // The last edit of each item.
+    let staged: Map<str, u64> = Map.new()
+    for k in 0..edits.len() {
+        let e = edits[k]
         if !valid_root_edit(doc, e) { return outcome(doc, "INVALID_ITEM", 0) }
         if doc.ambiguous.contains(e.id) || !valid_uuid(e.id) { return outcome(doc, "INVALID_ID", 0) }
         if doc.writes.get_view(e.id) is .Some(w) {
@@ -85,24 +94,29 @@ pub fn atomic_at(mut doc: Document, expected: u64, actor: str, description: str,
         if doc.held.contains(e.id) || (doc.defer_deletes && e.value is .None) {
             return outcome(doc, "BUSY", 0)
         }
-        if e.value is .Some(v) {
+        if e.shift is .Some(_) && e.value is .Some(_) && doc.items.contains(e.id) {
+            // The committed item elsewhere is as good as it was.
+        } else if e.value is .Some(v) {
             if doc.file_backed || v.fields.contains("sexpr") {
                 // Empty when the last net chain of a schematic goes: they stand there one by one.
                 let text = checked(v, e.id, 0, doc.sheet, doc.multi_root) ?? return outcome(doc, "INVALID_ITEM", 0)
                 if !doc.definitions && definition_name(text) is .Some(_) { return outcome(doc, "INVALID_ITEM", 0) }
             }
         } else {
-            let present = if staged.get_view(e.id) is .Some(last) {
-                last.value is .Some(_)
+            let present = if staged.lookup(e.id) is .Some(last) {
+                edits[last].value is .Some(_)
             } else { doc.items.contains(e.id) }
             if !present { return outcome(doc, "MISSING_ITEM", 0) }
         }
-        staged.insert(e.id.clone(), e.clone())
+        staged.insert(e.id.clone(), k)
     }
     let ready: Vec<Edit> = []
     for key in staged.keys_view() {
-        if staged.get_view(key) is .Some(e) {
-            if !unchanged(doc, e) { ready.push(e.to_owned()) }
+        if staged.lookup(key) is .Some(k) {
+            if !unchanged(doc, edits[k]) {
+                let value = std.mem.replace(mut edits[k].value, .None)
+                ready.push(Edit { regions: std.mem.replace(mut edits[k].regions, []), id: key.clone(), value: move value, shift: edits[k].shift })
+            }
         }
     }
     if orphan(doc, ready) is .Some(id) {

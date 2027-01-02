@@ -41,6 +41,8 @@ pub struct BoardIndex {
     priv shadowed: Set<u64> = Set.new(),
     priv delta: kicad_geom.RTree = kicad_geom.pack([]),
     priv limits: BoardLimits = BoardLimits { copper:-1,edge:-1,hole:-1 },
+    // Only the rules are read so far. `pack_index` puts the obstacles in, before the first search for one.
+    priv loose: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -190,6 +192,8 @@ pub fn update_board_index(mut idx: BoardIndex, b: pcbnew.board.Board,
 }
 
 priv fn update_slots(mut idx: BoardIndex,b: pcbnew.board.Board,upserts: Vec<u64>,deletes: Vec<u64>) -> bool {
+    // What is packed later is packed from the board of then.
+    if idx.loose { return true }
     let dirty: Set<u64> = Set.new()
     for i in upserts {
         if i >= b.items.len() || !dirty.insert(i) { return false }
@@ -542,6 +546,8 @@ pub struct Snapshot {
     priv local_index: Vec<BoardIndex> = [],
     priv local_rules: str = "",
     priv local_project: str = "",
+    /// `local_index` is good for sizes alone: a search needs the project read in full.
+    priv local_bare: bool = false,
     priv move_ids: Map<str,u64> = Map.new(),
     priv appended: u64 = 0,
     priv deleted: Vec<Vec<(u64,pcbnew.board.Item)>> = [],
@@ -554,32 +560,49 @@ pub fn snapshot(move board: pcbnew.board.Board) -> Snapshot {
         limits: BoardLimits { copper: -1, edge: -1, hole: -1 } }
 }
 
-// Keep the source revision independent of the selected project. Resolve the
-// net classes and index reach under exactly the setup used by query_shape.
+// Obstacles and rules for a collision query, under exactly the setup used by query_shape.
 priv fn local_index(mut snap: Snapshot,q: BoardQuery) -> bool {
+    if !local_ruled(mut snap,q,false) { return false }
+    if !snap.local_index[0].loose { return true }
+    let original = snap.board.setup.clone()
+    snap.board.setup = snap.local_setup[0].clone()
+    pack_index(mut snap.local_index[0],snap.board)
+    snap.board.setup = move original
+    true
+}
+
+// Keep the source revision independent of the selected project. Resolve the
+// net classes alone: `route.sizes` asks nothing of the obstacles, nor of what a
+// project makes of letters and of vias without a hole (`bare`).
+priv fn local_ruled(mut snap: Snapshot,q: BoardQuery,bare: bool) -> bool {
     if !snap.local_index.is_empty() && snap.local_rules == q.rules && snap.local_project == q.project &&
        snap.local_index[0].limits == limits_of(q) {
+        if snap.local_bare && !bare { return false }
         set_candidate_via(mut snap.local_index[0],q)
         return true
     }
     let root = std.json.Value.parse(if q.project.is_empty() { "{}" } else { q.project }) catch { std.json.Bad { .. } => { return false } }
+    let whole = true
     if root.get_view("text_variables") is .Some(vars) {
-        if vars is .Object { keys, values } { if keys.len() > 0 || !snap.board.symbols.is_empty() { return false } }
+        if vars is .Object { keys, values } { if keys.len() > 0 || !snap.board.symbols.is_empty() { whole = false } }
     }
     if root.get_view("component_class_settings") is .Some(classes) {
         if classes.get_view("assignments") is .Some(rows) && rows.len() > 0 { return false }
     }
     // Only a full read of the project gives such vias their hole.
-    if !q.project.is_empty() { for v in snap.board.vias { if v.default_drill { return false } } }
+    if !q.project.is_empty() { for v in snap.board.vias { if v.default_drill { whole = false; break } } }
+    // A rule may name a text variable.
+    if !whole && (!bare || q.rules.contains("$$")) { return false }
     let original = snap.board.setup.clone()
     pcbnew.board.apply_project_setup(mut snap.board.setup,root)
     let ready = false
     if pcbnew.rules.route_local(snap.board,q.rules,root) is .Some(r) {
         if r.notes.is_empty() {
-            snap.local_index = [compiled_index(snap.board,q,move r)]
+            snap.local_index = [loose_index(q,move r)]
             snap.local_setup = [snap.board.setup.clone()]
             snap.local_rules = q.rules.clone()
             snap.local_project = q.project.clone()
+            snap.local_bare = !whole
             ready = true
         }
     }
@@ -599,6 +622,7 @@ pub fn snapshot_preview(mut snap: Snapshot, walk_mode: bool, input: str) -> Opti
         return .Some(std.json.encode(pushed))
     }
     if configured(q) && !snap.configured.is_empty() && matches_query(snap.configured[0],q) {
+        pack_rules(mut snap.configured[0])
         return configured_preview(mut snap.configured[0],walk_mode,move q)
     }
     if configured(q) && local_index(mut snap,q) {
@@ -621,14 +645,21 @@ priv fn matches_query(state: RuleBoard,q: BoardQuery) -> bool {
         state.index.limits == limits_of(q)
 }
 
+/// The rules of `q` over the whole board, without its obstacles.
+priv fn prepare_rules(mut snap: Snapshot,q: BoardQuery) -> bool {
+    if snap.configured.is_empty() || !matches_query(snap.configured[0],q) {
+        let .Some(state) = configure_rules(snap.board,q) else { return false }
+        snap.configured = [move state]
+    }
+    set_candidate_via(mut snap.configured[0].index,q)
+    true
+}
+
 priv fn prepare_snapshot(mut snap: Snapshot,q: BoardQuery) -> bool {
     let limits = limits_of(q)
-    if !q.rules.is_empty() || !q.project.is_empty() || q.drill > 0 {
-        if snap.configured.is_empty() || !matches_query(snap.configured[0],q) {
-            let .Some(state) = configure(snap.board,q) else { return false }
-            snap.configured = [move state]
-        }
-        set_candidate_via(mut snap.configured[0].index,q)
+    if configured(q) {
+        if !prepare_rules(mut snap,q) { return false }
+        pack_rules(mut snap.configured[0])
         return true
     }
     if snap.limits != limits {
@@ -920,10 +951,12 @@ pub fn splice_tracks(mut snap: Snapshot, remove: [str], add: [NewTrack]) -> bool
         nets.push(net)
     }
     if add.len() > 0 {
-        for i in 0..first { if ids.contains(snap.board.items[i].uuid) { return false } }
+        index_ids(mut snap)
+        for c in add { if snap.move_ids.lookup(c.uuid) is .Some(i) { if i < first || i == pcbnew.board.NONE { return false } } }
     }
     let drops: Vec<u64> = []
     for j in add.len()..std.num.max(add.len(),remove.len()) { drops.push(first+j) }
+    if !snap.move_ids.is_empty() { for id in remove { let _ = snap.move_ids.remove(id) } }
     for _ in 0..remove.len() {
         let _ = try snap.board.items.pop()
         let _ = try snap.board.geo.prims.pop()
@@ -943,8 +976,8 @@ pub fn splice_tracks(mut snap: Snapshot, remove: [str], add: [NewTrack]) -> bool
             ha:zero,hb:zero,hole:pcbnew.geom.Span {}
         })
         slots.push(first+j)
+        if !snap.move_ids.is_empty() { snap.move_ids.insert(c.uuid.clone(),first+j) }
     }
-    snap.move_ids = Map.new()
     snap.appended = snap.appended-remove.len()+add.len()
     if snap.limits.copper >= 0 { let _ = update_slots(mut snap.index,snap.board,slots,drops) }
     if !snap.local_index.is_empty() {
@@ -1035,7 +1068,21 @@ pub fn restore_tracks(mut snap: Snapshot, ids: [str]) -> bool {
 }
 
 priv fn remap_items(mut snap: Snapshot, slots: Vec<u64>, restored: Vec<u64>) {
-    snap.move_ids = Map.new()
+    if !snap.move_ids.is_empty() {
+        let gone: Vec<str> = []
+        let went: Vec<(str,u64)> = []
+        for id in snap.move_ids.keys_view() {
+            let .Some(i) = snap.move_ids.lookup(id) else { continue }
+            if i == pcbnew.board.NONE || slots[i] == i { continue }
+            if slots[i] == pcbnew.board.NONE { gone.push(id.clone()) } else { went.push((id.clone(),slots[i])) }
+        }
+        for id in gone { let _ = snap.move_ids.remove(id) }
+        for w in went { snap.move_ids.insert(w.0.clone(),w.1) }
+        for i in restored {
+            let id = snap.board.items[i].uuid.lower()
+            snap.move_ids.insert(id.clone(),if snap.move_ids.contains(id) { pcbnew.board.NONE } else { i })
+        }
+    }
     for fp in mut snap.board.fps {
         fp.item = slots[fp.item]
         fp.first = fp.item+1
@@ -1061,6 +1108,7 @@ priv fn remap_items(mut snap: Snapshot, slots: Vec<u64>, restored: Vec<u64>) {
 // Preserve tree entry numbers. Retired entries and previously shadowed
 // base obstacles use a sentinel that cannot alias a subsequent append.
 priv fn remap_obstacles(mut idx: BoardIndex,b: pcbnew.board.Board,slots: Vec<u64>) {
+    if idx.loose { return }
     for i in 0..idx.base {
         let old = idx.entries[i].item
         idx.entries[i].item = if old >= slots.len() || idx.shadowed.contains(old) { pcbnew.board.NONE } else { slots[old] }

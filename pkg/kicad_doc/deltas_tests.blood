@@ -5,49 +5,83 @@ priv fn seg(n: u64, x: u64) -> str { "(segment (start $x 0) (end 9 0) (width 1) 
 
 test "deltas name each item that render gives differently" {
     let src = open("(kicad_pcb ${seg(1, 0)} ${seg(2, 0)} (zone (net \"A\") (attr (teardrop (type padvia)))))")?
-    // A deleted track may hide the nameless teardrop, unless the host settles those itself.
-    assert deltas(src, 0) is .None
+    // A deleted track may hide the nameless teardrop, unless the host settles those itself. One that changed does not.
+    assert submit(mut src.doc, "", "a", [raw(known(1), seg(1, 1))]) == ["ISC_OK"] && (deltas(mut src, 0) ?? []).len() == 1
+    assert submit(mut src.doc, "", "a", [Edit { id: known(1), value: .None }]) == ["IDS_OK"] && deltas(mut src, 0) is .None && deltas(mut src, 1) is .None
+    assert undo(mut src.doc, "") && deltas(mut src, 2) is .None && (deltas(mut src, 1) ?? []).len() == 1
+    src = open("(kicad_pcb ${seg(1, 0)} ${seg(2, 0)} (zone (net \"A\") (attr (teardrop (type padvia)))))")?
     src.drops_settled = true
-    assert (deltas(src, 0) ?? []).is_empty()
+    assert (deltas(mut src, 0) ?? []).is_empty()
     let gone = Edit { id: known(2), value: .None }
     assert submit(mut src.doc, "", "a", [raw(known(1), seg(1, 5)), gone, raw(known(3), seg(3, 1))]) == ["ISC_OK", "IDS_OK", "ISC_OK"]
-    let d = deltas(src, 0) ?? []
+    let d = deltas(mut src, 0) ?? []
     assert d.len() == 3
     for x in d {
         if x.id == known(1) { assert x.text == .Some(seg(1, 5)) && !x.last }
         else if x.id == known(2) { assert x.text is .None && !x.last }
         else { assert x.id == known(3) && x.text == .Some(seg(3, 1)) && x.last }
     }
-    // The deleted one is back where the file has it. What came and went is not told.
+    // The deleted one is back where the file has it.
     assert undo(mut src.doc, "")
-    let back = deltas(src, 1) ?? []
+    let back = deltas(mut src, 1) ?? []
     assert back.len() == 3
     for x in back { assert !x.last && (x.id != known(3) || x.text is .None) }
-    let all = deltas(src, 0) ?? []
-    assert all.len() == 2
-    assert deltas(src, 9) is .None
+    let all = deltas(mut src, 0) ?? []
+    assert all.len() == 3 && all[2].id == known(3) && all[2].last && all[2].text is .None
+    assert deltas(mut src, 9) is .None
     let _ = submit(mut src.doc, "", "drops", [raw(section_id("teardrops"), "(teardrops)")])
-    assert deltas(src, 2) is .None
+    assert deltas(mut src, 2) is .None
 }
 
 test "new scene items follow render order across several unshown edits" {
     let src = open("(kicad_pcb)")?
     let _ = submit(mut src.doc, "", "add", [raw(known(1), seg(1, 0)), raw(known(2), seg(2, 1))])
     let _ = submit(mut src.doc, "", "move", [raw(known(1), seg(1, 2))])
-    let d = deltas(src, 0) ?? []
+    let d = deltas(mut src, 0) ?? []
     assert d.len() == 2 && d[0].last && d[1].last
     let first = d[0].text ?? ""
     let second = d[1].text ?? ""
     assert render(src)? == "(kicad_pcb\n\t$first\n\n\t$second\n)"
     // The first is still the first, so a scene can change it where it is.
     assert first == seg(1, 2)
-    let moved = deltas(src, 1) ?? []
+    let moved = deltas(mut src, 1) ?? []
     assert moved.len() == 1 && moved[0].id == known(1) && !moved[0].last
-    // Deleted and back in unseen commits, it stands last.
+    // Deleted and back, it stands where it stood.
     let _ = submit(mut src.doc, "", "delete", [Edit { id: known(1), value: .None }])
+    let gone = deltas(mut src, 2) ?? []
+    assert gone.len() == 1 && gone[0].text is .None
     assert undo(mut src.doc, "")
-    assert deltas(src, 2) is .None
-    assert render(src)? == "(kicad_pcb\n\t$second\n\n\t$first\n)"
+    for since in [2u64, 3] {
+        let back = deltas(mut src, since) ?? []
+        assert back.len() == 1 && !back[0].last && back[0].text == .Some(first.clone())
+    }
+    assert render(src)? == "(kicad_pcb\n\t$first\n\n\t$second\n)"
+}
+
+test "what is deleted leaves the order of the additions alone" {
+    let src = open("(kicad_pcb ${seg(1, 0)} ${seg(2, 0)})")?
+    let _ = submit(mut src.doc, "", "add", [raw(known(3), seg(3, 1)), raw(known(4), seg(4, 1)), raw(known(5), seg(5, 1))])
+    let full = render(src)?
+    for n in 1..6u64 {
+        assert submit(mut src.doc, "", "delete", [Edit { id: known(n), value: .None }]) == ["IDS_OK"]
+        let want: Vec<str> = []
+        for k in 1..6u64 { if k != n { want.push(known(k)) } }
+        let now = render(src)?
+        let last: u64 = 0
+        for id in want {
+            let at = now.find(id) ?? 0
+            assert at > last
+            last = at
+        }
+        assert undo(mut src.doc, "") && render(src)? == full
+    }
+}
+
+test "a section that draws nothing changes no item" {
+    let src = open("(kicad_pcb (paper \"A4\") ${seg(1, 0)})")?
+    let _ = submit(mut src.doc, "", "a", [raw(section_id("paper"), "(paper \"A3\")"), raw(section_id("title_block"), "(title_block (title \"T\"))"), raw(known(1), seg(1, 2))])
+    let d = deltas(mut src, 0) ?? []
+    assert d.len() == 1 && d[0].id == known(1)
 }
 
 test "undo and redo of a moved addition keep its scene slot and CRLF separators" {
@@ -58,9 +92,62 @@ test "undo and redo of a moved addition keep its scene slot and CRLF separators"
     let moved = render(src)?
     assert moved == "(kicad_pcb\r\n\r\n\t${seg(1, 2)}\r\n\r\n\t${seg(2, 1)}\r\n)\r\n"
     assert undo(mut src.doc, "") && render(src)? == original
-    let back = deltas(src, 2) ?? []
+    let back = deltas(mut src, 2) ?? []
     assert back.len() == 1 && !back[0].last && back[0].text == .Some(seg(1, 0))
     assert redo(mut src.doc, "") && render(src)? == moved
-    let again = deltas(src, 3) ?? []
+    let again = deltas(mut src, 3) ?? []
     assert again.len() == 1 && !again[0].last && again[0].text == .Some(seg(1, 2))
+}
+
+priv fn slid_to(n: u64, x: u64, by: i64) -> Edit {
+    let e = raw(known(n), seg(n, x))
+    e.shift = .Some(Shift { x: by, y: 0 })
+    e
+}
+
+test "deltas add up the ways of items that only moved, back and forth" {
+    let src = open("(kicad_pcb ${seg(1, 0)} ${seg(2, 0)} ${seg(3, 0)})")?
+    assert atomic(mut src.doc, 0, "", "a", [slid_to(1, 5, 5), slid_to(2, 5, 5), raw(known(3), seg(3, 5))]).changed == 3
+    assert atomic(mut src.doc, 1, "", "b", [slid_to(1, 7, 2), raw(known(2), seg(2, 9))]).changed == 2
+    for d in deltas(mut src, 0) ?? [] {
+        if d.id == known(1) { assert d.shift == .Some(Shift { x: 7, y: 0 }) && d.text is .None && !d.last }
+        else { assert d.shift is .None && d.text is .Some(_) }
+    }
+    assert undo(mut src.doc, "")
+    let back = deltas(mut src, 2) ?? []
+    assert back.len() == 2
+    for d in back { assert (if d.id == known(1) { d.shift == .Some(Shift { x: -2, y: 0 }) } else { d.shift is .None }) }
+    for d in deltas(mut src, 1) ?? [] { if d.id == known(1) { assert d.shift == .Some(Shift { x: 0, y: 0 }) } }
+    assert redo(mut src.doc, "")
+    for d in deltas(mut src, 3) ?? [] { if d.id == known(1) { assert d.shift == .Some(Shift { x: 2, y: 0 }) } }
+    // One that went and came back was not just moved.
+    assert atomic(mut src.doc, 4, "", "c", [Edit { id: known(1), value: .None }]).changed == 1
+    assert undo(mut src.doc, "")
+    for d in deltas(mut src, 0) ?? [] { assert d.shift is .None && d.text is .Some(_) }
+}
+
+test "the counts of steps are the steps there are" {
+    let src = open("(kicad_pcb ${seg(1, 0)})")?
+    for k in 1..5u64 {
+        let _ = submit(mut src.doc, if k == 2 { "agent" } else { "" }, "s", [raw(known(1), seg(1, k))])
+        assert undo_count(src.doc) == inspect(src.doc, false).len() && undo_count(src.doc) == k
+    }
+    assert undo(mut src.doc, "") && undo(mut src.doc, "")
+    assert undo_count(src.doc) == 2 && redo_count(src.doc) == 2
+    assert undo_count(src.doc) == inspect(src.doc, false).len() && redo_count(src.doc) == inspect(src.doc, true).len()
+    assert redo(mut src.doc, "")
+    assert undo_count(src.doc) == inspect(src.doc, false).len() && redo_count(src.doc) == inspect(src.doc, true).len()
+}
+
+test "nets read in one pass are those of the tree" {
+    let all = ["(a (net \"A\") (net 3 \"B\\\"x\") (net 0 \"\") (net 0) (net 7) (net C))", "(net \"A\" \"B\" \"C\")", "(a (net) (net (b)) (net x (b)) (net \"q\" (b)))",
+        "(a \"(net \\\"no\\\")\" (net_name \"N\") (netx 1) (net\"Z\") (net\n\t\"W\"\n))", "(a (net \"A\")", "(a (net \"A\")))", "(a # (net \"no\")\n (net \"A\"))", "(a b#c (net \"A\") ;x\n)",
+        "(teardrops (curved_edges no)filter_ratio 0.9) (net \"A\"))", "(a (net \"open)", "net", "(net \"A\"# x\n)", "(net #x\n \"A\")", "(a (b (net \"\\u00b5\")) (net \"é\"))", "(net", "(net ", "(net a", "(a ( net \"A\"))", "(a b\"c\"#d (net 1)\n)"]
+    for t in all {
+        let (x, y): (Vec<str>, Vec<str>) = ([], [])
+        let (p, q): (Set<str>, Set<str>) = (Set.new(), Set.new())
+        collect_nets(mut x, mut p, raw("", t).value ?? return)
+        parsed_nets(mut y, mut q, t)
+        assert x == y
+    }
 }

@@ -35,13 +35,13 @@ pub fn snapshot_sizes(mut snap: Snapshot,input: str) -> Option<str> fails { std.
     // As the previews ask, so that they share what is read here.
     let q = BoardQuery { net:s.net.clone(),rules:s.rules.clone(),project:s.project.clone(),drill:1,path:[],copper:0,edge:0,hole:0,cached_pours:.Some(false) }
     let sizes: Option<RouteSizes> = .None
-    if (snap.configured.is_empty() || !matches_query(snap.configured[0],q)) && local_index(mut snap,q) {
+    if (snap.configured.is_empty() || !matches_query(snap.configured[0],q)) && local_ruled(mut snap,q,true) {
         let original = snap.board.setup.clone()
         snap.board.setup = snap.local_setup[0].clone()
         sizes = route_sizes(mut snap.board,snap.local_index[0].compiled[0],s)
         snap.board.setup = move original
     } else {
-        if !prepare_snapshot(mut snap,q) { return .None }
+        if !prepare_rules(mut snap,q) { return .None }
         sizes = route_sizes(mut snap.configured[0].board,snap.configured[0].index.compiled[0],s)
     }
     let .Some(found) = sizes else { return .None }

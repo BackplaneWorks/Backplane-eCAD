@@ -56,6 +56,10 @@ priv fn is_coord(h: str) -> bool {
 /// file older than 20260616, whose footprint zones and points hold board coordinates.
 pub fn moved(src: str, dx: i64, dy: i64, legacy: bool) -> str fails { kicad_sexpr.Bad, Refused } {
     let nodes = kicad_sexpr.parse(src)?
+    moved_nodes(src, nodes, dx, dy, legacy)?
+}
+
+priv fn moved_nodes(src: str, nodes: [kicad_sexpr.Node], dx: i64, dy: i64, legacy: bool) -> str fails { Refused } {
     let kind = head(src, nodes, 0)
     if kind.is_empty() { fail Refused.NotAnItem }
     let patches: Vec<Patch> = []

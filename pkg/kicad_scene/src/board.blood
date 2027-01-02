@@ -63,8 +63,10 @@ priv fn built(move src: str, move nodes: Vec<kicad_sexpr.Node>, project: str, pa
         declare(mut b, L_HOLE, 5, "Holes")
         footprint(mut b, wrapped(b)?)
     } else if kind == SCHEMATIC || kind == SYMBOL_LIB { schematic(mut b) }
-    let B { out, src: text, nodes: tree, .. } = move b
+    let B { out, src: text, nodes: tree, nets, .. } = move b
+    out.nets = move nets
     index(mut out)
+    ready(mut out)
     Built { scene: move out, src: move text, nodes: move tree }
 }
 
@@ -96,7 +98,6 @@ priv fn board(mut b: B) {
     while j < b.nodes[0].after {
         if b.nodes[j].after == j + 4 && tag(b, j, "net") {
             b.nets.insert(string(b, j + 2), string(b, j + 3))
-            b.out.numbered.push(b.src[b.nodes[j].start..b.nodes[j].end])
         }
         j = b.nodes[j].after
     }

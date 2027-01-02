@@ -483,7 +483,7 @@ priv fn stage_teardrops(mut s: Session, input: str, mut out: [u8], mut needed: u
     }
     s.txs[ti].drops_settled = true
     if saw_drop || !extra.is_empty() || pro_enabled { s.may_have_drops = true }
-    for e in extra { s.txs[ti].edits.push(e.clone()) }
+    for e in extra { add_edit(mut s.txs[ti], e.clone()) }
     copy_bytes(payload, mut out, mut needed)
 }
 

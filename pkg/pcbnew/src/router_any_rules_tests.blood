@@ -1,0 +1,100 @@
+namespace pcbnew.router;
+
+// Everything that a rule can ask of, and so everything that may need more of a board than its rules.
+priv const ASKS: [str; 22] = ["", "(layer inner)", "(layer outer)", "(layer \"F.Cu\")", "(condition \"A.NetName == 'D*'\")", "(condition \"A.NetClass == 'Fast'\")",
+    "(condition \"A.hasNetclass('Fast') && B.NetClass == 'Default'\")", "(condition \"A.Type == 'Via'\")", "(condition \"A.isMicroVia()\")", "(condition \"A.isBlindBuriedVia()\")",
+    "(condition \"AB.isCoupledDiffPair()\")", "(condition \"A.inDiffPair('D')\")", "(condition \"A.Net != B.Net && B.Type == 'Track'\")", "(layer inner) (condition \"A.Width < 0.3mm\")",
+    "(condition \"A.Position_X > 0.5mm\")", "(condition \"A.intersectsArea('spot')\")", "(condition \"A.intersectsCourtyard('J1')\")", "(condition \"A.fromTo('J1-1','J1-2')\")",
+    "(condition \"B.Reference == 'J1'\")", "(condition \"A.Layer == 'F.Cu'\")", "(condition \"A.NetName == '$${V}'\")", "(condition \"A.nonsense == 3\")"]
+priv const WANTS: [str; 9] = ["track_width", "diff_pair_gap", "via_diameter", "hole_size", "clearance", "hole_clearance", "edge_clearance", "physical_clearance", "hole_to_hole"]
+
+@overflow(wrap)
+priv fn rolled(mut at: u64,n: u64) -> u64 {
+    at = at * 6364136223846793005 + 1442695040888963407
+    (at >> 33) % n
+}
+
+priv fn any_rules(mut at: u64,round: u64) -> str {
+    let many = rolled(mut at,5)
+    if many == 0 { return "" }
+    let rules = "(version 1)"
+    for k in 0..many {
+        let least = 10 + rolled(mut at,40)
+        // Each way to ask comes up by itself, too.
+        let pick = if k == 0 { round % 22 } else { rolled(mut at,22) }
+        rules.push("(rule r$k ${ASKS[pick]}")
+        for _ in 0..1 + rolled(mut at,2) {
+            let want = rolled(mut at,9)
+            let best = if rolled(mut at,2) == 0 { " (opt 0.${least + 9}mm)" } else { "" }
+            rules.push(" (constraint ${WANTS[want]} (min 0.${least}mm)$best)")
+        }
+        rules.push(")")
+    }
+    rules
+}
+
+priv fn any_ask(mut at: u64,rules: str,project: str) -> str {
+    let pair = rolled(mut at,2) == 0
+    let one = pair || rolled(mut at,2) == 0
+    let kind = rolled(mut at,4)
+    let layer = rolled(mut at,3)
+    let (x,y) = (rolled(mut at,5).to_i64(),rolled(mut at,4).to_i64())
+    let later = rolled(mut at,2) == 0
+    std.json.encode(SizeQuery { net:if one { "D+" } else { "VCC" },mate:if pair { "D-" } else { "" },layers:if layer == 0 { 1 } else if layer == 1 { 16 } else { 4 },
+        at:pt(x*1000000,y*1000000),rules:rules.clone(),project:project.clone(),later,
+        via:if kind == 0 { "" } else if kind == 1 { "through" } else if kind == 2 { "blind" } else { "micro" },via_layers:if kind == 3 { 17 } else { 0 } })
+}
+
+test "sizes and hits are those of the board read in full, whatever the rules ask" {
+    let part = "(footprint \"J\" (layer \"F.Cu\") (uuid \"f\") (at 3 2) (property \"Reference\" \"J1\" (at 0 0) (layer \"F.SilkS\")) (fp_rect (start -1 -1) (end 2 1) (layer \"F.CrtYd\") (stroke (width 0.05) (type solid)))
+        (pad \"1\" smd rect (at 0 0) (size 0.5 0.5) (layers \"F.Cu\") (net 1 \"D+\") (uuid \"a\")) (pad \"2\" thru_hole circle (at 1 0) (size 0.8 0.8) (drill 0.4) (layers \"*.Cu\") (net 3 \"VCC\") (uuid \"b\")))"
+    let zone = "(zone (net 3) (net_name \"VCC\") (name \"spot\") (layer \"F.Cu\") (uuid \"z\") (hatch edge 0.5) (polygon (pts (xy 0 -1) (xy 2 -1) (xy 2 2) (xy 0 2))) (filled_polygon (layer \"F.Cu\") (pts (xy 0 1.5) (xy 2 1.5) (xy 2 2) (xy 0 2))))"
+    let vias = "(via (at 4 4) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net 2) (uuid \"q\")) (via micro (at 5 4) (size 0.4) (layers \"F.Cu\" \"In1.Cu\") (net 2) (uuid \"m\"))"
+    let fast = CLASSES.replace("}]}}", "},{\"name\":\"Fast\",\"clearance\":0.3,\"track_width\":0.25,\"via_diameter\":0.5,\"via_drill\":0.25,\"diff_pair_width\":0.12,\"diff_pair_gap\":0.13}],\"netclass_patterns\":[{\"netclass\":\"Fast\",\"pattern\":\"D*\"}]}}")
+    let worded = fast.replace("\"net_settings\"", "\"text_variables\":{\"V\":\"VCC\"},\"net_settings\"")
+    assert fast != CLASSES && worded != fast
+    let projects: Vec<str> = ["", CLASSES.clone(), move fast, move worded]
+    let first = "(segment (start 0 0)"
+    let boards: Vec<str> = [SIZED.clone(), SIZED.replace(first, "$part $first"), SIZED.replace(first, "$part $zone $vias $first")]
+    let at: u64 = 11
+    let answers: u64 = 0
+    let loose: u64 = 0
+    for round in 0..240u64 {
+        let rules = any_rules(mut at,round)
+        let which = rolled(mut at,4)
+        let project = projects[which].clone()
+        let on = rolled(mut at,3)
+        let text = boards[on].clone()
+        let path: Vec<Segment> = [Segment { a:pt(500000,-1000000),b:pt(500000,4000000),trace:Trace { net:1,width:150000,layers:1 } },
+            Segment { a:pt(500000,4000000),b:pt(6000000,4000000),trace:Trace { net:1,width:150000,layers:1 } }]
+        let q = BoardQuery { net:"VCC",project:project.clone(),rules:rules.clone(),drill:1,path,copper:0,edge:0,hole:0,cached_pours:.Some(false) }
+        let search = std.json.encode(q)
+        let asks: Vec<str> = []
+        for _ in 0..3 { asks.push(any_ask(mut at,rules,project)) }
+        // The rules over the board read in full, and its obstacles with them, as it was before these were two steps.
+        let want: Vec<Option<str>> = []
+        if configure(pcbnew.board.parse(text)?,q) is .Some(full) {
+            let board = full.board.clone()
+            for a in asks {
+                let told = route_sizes(mut board,full.index.compiled[0],std.json.decode<SizeQuery>(a)?)
+                if told is .Some(x) {
+                    answers += 1
+                    want.push(.Some(std.json.encode(x)))
+                } else { want.push(.None) }
+            }
+        } else { for _ in asks { want.push(.None) } }
+        let other = pcbnew.board.parse(text)?
+        let hits = board_preview(mut other,false,search)?
+        let snap = snapshot(pcbnew.board.parse(text)?)
+        for k in 0..asks.len() { assert snapshot_sizes(mut snap,asks[k])? == want[k] }
+        if !snap.local_index.is_empty() { if snap.local_index[0].loose { loose += 1 } }
+        else if !snap.configured.is_empty() { if snap.configured[0].index.loose { loose += 1 } }
+        assert snapshot_preview(mut snap,false,search)? == hits
+        for k in 0..asks.len() { assert snapshot_sizes(mut snap,asks[k])? == want[k] }
+        // Hits first, sizes after.
+        let late = snapshot(pcbnew.board.parse(text)?)
+        assert snapshot_preview(mut late,false,search)? == hits
+        for k in 0..asks.len() { assert snapshot_sizes(mut late,asks[k])? == want[k] }
+    }
+    assert answers > 400 && loose > 150
+}

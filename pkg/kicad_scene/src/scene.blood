@@ -153,12 +153,25 @@ pub struct Scene {
     /// Source text of the section items are drawn with: `(layers ..)` on a
     /// board, `(lib_symbols ..)` on a schematic.
     pub context: str
-    /// Source text of the numbered nets of a board of before 10.0.
-    numbered: str = ""
+    /// The names of numbered nets, of a board of before 10.0.
+    nets: Map<str, str> = Map.new()
     /// Whether an item, or a child of it, has an extent.
     drawn: Vec<bool> = []
-    /// Whether `tree` holds the items as they are now; see `ready`.
+    /// Whether an item has a place of its own, rather than zeros.
+    placed: Vec<bool> = []
+    /// Whether `tree` holds the items as they are now, but for those of `loose`; see `ready`.
     sorted: bool = true
+    /// Root items that changed since `tree` was made, and how many items they are. Their entries in
+    /// the tree do not count any more.
+    loose: Set<u64> = Set.new()
+    loosened: u64 = 0
+    /// Root items outside the tree that have primitives.
+    faint: u64 = 0
+    /// The place of each root item that has an id, in the order of the file, and where to find it.
+    /// Made by `seat_all` for the first edit.
+    seats: Vec<Seat> = []
+    seat_of: Map<(u64, u64), u64> = Map.new()
+    seated: bool = false
     /// Points and string bytes that no item uses any more, after `swapped`.
     waste: u64 = 0
     /// Whether a symbol shows another unit in some copy of the sheet, so that the scene depends on the copy.
@@ -461,6 +474,7 @@ priv fn begin(mut b: B, node: u64, kind: u32, parent: u32, layer: i32) -> u32 {
         kind, parent, layer, angle: 0, first_prim: b.out.prims.len().to_u32(), prim_count: 0,
         name_off: 0, name_len: 0, net_off: 0, net_len: 0, flags, reserved: 0,
     })
+    b.out.placed.push(false)
     b.item = index
     index
 }
@@ -480,6 +494,7 @@ priv fn named(mut b: B, index: u32, s: str) {
 
 priv fn located(mut b: B, index: u32, p: Pt, angle: i64) {
     let i = index.to_u64()
+    b.out.placed[i] = true
     b.out.items[i].at_x = p.x
     b.out.items[i].at_y = p.y
     b.out.items[i].angle = (angle % 360_000_000).to_i32()
@@ -624,7 +639,8 @@ priv fn filled(b: B, node: u64) -> u32 {
 
 /// Points of an arc through p, m, q, chords within `err` of the curve.
 pub fn flatten(p: Pt, m: Pt, q: Pt, err: f64, mut out: Vec<Pt>) {
-    let .Some(a) = arc_of(p, m, q) else {
+    // Worked out from `p`, so that the same arc elsewhere has the same points.
+    let .Some(a) = arc_of(ZERO, Pt { x: m.x - p.x, y: m.y - p.y }, Pt { x: q.x - p.x, y: q.y - p.y }) else {
         out.push(p)
         out.push(q)
         return
@@ -635,7 +651,7 @@ pub fn flatten(p: Pt, m: Pt, q: Pt, err: f64, mut out: Vec<Pt>) {
     out.push(p)
     for i in 1..n {
         let t = a.start + a.sweep * i.to_f64() / n.to_f64()
-        out.push(Pt { x: round(a.cx + a.r * std.f64.cos(t)), y: round(a.cy + a.r * std.f64.sin(t)) })
+        out.push(Pt { x: p.x + round(a.cx + a.r * std.f64.cos(t)), y: p.y + round(a.cy + a.r * std.f64.sin(t)) })
     }
     out.push(q)
 }
@@ -1104,7 +1120,6 @@ priv fn index(mut s: Scene) {
     }
     s.drawn = move seen
     s.sorted = false
-    ready(mut s)
 }
 
 priv fn extent(t: Item) -> kicad_geom.Box {
@@ -1123,6 +1138,67 @@ pub fn ready(mut s: Scene) {
     }
     s.tree = kicad_geom.pack(move entries)
     s.sorted = true
+    s.loose.clear()
+    s.loosened = 0
+    s.faint = 0
+    for k in 0..s.items.len() { if s.items[k].parent == NONE && s.items[k].prim_count > 0 && !s.drawn[k] { s.faint += 1 } }
+}
+
+/// Root item `r`, with its children, is not where the tree has it.
+priv fn loosen(mut s: Scene, r: u64) {
+    if !s.sorted { return }
+    if s.loose.insert(r) { s.loosened += end_of(s, r) - r }
+    // Each of them is looked at by every search. Past this share a new tree costs less.
+    if s.loosened > 256 + s.items.len() / 8 {
+        s.sorted = false
+        s.loose.clear()
+        s.loosened = 0
+    }
+}
+
+/// Where the children of root item `r` end.
+priv fn end_of(s: Scene, r: u64) -> u64 {
+    let i = r + 1
+    while i < s.items.len() && s.items[i].parent != NONE { i += 1 }
+    i
+}
+
+priv fn root_of(s: Scene, i: u64) -> u64 {
+    let k = i
+    while s.items[k].parent != NONE { k = s.items[k].parent.to_u64() }
+    k
+}
+
+/// The drawn items whose box meets `at`, in no order.
+priv fn nearby(s: Scene, at: kicad_geom.Box) -> Vec<u64> {
+    let found = kicad_geom.query(s.tree, at)
+    if s.loose.is_empty() {
+        found.retain { id => id != kicad_geom.GONE }
+        return found
+    }
+    found.retain { id => id != kicad_geom.GONE && !s.loose.contains(root_of(s, id)) }
+    for r in s.loose.items_view() {
+        for i in r..end_of(s, r) { if s.drawn[i] && kicad_geom.overlaps(extent(s.items[i]), at) { found.push(i) } }
+    }
+    found
+}
+
+/// The box around all root items that have primitives.
+pub fn cover(s: Scene) -> Option<kicad_geom.Box> {
+    let all: Option<kicad_geom.Box> = .None
+    if !s.sorted || s.faint > 0 {
+        for t in s.items {
+            if t.parent != NONE || t.prim_count == 0 { continue }
+            all = .Some(if all is .Some(a) { kicad_geom.merge(a, extent(t)) } else { extent(t) })
+        }
+        return all
+    }
+    all = kicad_geom.cover(s.tree, { id => s.items[id].parent == NONE && s.items[id].prim_count > 0 && !s.loose.contains(id) })
+    for r in s.loose.items_view() {
+        let t = s.items[r]
+        if t.prim_count > 0 { all = .Some(if all is .Some(a) { kicad_geom.merge(a, extent(t)) } else { extent(t) }) }
+    }
+    all
 }
 
 priv fn widen(mut s: Scene, mut seen: Vec<bool>, i: u64, a: kicad_geom.Box) {
@@ -1148,7 +1224,7 @@ pub fn pick(s: Scene, x: i64, y: i64, slack: i64, layers: [i32]) -> Vec<u32> {
     let p = kicad_geom.Point { x, y }
     let at = kicad_geom.Box { lo: kicad_geom.Point { x: p.x - slack, y: p.y - slack }, hi: kicad_geom.Point { x: p.x + slack, y: p.y + slack } }
     let hits: Vec<(f64, u32)> = []
-    for id in kicad_geom.query(s.tree, at) {
+    for id in nearby(s, at) {
         let t = s.items[id]
         let own = false
         for k in t.first_prim.to_u64()..(t.first_prim + t.prim_count).to_u64() {
@@ -1182,9 +1258,14 @@ pub fn reach(s: Scene, item: str) -> Option<Reach> {
     doc.push(item)
     doc.push(")")
     let one = try { build(move doc)? } catch { _ => return .None }
+    spread(one)
+}
+
+/// What all primitives of a scene cover.
+priv fn spread(one: Scene) -> Option<Reach> {
     let area: Option<kicad_geom.Box> = .None
     let layers: u64 = 0
-    let all = s.kind == SCHEMATIC
+    let all = one.kind == SCHEMATIC
     for p in one.prims {
         if p.layer >= 0 && p.layer < 64 { layers |= 1 << p.layer.to_u64() }
         else if p.layer < 1000 { all = true }
@@ -1198,7 +1279,7 @@ pub fn reach(s: Scene, item: str) -> Option<Reach> {
 pub fn within(s: Scene, x0: i64, y0: i64, x1: i64, y1: i64, inside: bool) -> Vec<u32> {
     let area = kicad_geom.bounds(kicad_geom.Point { x: x0, y: y0 }, kicad_geom.Point { x: x1, y: y1 })
     let out: Vec<u32> = []
-    for id in kicad_geom.query(s.tree, area) {
+    for id in nearby(s, area) {
         let t = s.items[id]
         if inside && (t.x0 < area.lo.x || t.y0 < area.lo.y || t.x1 > area.hi.x || t.y1 > area.hi.y) { continue }
         out.push(id.to_u32())
