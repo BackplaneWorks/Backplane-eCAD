@@ -513,7 +513,11 @@ priv fn run_winpipe(mut s: kicad_ipc.Server, o: Options) needs { std.sys.Host, W
                 WinPipe.close_client(k)
             }
         }
-        if o.idle > 0 && waiting.is_empty() && after >= last + o.idle { break }
+        if o.idle > 0 && waiting.is_empty() && after >= last + o.idle {
+            // Edits that are not saved are kept for as long as the parent lives.
+            if kicad_ipc.held_back(s).is_empty() { break }
+            last = after
+        }
         if o.parent > 0 && after >= checked + 1000 {
             checked = after
             if !alive(o.parent) { break }
@@ -615,7 +619,11 @@ priv fn run(o: Options) needs { std.os.Libc, std.sys.Host, WinPipe, std.tasks.Ta
             let ok2 = retry(mut s, mut runner, mut c)
             settle(mut l, mut p, k, move c, ok2)
         }
-        if o.idle > 0 && waiting.is_empty() && after >= last + o.idle { break }
+        if o.idle > 0 && waiting.is_empty() && after >= last + o.idle {
+            // Edits that are not saved are kept for as long as the parent lives.
+            if kicad_ipc.held_back(s).is_empty() { break }
+            last = after
+        }
         if o.parent > 0 && after >= checked + 1000 {
             checked = after
             if !alive(o.parent) { break }

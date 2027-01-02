@@ -442,7 +442,7 @@ priv fn find_doc_spec(s: Server, spec: [u8]) -> Option<u64> {
 }
 
 /// The file of a document with edits that are not written, or that is being edited. A repair on opening is none: it comes again.
-priv fn held_back(s: Server) -> str {
+pub fn held_back(s: Server) -> str {
     for d in s.docs { if !d.txs.is_empty() || kicad_doc.sequence(d.src.doc) != d.saved { return d.file.clone() } }
     ""
 }

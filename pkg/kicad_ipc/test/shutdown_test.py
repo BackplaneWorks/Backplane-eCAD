@@ -1,10 +1,11 @@
-"""A server with edits that are not saved refuses to stop, and stops once they are or when it is told to.
+"""A server with edits that are not saved refuses to stop and does not stop by itself, and stops once they are or when it is told to.
 
 usage: python3 shutdown_test.py SERVER_BINARY"""
 import os
 import subprocess
 import sys
 import tempfile
+import time
 
 from kipc import Client, ld, one, varint
 
@@ -17,10 +18,10 @@ def num(field, value):
 
 
 with tempfile.TemporaryDirectory() as d:
-    def start(name):
+    def start(name, *more):
         path = f"{d}/{name}.kicad_pcb"
         open(path, "w").write(BOARD)
-        p = subprocess.Popen([sys.argv[1], "--socket", f"{d}/{name}", "--parent-pid", str(os.getpid())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen([sys.argv[1], "--socket", f"{d}/{name}", "--parent-pid", str(os.getpid()), *more], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         c = Client(f"{d}/{name}")
         r = c.send(C + "OpenDocument", num(1, 3) + ld(2, path))
         assert r[0] == "AS_OK", r
@@ -51,5 +52,15 @@ with tempfile.TemporaryDirectory() as d:
     assert p.wait(10) is not None
     p, c, doc, path = start("c")
     assert c.send(B)[0] == "AS_OK"
+    assert p.wait(10) is not None
+    # After a time without a request it stops by itself, but not with such edits, and waits without using the processor.
+    p, c, doc, path = start("d", "--idle-exit", "1")
+    edit(c, doc)
+    time.sleep(3.5)
+    assert p.poll() is None, "stopped by itself with edits that are not saved"
+    if os.path.exists(f"/proc/{p.pid}/stat"):
+        spent = sum(map(int, open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+        assert spent < 1, f"{spent} s of processor time while waiting"
+    assert c.send(C + "SaveDocument", doc)[0] == "AS_OK" and "gr_line" not in open(path).read()
     assert p.wait(10) is not None
 print("shutdown: refused with a commit open and with edits that are not saved; done after a save, when told to, and without edits")
