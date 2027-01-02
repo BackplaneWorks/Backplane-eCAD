@@ -101,7 +101,7 @@ priv fn lay_picture(t: kicad_sexpr.Tree, s: Spot, f: Frame, version: i64, over: 
     let .Some(at) = t.find("at") else { return t.clone() }
     let out = flipped_layer(t, f).with("at", onto(s, at, "at")).without(["rotate"])
     let angle = on_board(s, kicad_sexpr.fixed(t.value("rotate", 0), 6) ?? 0, false)
-    if angle != 0 { out = after_layer(out, .List([kicad_sexpr.atom("rotate"), dec(angle)])) }
+    if angle != 0 && version >= TURNED_PICTURES { out = after_layer(out, .List([kicad_sexpr.atom("rotate"), dec(angle)])) }
     if !s.back { return out }
     turned_picture(out, version, over)?
 }

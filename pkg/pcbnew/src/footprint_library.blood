@@ -328,6 +328,8 @@ priv fn backwards(items: [kicad_sexpr.Tree], run: u64) -> kicad_sexpr.Tree {
 
 // From this format on a picture's dots per inch are no longer cut to whole dots per centimetre.
 priv const WHOLE_DOTS: i64 = 20260623
+// From this format on a picture can be turned. KiCad opens no file of an older one that says so, and there it stands upright.
+priv const TURNED_PICTURES: i64 = 20261025
 
 /// A picture turned top to bottom: its base64, and how much smaller formats before 20260623 drew the one it is made of.
 pub struct Over { pub packed: str, pub grown: f64 }
@@ -339,7 +341,7 @@ priv fn picture(t: kicad_sexpr.Tree, f: Frame, version: i64, over: (str) -> Opti
     let was = kicad_sexpr.fixed(t.value("rotate", 0), 6) ?? 0
     let angle = turn(if f.back { f.angle - was } else { was - f.angle })
     out = out.without(["rotate"])
-    if angle != 0 { out = after_layer(out, .List([kicad_sexpr.atom("rotate"), dec(angle)])) }
+    if angle != 0 && version >= TURNED_PICTURES { out = after_layer(out, .List([kicad_sexpr.atom("rotate"), dec(angle)])) }
     if !f.back { return out }
     turned_picture(out, version, over)?
 }

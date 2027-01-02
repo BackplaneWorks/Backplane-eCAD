@@ -78,8 +78,9 @@ fn files_of_kicad_9_with_a_table_are_saved_without_its_id() {
                 assert_eq!(ids_of_tables(&saved(&mut doc, &file)), 0);
                 // One step, which changes nothing that is drawn.
                 doc.undo().unwrap();
-                assert_eq!(doc.text().unwrap(), opened);
+                assert_eq!(doc.text().unwrap(), file_with(sheet, id));
                 doc.redo().unwrap();
+                assert_eq!(doc.text().unwrap(), opened);
             }
             let line = doc.find("11111111-0000-4000-8000-000000000001").unwrap();
             doc.apply(&Edit::Move { ids: vec![line], delta: [2.54, 0.] }).unwrap();

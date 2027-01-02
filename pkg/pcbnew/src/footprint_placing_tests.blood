@@ -31,6 +31,14 @@ test "a library footprint is turned on the front" {
     assert (d.find("pts") ?? d).items()[2].arg(1) == "36" && d.value("height", 0) == "1.5"
 }
 
+test "a picture is only said to be turned in a format that knows it" {
+    let s = Spot { x: 50000000, y: 40000000, angle: 90000000, back: false }
+    for (version, turned) in [(20241229i64, false), (20260206, false), (20261024, false), (20261025, true), (20261031, true)] {
+        let t = laid_out(kicad_sexpr.tree(PART)?, "L:P", "one", s, version, |_: str| .None)?
+        assert (t.find("image") ?? t).value("rotate", 0) == (if turned { "90" } else { "" })
+    }
+}
+
 test "a library footprint is turned over on the back" {
     let t = standing(PART, Spot { x: 50000000, y: 40000000, angle: 90000000, back: true })?
     // 90 + 180 would stand on its head, so this text turns over in place; the unlocked one may.

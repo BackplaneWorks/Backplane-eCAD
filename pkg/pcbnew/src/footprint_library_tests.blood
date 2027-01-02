@@ -127,7 +127,7 @@ test "what stands in board coordinates comes into the footprint's own" {
     let pts = d.find("pts") ?? t
     assert pts.items()[1].arg(0) == "0" && pts.items()[1].arg(1) == "1" && pts.items()[2].arg(0) == "4" && pts.items()[2].arg(1) == "1"
     assert d.value("height", 0) == "1" && places(d, "gr_text", "at") == "0 2 0 " && (d.find("gr_text") ?? t).arg(0) == "4.0 mm"
-    assert places(t, "barcode", "at") == "2 1 30 " && places(t, "image", "at") == "2 1 " && places(t, "image", "rotate") == "270 "
+    assert places(t, "barcode", "at") == "2 1 30 " && places(t, "image", "at") == "2 1 " && ((t.find("image") ?? t).find("rotate")).is_none()
     assert places(t, "table", "column_widths") == "1 2 3 "
 }
 
@@ -147,7 +147,7 @@ test "what is drawn on the back comes to the front" {
     assert pts.items()[1].arg(1) == "-1" && pts.items()[2].arg(0) == "4" && d.value("height", 0) == "-1" && d.value("layer", 0) == "F.Fab"
     assert places(d, "gr_text", "at") == "0 -2 0 " && ((d.find("gr_text") ?? t).find("effects") ?? t).value("justify", 0) == "mirror"
     assert places(t, "barcode", "at") == "2 -1 150 " && places(t, "barcode", "layer") == "F.SilkS "
-    assert places(t, "image", "at") == "2 -1 " && places(t, "image", "rotate") == "90 " && places(t, "image", "data") == "REVG " && places(t, "image", "scale") == "3 "
+    assert places(t, "image", "at") == "2 -1 " && ((t.find("image") ?? t).find("rotate")).is_none() && places(t, "image", "data") == "REVG " && places(t, "image", "scale") == "3 "
     assert places(t, "table", "column_widths") == "3 2 1 "
     // A merged cell stays in front of the one it covers.
     let order = ""
