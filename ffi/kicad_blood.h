@@ -108,6 +108,7 @@
 #define KB_SCENE_BINARY 1u
 #define KB_SCENE_CBOR 3u
 #define KB_SCENE_JSON 2u
+#define KB_WORK 2
 
 #ifdef __cplusplus
 extern "C" {
@@ -319,7 +320,12 @@ extern int32_t kb_ipc_discard_lazy(uint64_t server, const uint8_t *path_ptr, siz
 extern int32_t kb_ipc_discard_sheet(uint64_t server, const uint8_t *root_ptr, size_t root_len, const uint8_t *sheet_ptr, size_t sheet_len);
 extern int32_t kb_ipc_dispatch(uint64_t server, const uint8_t *request_ptr, size_t request_len, uint64_t waited_ms, uint64_t *reply, uint64_t *len, uint64_t *retry_ms);
 extern int32_t kb_ipc_new(const uint8_t *human_ptr, size_t human_len, uint64_t *server);
+extern int32_t kb_ipc_package(uint64_t server, const uint8_t *file_ptr, size_t file_len);
 extern int32_t kb_ipc_reply(uint64_t server, uint64_t reply, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
+extern int32_t kb_ipc_sim(uint64_t server, const uint8_t *ngspice_ptr, size_t ngspice_len);
+extern int32_t kb_ipc_sim_end(uint64_t server);
+extern int32_t kb_ipc_sim_tick(uint64_t server, uint64_t *running);
+extern int32_t kb_ipc_work(uint64_t server, uint64_t ticket, uint64_t *len);
 extern int32_t kb_item_sexpr(uint64_t doc, uint64_t tx, uint64_t uuid_hi, uint64_t uuid_lo, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_notices(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint32_t clear, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_redo(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len);

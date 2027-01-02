@@ -11,7 +11,14 @@ priv struct Desk {
     /// Replies not fetched yet, oldest first.
     replies: Vec<(u64, std.bytes.Bytes)>
     last: u64
+    /// The simulator runs, once the host allows them, and the simulator.
+    runs: u64
+    ngspice: str
+    /// Tasks that kb_ipc_work has not taken yet, oldest first.
+    tasks: Vec<(u64, kicad_ipc.SimulationTask)>
 }
+
+priv const RUNS_KEY: std.hot.BoxKey<kicad_ipc.Simulations> = std.hot.box_key<kicad_ipc.Simulations>()
 
 priv const DESK_KEY: std.hot.BoxKey<Desk> = std.hot.box_key<Desk>()
 
@@ -25,7 +32,7 @@ priv const REPLIES: u64 = 64
 pub fn c_ipc_new(human: [u8], mut server: u64) -> i32 {
     server = 0
     let .Some(name) = utf8(human) else { return E_UTF8 }
-    let desk = provide { std.sys.Random.Live } { Desk { server: kicad_ipc.embedded(name), docs: [], replies: [], last: 0 } }
+    let desk = provide { std.sys.Random.Live } { Desk { server: kicad_ipc.embedded(name), docs: [], replies: [], last: 0, runs: 0, ngspice: "", tasks: [] } }
     desk.server.contact_mesher = true
     match std.hot.try_box_new_shared_with_key<Desk>(move desk, DESK_KEY) {
         .Ok(h) => {
@@ -36,9 +43,30 @@ pub fn c_ipc_new(human: [u8], mut server: u64) -> i32 {
     }
 }
 
-/// End the server. Attached documents stay open.
+/// Say which package the program runs with: `file` is the absolute path of one of
+/// its files beside this library, or of the library. Agents then find its symbol
+/// and footprint libraries, as they do with the standalone server. Without this
+/// they get only those of the environment, the person and an installed KiCad.
+@export("kb_ipc_package")
+pub fn c_ipc_package(server: u64, file: [u8]) -> i32 {
+    let .Some(path) = utf8(file) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, desk) = move held
+    desk.server.libraries = .Some(provide { std.sys.SystemFs, std.sys.SystemEnv } { kicad_cli.erc.home_beside(path) })
+    std.hot.box_restore(move lease, move desk)
+    OK
+}
+
+/// End the server and its simulations. Attached documents stay open.
 @export("kb_ipc_close")
-pub fn c_ipc_close(server: u64) -> i32 { if std.hot.try_box_drop<Desk>(server) { OK } else { E_HANDLE } }
+pub fn c_ipc_close(server: u64) -> i32 {
+    let _ = c_ipc_sim_end(server)
+    if std.hot.try_box_drop<Desk>(server) { OK } else { E_HANDLE }
+}
 
 /// Serve `doc`, the open file of `path` (absolute), until it is detached or closed.
 @export("kb_ipc_attach")
@@ -139,6 +167,8 @@ pub fn c_ipc_discard_sheet(server: u64, root: [u8], sheet: [u8]) -> i32 {
 /// request, any edit of yours, or that many milliseconds, with `waited_ms` the
 /// time since it first came. KB_E_BUSY: an attached document is in use by
 /// another thread, or the server is, and nothing was done; send it again.
+/// KB_WORK, once kb_ipc_sim allowed simulations: call kb_ipc_work with `reply`
+/// for the answer; `len` is 0.
 /// Call this off the UI thread. The attached documents are busy during live
 /// exports. Route previews and assembly meshing run without document leases.
 @export("kb_ipc_dispatch")
@@ -162,6 +192,20 @@ pub fn c_ipc_dispatch(server: u64, request: [u8], waited_ms: u64, mut reply: u64
         } else {
             kicad_ipc.refresh(mut desk.server)
             serve(mut desk, 0, request, waited_ms, mut pending, mut retry_ms)
+        }
+    }
+    if pending is .Some(a) {
+        if a.simulation is .Some(task) {
+            // The simulator takes its time. Neither the documents nor the server wait for it.
+            let ticket = desk.last + 1
+            desk.last = ticket
+            if desk.tasks.len() >= REPLIES { let _ = desk.tasks.try_remove(0) }
+            let own = task.clone()
+            if own.request.ngspice.is_empty() { own.request.ngspice = desk.ngspice.clone() }
+            desk.tasks.push((ticket, move own))
+            reply = ticket
+            std.hot.box_restore(move lease, move desk)
+            return WORK
         }
     }
     // Contact tasks own their geometry. Release every document lease before
@@ -238,4 +282,176 @@ pub fn c_ipc_reply(server: u64, reply: u64, mut out: [u8], mut needed: u64) -> i
     if code == OK { desk.replies.retain { r => r.0 != reply } }
     std.hot.box_restore(move lease, move desk)
     code
+}
+
+/// Let agents run simulations, with the program `ngspice` (absolute, or empty to
+/// look for it). The host then answers KB_WORK with kb_ipc_work, calls
+/// kb_ipc_sim_tick while a run is under way, and kb_ipc_sim_end before it quits.
+@export("kb_ipc_sim")
+pub fn c_ipc_sim(server: u64, ngspice: [u8]) -> i32 {
+    let .Some(program) = utf8(ngspice) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, desk) = move held
+    let code = OK
+    if desk.runs == 0 {
+        match move std.hot.try_box_new_shared_with_key<kicad_ipc.Simulations>(kicad_ipc.Simulations.new(), RUNS_KEY) {
+            .Ok(h) => { desk.runs = h }
+            .Err(none) => {
+                provide { std.sys.SystemFs, std.sys.SystemProcess } { none.close() }
+                code = E_FULL
+            }
+        }
+    }
+    desk.ngspice = program
+    desk.server.solver = desk.runs != 0
+    std.hot.box_restore(move lease, move desk)
+    code
+}
+
+priv fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Do the work that kb_ipc_dispatch gave `ticket` for, and fetch the answer
+/// with kb_ipc_reply(`ticket`), `len` bytes. It may take as long as the request
+/// said it waits for a result. Other calls, with the same server and documents
+/// too, go on meanwhile.
+@export("kb_ipc_work")
+pub fn c_ipc_work(server: u64, ticket: u64, mut len: u64) -> i32 {
+    len = 0
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let found: Option<kicad_ipc.SimulationTask> = .None
+        let runs: u64 = 0
+        loop {
+            let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+                .Claimed(p) => move p,
+                .Invalid => return E_HANDLE,
+                .Busy => { nap(1); continue },
+            }
+            let (lease, desk) = move held
+            runs = desk.runs
+            for i in 0..desk.tasks.len() {
+                if desk.tasks[i].0 != ticket { continue }
+                if desk.tasks.try_remove(i) is .Some(t) { found = .Some(t.1) }
+                break
+            }
+            std.hot.box_restore(move lease, move desk)
+            break
+        }
+        let .Some(task) = found else { return E_NOT_FOUND }
+        // Ask for a result again and again instead of waiting for it, so that another agent's run or a stop gets in.
+        let waits = task.op == "RunSimulation" || task.op == "GetSimulationResult"
+        let until = millis() + (task.request.wait_ms ?? 250)
+        if waits { task.request.wait_ms = .Some(0) }
+        let last: Option<kicad_ipc.Simulated> = .None
+        loop {
+            let held = match std.hot.try_box_lease<kicad_ipc.Simulations>(runs, RUNS_KEY) {
+                .Claimed(p) => move p,
+                .Invalid => return E_HANDLE,
+                .Busy => { nap(1); continue },
+            }
+            let (lease, all) = move held
+            let now = all.work(task)
+            std.hot.box_restore(move lease, move all)
+            let going: u64 = 0
+            let gone = false
+            if now is .Run { reply, .. } {
+                if waits && reply.status == "SIM_RUNNING" { going = reply.run_id }
+                // Another run has taken its place since it was last seen.
+                gone = last.is_some() && !reply.refused.is_empty()
+            }
+            if !gone { last = .Some(move now) }
+            if going == 0 || gone || millis() >= until { break }
+            task.op = "GetSimulationResult"
+            task.request.run_id = going
+            nap(5)
+        }
+        let .Some(result) = last else { return E_NOT_FOUND }
+        loop {
+            let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+                .Claimed(p) => move p,
+                .Invalid => return E_HANDLE,
+                .Busy => { nap(1); continue },
+            }
+            let (lease, desk) = move held
+            if desk.replies.len() >= REPLIES { let _ = desk.replies.try_remove(0) }
+            let a = kicad_ipc.simulated(desk.server, result)
+            let bytes = move a.bytes
+            len = bytes.len()
+            desk.replies.push((ticket, move bytes))
+            std.hot.box_restore(move lease, move desk)
+            break
+        }
+        OK
+    }
+}
+
+/// Hold the runs to their limits, whether or not anyone asks for them, and end
+/// those of schematics that are closed. `running` is how many are under way:
+/// call this again within a moment until it is 0. KB_E_BUSY: call it again.
+@export("kb_ipc_sim_tick")
+pub fn c_ipc_sim_tick(server: u64, mut running: u64) -> i32 {
+    running = 0
+    let (runs, open) = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+        .Claimed(p) => {
+            let (lease, desk) = move p
+            let all = (desk.runs, kicad_ipc.open_schematics(desk.server))
+            std.hot.box_restore(move lease, move desk)
+            move all
+        },
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    if runs == 0 { return OK }
+    let held = match std.hot.try_box_lease<kicad_ipc.Simulations>(runs, RUNS_KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return OK,
+        .Busy => return E_BUSY,
+    }
+    let (lease, all) = move held
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess } { all.poll(open) }
+    running = all.running()
+    std.hot.box_restore(move lease, move all)
+    OK
+}
+
+/// Stop all simulations and allow no more. It waits for work under way, up to a second.
+@export("kb_ipc_sim_end")
+pub fn c_ipc_sim_end(server: u64) -> i32 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let until = millis() + 1000
+        let runs: u64 = 0
+        loop {
+            match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+                .Claimed(p) => {
+                    let (lease, desk) = move p
+                    runs = desk.runs
+                    desk.runs = 0
+                    desk.server.solver = false
+                    desk.tasks.clear()
+                    std.hot.box_restore(move lease, move desk)
+                    break
+                },
+                .Invalid => return E_HANDLE,
+                .Busy => { if millis() >= until { return E_BUSY } },
+            }
+            nap(1)
+        }
+        if runs == 0 { return OK }
+        loop {
+            match std.hot.try_box_lease<kicad_ipc.Simulations>(runs, RUNS_KEY) {
+                .Claimed(p) => {
+                    let (lease, all) = move p
+                    std.hot.box_retire(move lease)
+                    all.close()
+                    return OK
+                },
+                .Invalid => return OK,
+                .Busy => { if millis() >= until { return E_BUSY } },
+            }
+            nap(1)
+        }
+    }
 }

@@ -440,19 +440,17 @@ priv fn simulation_read_reply(op: str, raw: str) -> Reply fails { std.json.Bad }
     }
 }
 
-/// Only the standalone server owns a process runner. Keep subprocess privileges
-/// out of the library and embedded document hosts.
-pub fn simulation_document_open(s: Server, id: str) -> bool {
-    s.docs.any({ d => d.kind == DOC_SCH && d.id == id })
-}
-
-pub struct SimulationTask { pub document_id: str, pub op: str, pub request: eeschema.sim.Request }
+/// A request that needs the simulator. The library itself starts no program: a server with `solver` set hands the task
+/// to its host, which has the `Simulations`. Its texts are those of the open sheets, so the documents are free meanwhile.
+pub struct SimulationTask { pub document_id: str, pub op: str, pub request: eeschema.sim.Request, pub stock: str }
 
 priv fn schedule_simulation(mut s: Server, c: Call, body: [u8]) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     let .Some(i) = resolve_sch_doc(mut s, body) else { return Answer { bytes: envelope(s, sim_missing_doc(s, c.kind, body)) } }
     let op = cut_dots(c.kind)
     let q = simulation_request(s, i, op, body) catch { Failed { why } => return Answer { bytes: envelope(s, refuse(BAD, why)) } }
-    Answer { bytes: std.bytes.Bytes.new(), simulation: .Some(SimulationTask { document_id: s.docs[i].id.clone(), op, request: move q }) }
+    // Only the server's installation settings can add a stock root.
+    let stock = if s.libraries is .Some(home) { home.stock.clone() } else { "" }
+    Answer { bytes: std.bytes.Bytes.new(), simulation: .Some(SimulationTask { document_id: s.docs[i].id.clone(), op, request: move q, stock }) }
 }
 
 pub fn simulation_result(s: Server, r: eeschema.sim.RunReply, busy: bool = false) -> Answer {

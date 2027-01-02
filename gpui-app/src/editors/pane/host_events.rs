@@ -96,6 +96,7 @@ impl KicadBloodPane {
         cx.default_global::<SystemDialogs>().0.push(told);
         let pane = pane.downgrade();
         cx.on_app_quit(move |cx| {
+            crate::engine::agents::end_simulations();
             if let Some(pane) = pane.upgrade() {
                 let pane = pane.read(cx);
                 let events: &Teller = &pane.events;

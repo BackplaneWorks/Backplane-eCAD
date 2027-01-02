@@ -26,6 +26,35 @@ impl Blood {
             unsafe { self.__library.get(b"kb_ipc_discard_sheet\0").ok()? };
         Some(unsafe { f(server, root, root_len, sheet, sheet_len) })
     }
+    /// Optional FFI entrypoint (`kb_ipc_package`): tells the server which package's libraries agents get.
+    pub unsafe fn ipc_package(&self, server: u64, file: *const u8, len: usize) -> Option<i32> {
+        let f: libloading::Symbol<unsafe extern "C" fn(u64, *const u8, usize) -> i32> =
+            unsafe { self.__library.get(b"kb_ipc_package\0").ok()? };
+        Some(unsafe { f(server, file, len) })
+    }
+    /// Optional FFI entrypoint (`kb_ipc_sim`): lets agents run simulations. An engine that has it has the three below too.
+    pub unsafe fn ipc_sim(&self, server: u64, ngspice: *const u8, len: usize) -> Option<i32> {
+        let f: libloading::Symbol<unsafe extern "C" fn(u64, *const u8, usize) -> i32> =
+            unsafe { self.__library.get(b"kb_ipc_sim\0").ok()? };
+        Some(unsafe { f(server, ngspice, len) })
+    }
+    /// Optional FFI entrypoint (`kb_ipc_work`).
+    pub unsafe fn ipc_work(&self, server: u64, ticket: u64, len: *mut u64) -> Option<i32> {
+        let f: libloading::Symbol<unsafe extern "C" fn(u64, u64, *mut u64) -> i32> =
+            unsafe { self.__library.get(b"kb_ipc_work\0").ok()? };
+        Some(unsafe { f(server, ticket, len) })
+    }
+    /// Optional FFI entrypoint (`kb_ipc_sim_tick`).
+    pub unsafe fn ipc_sim_tick(&self, server: u64, running: *mut u64) -> Option<i32> {
+        let f: libloading::Symbol<unsafe extern "C" fn(u64, *mut u64) -> i32> =
+            unsafe { self.__library.get(b"kb_ipc_sim_tick\0").ok()? };
+        Some(unsafe { f(server, running) })
+    }
+    /// Optional FFI entrypoint (`kb_ipc_sim_end`).
+    pub unsafe fn ipc_sim_end(&self, server: u64) -> Option<i32> {
+        let f: libloading::Symbol<unsafe extern "C" fn(u64) -> i32> = unsafe { self.__library.get(b"kb_ipc_sim_end\0").ok()? };
+        Some(unsafe { f(server) })
+    }
     /// Optional FFI entrypoint (`kb_doc_mark_saved_at`) introduced after `06e069ab`.
     /// Returns `None` when running against an older `libkicad_blood` binary.
     pub unsafe fn doc_mark_saved_at(&self, doc: u64, revision: u64) -> Option<i32> {
@@ -116,7 +145,7 @@ pub fn program(name: &str) -> Option<PathBuf> {
 }
 
 /// BACKPLANE_ECAD_LIB (or legacy KICAD_BLOOD_LIB) overrides both packaged and development locations.
-fn library_path() -> Result<PathBuf, String> {
+pub fn library_path() -> Result<PathBuf, String> {
     if let Some((var, path)) = std::env::var_os("BACKPLANE_ECAD_LIB")
         .filter(|v| !v.is_empty())
         .map(|p| ("BACKPLANE_ECAD_LIB", p))
@@ -195,7 +224,7 @@ mod tests {
     #[test]
     fn optional_functions_are_not_in_the_bindings() {
         let bindings = include_str!(concat!(env!("OUT_DIR"), "/bindings.rs"));
-        for name in ["kb_doc_mark_saved_at", "kb_doc_saved_revision", "kb_ipc_discard_lazy", "kb_ipc_discard_sheet"] {
+        for name in ["kb_doc_mark_saved_at", "kb_doc_saved_revision", "kb_ipc_discard_lazy", "kb_ipc_discard_sheet", "kb_ipc_package", "kb_ipc_sim", "kb_ipc_work", "kb_ipc_sim_tick", "kb_ipc_sim_end"] {
             assert!(include_str!("../../../ffi/kicad_blood.h").contains(name), "{name}");
             assert!(!bindings.contains(name), "{name}");
         }

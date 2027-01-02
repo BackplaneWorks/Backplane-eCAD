@@ -1,0 +1,93 @@
+/// The simulator runs of the open schematics, for a server whose host lets it run programs: the standalone server,
+/// and the editor for its agents.
+namespace kicad_ipc
+
+// Run ids are local to an open schematic. A new open of the same path gets
+// a fresh document id and cannot collect or stop a previous session's run.
+priv struct SheetRun { id: str, solver: eeschema.sim.Runner }
+pub struct Simulations { runs: Vec<SheetRun> }
+
+/// What came of a `SimulationTask`; `simulated` makes the answer of it.
+pub enum Simulated {
+    Netlist { raw: str },
+    /// `busy`: refused, since another run is under way.
+    Run { reply: eeschema.sim.RunReply, busy: bool },
+    Stopped { stopping: bool },
+}
+
+pub fn Simulations.new() -> Simulations { Simulations { runs: [] } }
+
+priv fn Simulations.index(mut r: Simulations, id: str) -> u64 {
+    for i in 0..r.runs.len() { if r.runs[i].id == id { return i } }
+    r.runs.push(SheetRun { id: id.clone(), solver: eeschema.sim.Runner.new() })
+    r.runs.len() - 1
+}
+
+/// How many are under way.
+pub fn Simulations.running(r: Simulations) -> u64 {
+    let n: u64 = 0
+    for entry in r.runs { if entry.solver.busy() { n += 1 } }
+    n
+}
+
+/// Takes in what has ended, ends what is over its limits, and closes the runs of schematics that are not among `open`.
+/// A run has no other limit than this, so call it again and again while one is under way.
+pub fn Simulations.poll(mut r: Simulations, open: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let i: u64 = 0
+    while i < r.runs.len() {
+        if !open.any({ id => id == r.runs[i].id }) {
+            let removed = r.runs.try_remove(i)
+            match move removed { .Some(entry) => entry.close(), .None => {} }
+            continue
+        }
+        if r.runs[i].solver.busy() { let _ = r.runs[i].solver.collect(0, 0) }
+        i += 1
+    }
+}
+
+priv fn SheetRun.close(move entry: SheetRun) needs { std.sys.Fs, std.sys.Process } {
+    let SheetRun { id: _, solver } = move entry
+    solver.close()
+}
+
+/// Stops them all.
+pub fn Simulations.close(move r: Simulations) needs { std.sys.Fs, std.sys.Process } {
+    let Simulations { runs } = move r
+    for entry in move runs { entry.close() }
+}
+
+/// Does what a request asked for, waiting for a result as long as the request says.
+pub fn Simulations.work(mut r: Simulations, task: SimulationTask) -> Simulated needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let q = task.request
+    if task.op == "GetSimulationNetlist" {
+        // Measured IBIS drivers need ngspice even to produce the deck.
+        let raw = eeschema.sim.dispatch_solving(task.op, std.json.encode(q)) catch { _ => .None }
+        return .Netlist { raw: raw ?? "" }
+    }
+    let i = r.index(task.document_id)
+    match task.op {
+        "RunSimulation" => {
+            // run first collects a finished job. A refusal with a job still
+            // active means busy, unlike a stale GetSimulationResult id.
+            let reply = r.runs[i].solver.run(q, task.stock)
+            .Run { reply, busy: r.runs[i].solver.busy() }
+        }
+        "GetSimulationResult" => .Run { reply: r.runs[i].solver.collect(q.run_id, q.wait_ms ?? 250), busy: false }
+        _ => .Stopped { stopping: r.runs[i].solver.stop(q.run_id) }
+    }
+}
+
+pub fn simulated(s: Server, x: Simulated) -> Answer {
+    match x {
+        .Netlist { raw } => simulation_netlist(s, raw)
+        .Run { reply, busy } => simulation_result(s, reply, busy)
+        .Stopped { stopping } => simulation_stopped(s, stopping)
+    }
+}
+
+/// The schematics that a server has open, for `Simulations.poll`.
+pub fn open_schematics(s: Server) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in s.docs { if d.kind == DOC_SCH { out.push(d.id.clone()) } }
+    out
+}

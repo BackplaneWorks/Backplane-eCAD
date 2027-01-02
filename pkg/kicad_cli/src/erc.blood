@@ -20,8 +20,14 @@ fn folders_beside(exe: str) -> Vec<str> {
 /// The library folders for a command line: those the environment names, else those packaged with this program,
 /// else the system's.
 pub fn packaged_home() -> eeschema.erc.LibraryHome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    home_beside(std.sys.Process.self_path() ?? "")
+}
+
+/// The same for the package that `program`, one of its files, is in: as a library this code runs in a program of
+/// another folder.
+pub fn home_beside(program: str) -> eeschema.erc.LibraryHome needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("KICAD_STOCK_DATA_HOME") is .None && std.sys.Env.var("KICAD_RUNTIME") is .None {
-        for folder in folders_beside(kicad_cli.paths.portable(std.sys.Process.self_path() ?? "")) {
+        for folder in folders_beside(kicad_cli.paths.portable(program)) {
             for kind in ["footprints", "symbols", "template", "3dmodels"] {
                 if std.sys.Fs.exists("$folder/$kind") ?? false { return home_with(folder) }
             }

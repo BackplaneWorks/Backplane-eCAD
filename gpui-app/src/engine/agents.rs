@@ -1071,7 +1071,14 @@ pub(crate) fn answer_from(
                     else {
                         return Ok(rejected("Human requests require the registered local hub"));
                     };
-                    let result = dispatch(a, server, &translated, waited)?;
+                    let result = match begin(a, server, &translated, waited)? {
+                        Some(Step::Work(ticket)) => {
+                            drop(turn);
+                            return work(a, server, ticket);
+                        }
+                        Some(Step::Answered(answer)) => Some(answer),
+                        None => None,
+                    };
                     // Some v1 and v2 errors echo the client name. Never publish it.
                     if let Some(Answer::Reply(bytes)) = &result {
                         if part(bytes, 2).is_some_and(|status| {
@@ -1082,7 +1089,14 @@ pub(crate) fn answer_from(
                     }
                     result
                 } else {
-                    dispatch(a, server, request, waited)?
+                    match begin(a, server, request, waited)? {
+                        Some(Step::Work(ticket)) => {
+                            drop(turn);
+                            return work(a, server, ticket);
+                        }
+                        Some(Step::Answered(answer)) => Some(answer),
+                        None => None,
+                    }
                 }
             }
             Ok(false) => None,
@@ -1132,6 +1146,13 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
             let name = format!("person-{}", crate::editors::library::uuid().text());
             let mut server = 0;
             status("start agent server", unsafe { a.kb_ipc_new(name.as_ptr(), name.len(), &mut server) })?;
+            if let Ok(file) = kicad_blood_sys::library_path() && let Some(file) = file.to_str() {
+                let file = file.strip_prefix(r"\\?\").unwrap_or(file);
+                let _ = unsafe { a.ipc_package(server, file.as_ptr(), file.len()) };
+            }
+            // Without one the engine says so to the agent that asks for a run.
+            let ngspice = crate::editors::schematic_dialogs::find_ngspice().ok().and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_default();
+            let _ = unsafe { a.ipc_sim(server, ngspice.as_ptr(), ngspice.len()) };
             (desk.server, desk.person) = (server, name);
         }
         (desk.server, desk.closed.clone())
@@ -1234,8 +1255,68 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
     Ok(true)
 }
 
+/// What the engine makes of a request in its turn.
+enum Step {
+    Answered(Answer),
+    /// A simulation, which `work` runs or looks up. It takes no turn.
+    Work(u64),
+}
+
 /// `None` when the server is busy.
 fn dispatch(a: Api, server: u64, request: &[u8], waited: Duration) -> Result<Option<Answer>, String> {
+    Ok(match begin(a, server, request, waited)? {
+        Some(Step::Answered(answer)) => Some(answer),
+        Some(Step::Work(ticket)) => Some(work(a, server, ticket)?),
+        None => None,
+    })
+}
+
+/// Runs or looks up a simulation. The engine waits for the simulator as long as the request says, and answers others
+/// meanwhile: never call it with the turn that they need.
+fn work(a: Api, server: u64, ticket: u64) -> Result<Answer, String> {
+    let mut len = 0;
+    status("simulation", unsafe { a.ipc_work(server, ticket, &mut len) }.ok_or("The engine runs no simulations")?)?;
+    watch_simulations(a, server);
+    fetch(a, server, ticket, len)
+}
+
+/// Holds the runs to their limits while there are any: the agent that started one may be gone.
+fn watch_simulations(a: Api, server: u64) {
+    static WATCHED: Mutex<bool> = Mutex::new(false);
+    let mut watched = lock(&WATCHED);
+    if *watched {
+        return;
+    }
+    *watched = std::thread::Builder::new()
+        .name("simulations".into())
+        .spawn(move || {
+            loop {
+                let mut running = 0;
+                let code = unsafe { a.ipc_sim_tick(server, &mut running) };
+                if code != Some(KB_E_BUSY) && running == 0 {
+                    // One that began since has its own call waiting for the lock.
+                    let mut watched = lock(&WATCHED);
+                    let code = unsafe { a.ipc_sim_tick(server, &mut running) };
+                    if code != Some(KB_E_BUSY) && running == 0 {
+                        *watched = false;
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+        .is_ok();
+}
+
+/// Stops what agents simulate, as the program ends.
+pub(crate) fn end_simulations() {
+    let server = lock(&DESK).server;
+    if server != 0 && let Ok(a) = library() {
+        let _ = unsafe { a.ipc_sim_end(server) };
+    }
+}
+
+fn begin(a: Api, server: u64, request: &[u8], waited: Duration) -> Result<Option<Step>, String> {
     let (mut reply, mut len, mut retry) = (0, 0, 0);
     let waited = waited.as_millis() as u64;
     let code = unsafe {
@@ -1244,10 +1325,17 @@ fn dispatch(a: Api, server: u64, request: &[u8], waited: Duration) -> Result<Opt
     if code == KB_E_BUSY {
         return Ok(None);
     }
+    if code == KB_WORK as i32 {
+        return Ok(Some(Step::Work(reply)));
+    }
     status("agent request", code)?;
     if retry > 0 {
-        return Ok(Some(Answer::Later(Duration::from_millis(retry))));
+        return Ok(Some(Step::Answered(Answer::Later(Duration::from_millis(retry)))));
     }
+    fetch(a, server, reply, len).map(|answer| Some(Step::Answered(answer)))
+}
+
+fn fetch(a: Api, server: u64, reply: u64, len: u64) -> Result<Answer, String> {
     // Another request may have the server for a moment; the reply waits.
     loop {
         let mut busy = false;
@@ -1257,7 +1345,7 @@ fn dispatch(a: Api, server: u64, request: &[u8], waited: Duration) -> Result<Opt
             code
         });
         if !busy {
-            return bytes.map(|b| Some(Answer::Reply(b)));
+            return bytes.map(Answer::Reply);
         }
         std::thread::sleep(Duration::from_micros(200));
     }

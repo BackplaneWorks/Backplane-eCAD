@@ -325,6 +325,14 @@ fn sweep(root: str) needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
+/// Writes a file of a run's own folder. Those are gone when it ends, so unlike `Fs.write` this does not wait for the
+/// disk, which takes seconds when that is busy.
+priv fn write_scratch(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
 fn Runner.launch(mut r: Runner, p: Plan, checked: str) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let root = if p.scratch.is_empty() { slashed(std.sys.temp_dir()) } else { slashed(p.scratch) }
     let folder = tidy("$root/kicad-sim-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
@@ -332,7 +340,7 @@ fn Runner.launch(mut r: Runner, p: Plan, checked: str) -> Option<str> needs { st
     let why = try {
         if !p.scratch.is_empty() { std.sys.Fs.make_dir_all(root)? }
         std.sys.Fs.create_dir_mode(folder, 448)?
-        std.sys.write_text("$folder/deck.cir", checked)?
+        write_scratch("$folder/deck.cir", std.bytes.of_str(checked))?
         ""
     } catch { std.sys.IoError { path, .. } => "cannot write '$path'" }
     if !why.is_empty() { return .Some(why) }
@@ -346,7 +354,7 @@ fn Runner.launch(mut r: Runner, p: Plan, checked: str) -> Option<str> needs { st
     let made = try spawn(job.plan, folder, "log")
     match move made {
         .Ok(c) => {
-            std.sys.write_text("$folder/pid", "${std.sys.IoChild.pid(c)}") ?? ()
+            write_scratch("$folder/pid", std.bytes.of_str("${std.sys.IoChild.pid(c)}")) ?? ()
             let lines = opening(job.plan)
             for l in ["set filetype=binary", "run out.raw", "echo @@ran"] { lines.push(l.clone()) }
             job.send(mut c, lines)
@@ -717,7 +725,7 @@ fn Job.name_branches(mut j: Job, mut plots: Vec<RawPlot>) needs { std.sys.Clock,
 /// was stopped, in a new one. Answers with what each said.
 fn Runner.after(mut r: Runner, mut j: Job, data: Vec<u8>, plot: RawPlot, posts: Vec<str>) -> Vec<Vec<str>> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let out: Vec<Vec<str>> = []
-    std.sys.Fs.write("${j.folder}/live.raw", rewrite(data, plot)) ?? ()
+    write_scratch("${j.folder}/live.raw", rewrite(data, plot)) ?? ()
     let lines: Vec<str> = []
     let held = r.child.take()
     if j.stop != Stop.No || held.is_none() {

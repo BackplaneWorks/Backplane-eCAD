@@ -8,6 +8,9 @@ namespace kicad_ffi
 
 @export("KB_OK")
 pub const OK: i32 = 1
+/// Of kb_ipc_dispatch: there is more to do, by kb_ipc_work.
+@export("KB_WORK")
+pub const WORK: i32 = 2
 @export("KB_E_HANDLE")
 pub const E_HANDLE: i32 = -1
 @export("KB_E_UTF8")

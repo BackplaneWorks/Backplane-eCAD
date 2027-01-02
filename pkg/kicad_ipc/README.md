@@ -16,6 +16,15 @@ that time.
 `kb_ipc_dispatch`. Clients cannot open, close or revert documents there, or shut the server down (`AS_BUSY`). Routing
 previews (`Run*`) use `handle_apart`, which lends nothing, so a new `Run*` command must not touch `docs`.
 
+`kb_ipc_package` names the package that the host runs with, for its symbol and footprint libraries.
+
+Simulations are refused until the host calls `kb_ipc_sim` with a path to ngspice. `GetApiInfo` names `sim-run` and
+`sim-safe-deck` from then on. ngspice takes its time, so `kb_ipc_dispatch` only writes the deck and returns `KB_WORK`
+with a ticket. The host gives the ticket to `kb_ipc_work` on the same thread, holding no lock: edits, other requests,
+progress queries and stops go on meanwhile. Call `kb_ipc_sim_tick` every 50 ms or so while it says something runs. It
+ends runs that are over their time limit or whose sheet has closed. `kb_ipc_sim_end` ends all of them, and so does
+`kb_ipc_close`. `Simulations` in `src/sim_runs.blood` keeps the runs, here and in the standalone server.
+
 ## Who edits
 
 The client name in the request header is the actor. Only the name given by `--human-client` is the person; a request
