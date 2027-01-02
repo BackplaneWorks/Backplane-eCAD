@@ -6,6 +6,9 @@ namespace kicad_ipc;
 
 /// The last format that KiCad 7 wrote. Those between it and KiCad 8's come from unfinished versions, which no released KiCad 7 reads.
 priv const SEVEN: i64 = 20221018
+/// Those of KiCad 8 and 9 as they were released.
+priv const EIGHT: i64 = 20240108
+priv const NINE: i64 = 20241229
 /// Since this format a line has a `stroke`, before only a width.
 priv const STROKES: i64 = 20211229
 
@@ -30,6 +33,51 @@ priv const SEVEN_WORDS: [(str, str); 27] = [
     ("zone fill", "arc_segments hatch_border_algorithm hatch_gap hatch_min_hole_area hatch_orientation hatch_smoothing_level hatch_smoothing_value hatch_thickness island_area_min island_removal_mode mode radius smoothing thermal_bridge_width thermal_gap"),
     ("group", "id members"), ("model", "at hide offset opacity rotate scale"),
 ]
+/// The same of KiCad 8.0.9.
+priv const EIGHT_WORDS: [(str, str); 19] = [
+    ("footprint module", "at attr autoplace_cost180 autoplace_cost90 clearance descr dimension fp_arc fp_circle fp_curve fp_line fp_poly fp_rect fp_text fp_text_box generator generator_version group image layer locked model net_tie_pad_groups pad path placed private_layers property sheetfile sheetname solder_mask_margin solder_paste_margin solder_paste_ratio tags tedit thermal_gap thermal_width tstamp uuid version zone zone_connect"),
+    ("fp_arc fp_circle fp_curve fp_line fp_poly fp_rect gr_arc gr_bbox gr_circle gr_curve gr_line gr_poly gr_rect gr_vector", "angle center end fill layer locked mid net pts start status stroke tstamp uuid width"),
+    ("gr_text fp_text property", "at effects hide layer locked render_cache tstamp unlocked uuid"),
+    ("gr_text_box fp_text_box", "angle border effects end layer locked pts render_cache start stroke tstamp uuid"),
+    ("pad", "at chamfer chamfer_ratio clearance die_length drill keep_end_layers layers locked net options pinfunction pintype primitives property rect_delta remove_unused_layers roundrect_rratio size solder_mask_margin solder_paste_margin solder_paste_margin_ratio teardrops thermal_bridge_angle thermal_bridge_width thermal_gap thermal_width tstamp uuid zone_connect zone_layer_connections"),
+    ("segment arc", "end layer locked mid net start status tstamp uuid width"),
+    ("via", "at blind drill free keep_end_layers layers locked micro net remove_unused_layers size status teardrops tstamp uuid zone_layer_connections"),
+    ("teardrops", "allow_two_segments best_length_ratio best_width_ratio curve_points enabled filter_ratio max_length max_width prefer_zone_connections"),
+    ("zone", "attr connect_pads fill fill_segments filled_areas_thickness filled_polygon hatch keepout layer layers locked min_thickness name net net_name polygon priority tstamp uuid"),
+    ("dimension", "arrow1a arrow1b arrow2a arrow2b crossbar feature1 feature2 format gr_text height layer leader_length locked orientation pts style tstamp type uuid width"),
+    ("format", "override_value precision prefix suffix suppress_zeroes units units_format"),
+    ("style", "arrow_length extension_height extension_offset keep_text_aligned text_frame text_position_mode thickness"),
+    ("group", "id locked members uuid"),
+    ("image", "at data layer locked scale uuid"),
+    ("target", "at layer size tstamp uuid width"),
+    ("model", "at hide offset opacity rotate scale"),
+    ("effects", "font hide justify"),
+    ("font", "bold face italic line_spacing size thickness"),
+    ("stroke", "color type width"),
+]
+/// The same of KiCad 9.0.9.
+priv const NINE_WORDS: [(str, str); 20] = [
+    ("footprint module", "at attr autoplace_cost180 autoplace_cost90 clearance component_classes descr dimension embedded_files embedded_fonts fp_arc fp_circle fp_curve fp_line fp_poly fp_rect fp_text fp_text_box generator generator_version group image layer locked model net_tie_pad_groups pad path placed private_layers property sheetfile sheetname solder_mask_margin solder_paste_margin solder_paste_margin_ratio solder_paste_ratio table tags tedit thermal_gap thermal_width tstamp uuid version zone zone_connect"),
+    ("fp_arc fp_circle fp_curve fp_line fp_poly fp_rect gr_arc gr_bbox gr_circle gr_curve gr_line gr_poly gr_rect gr_vector", "angle center end fill layer layers locked mid net pts solder_mask_margin start status stroke tstamp uuid width"),
+    ("gr_text fp_text property", "at effects hide layer locked render_cache tstamp unlocked uuid"),
+    ("gr_text_box fp_text_box", "angle border effects end layer locked margins pts render_cache start stroke tstamp uuid"),
+    ("table_cell", "angle border effects end layer locked margins pts render_cache span start stroke tstamp uuid"),
+    ("pad", "at chamfer chamfer_ratio clearance die_length drill keep_end_layers layers locked net options padstack pinfunction pintype primitives property rect_delta remove_unused_layers roundrect_rratio size solder_mask_margin solder_paste_margin solder_paste_margin_ratio teardrops tenting thermal_bridge_angle thermal_bridge_width thermal_gap thermal_width tstamp uuid zone_connect zone_layer_connections"),
+    ("segment arc", "end layer layers locked mid net solder_mask_margin start status tstamp uuid width"),
+    ("via", "at blind drill free keep_end_layers layers locked micro net padstack remove_unused_layers size status teardrops tenting tstamp uuid zone_layer_connections"),
+    ("teardrops", "allow_two_segments best_length_ratio best_width_ratio curve_points curved_edges enabled filter_ratio max_length max_width prefer_zone_connections"),
+    ("zone", "attr connect_pads fill fill_segments filled_areas_thickness filled_polygon hatch keepout layer layers locked min_thickness name net net_name placement polygon priority tstamp uuid"),
+    ("dimension", "arrow1a arrow1b arrow2a arrow2b crossbar feature1 feature2 format gr_text height layer leader_length locked orientation pts style tstamp type uuid width"),
+    ("format", "override_value precision prefix suffix suppress_zeroes units units_format"),
+    ("style", "arrow_direction arrow_length extension_height extension_offset keep_text_aligned text_frame text_position_mode thickness"),
+    ("group", "id locked members uuid"),
+    ("image", "at data layer locked scale uuid"),
+    ("target", "at layer size tstamp uuid width"),
+    ("model", "at hide offset opacity rotate scale"),
+    ("effects", "font hide justify"),
+    ("font", "bold face italic line_spacing size thickness"),
+    ("stroke", "color type width"),
+]
 priv const SEVEN_MARKS: str = "virtual through_hole smd board_only exclude_from_pos_files exclude_from_bom allow_missing_courtyard allow_soldermask_bridges"
 priv const SEVEN_PADS: str = "pad_prop_bga pad_prop_fiducial_glob pad_prop_fiducial_loc pad_prop_testpoint pad_prop_castellated pad_prop_heatsink none"
 
@@ -48,12 +96,37 @@ priv fn may_be_old(text: str) -> bool {
     i += 9
     let from = i
     while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1 }
-    (std.num.parse_i64(text[from..i]) ?? 0) <= SEVEN
+    let version = std.num.parse_i64(text[from..i]) ?? 0
+    version <= SEVEN || version == EIGHT || version == NINE
 }
 
-/// What to say when the board `text` is written in older words: KiCad 7 has no mark for parts that are not to be placed.
+/// What to say when the board `text` is written in older words.
 pub fn lost_in_older_words(text: str) -> str {
     let nodes = kicad_sexpr.parse(text) catch { _ => return "" }
+    let version: i64 = 0
+    if kicad_sexpr.child(text, nodes, 0, "version") is .Some(v) { version = std.num.parse_i64(atom(text, nodes, v + 2)) ?? 0 }
+    let out = if version <= SEVEN { lost_marks(text, nodes) } else { "" }
+    if version <= EIGHT && lost_margins(text, nodes) {
+        if !out.is_empty() { out.push(" ") }
+        out.push("The board has the format of KiCad 8 or older, where text boxes have no margins of their own. The text of some stands a little off in the file.")
+    }
+    out
+}
+
+/// Whether a text box has other margins than KiCad 8 and older give every one.
+priv fn lost_margins(text: str, nodes: [kicad_sexpr.Node]) -> bool {
+    for i in 1..nodes.len() {
+        if !nodes[i].list || kicad_sexpr.child(text, nodes, i, "margins").is_none() { continue }
+        let h = head(text, nodes, i)
+        if h != "gr_text_box" && h != "fp_text_box" { continue }
+        let t = kicad_sexpr.tree(text[nodes[i].start..nodes[i].end]) catch { _ => continue }
+        if t.find("margins") is .Some(m) { if !kicad_cli.downgrade.usual_margins(t, m) { return true } }
+    }
+    false
+}
+
+/// KiCad 7 has no mark for parts that are not to be placed.
+priv fn lost_marks(text: str, nodes: [kicad_sexpr.Node]) -> str {
     let parts = ""
     let i: u64 = 2
     while i < nodes.len() {
@@ -77,6 +150,54 @@ pub fn lost_in_older_words(text: str) -> str {
     "The board has the format of KiCad 7 or older, which has no mark for 'Do not place'. The file does not have it for $parts: these parts may be in its placement file."
 }
 
+/// Why the board `text` cannot be written in its format: it has an item that KiCad of that time does not know, and would be lost with
+/// it. Nothing when it can, as every board of a released KiCad.
+pub fn older_board_error(text: str) -> str {
+    if !may_be_old(text) || !["(barcode", "(point", "(table", "(generated", "(embedded_files", "(padstack"].any({ w => text.contains(w) }) { return "" }
+    let nodes = kicad_sexpr.parse(text) catch { _ => return "" }
+    if head(text, nodes, 0) != "kicad_pcb" { return "" }
+    let .Some(v) = kicad_sexpr.child(text, nodes, 0, "version") else { return "" }
+    let what = unknown_item(text, nodes, std.num.parse_i64(atom(text, nodes, v + 2)) ?? 0)
+    if what.is_empty() { return "" }
+    "the board has the format of KiCad ${kicad_of(std.num.parse_i64(atom(text, nodes, v + 2)) ?? 0)}, which has no $what. Delete it, or save the board with a newer KiCad first"
+}
+
+priv fn kicad_of(version: i64) -> str { if version == NINE { "9" } else if version == EIGHT { "8" } else { "7 or older" } }
+
+/// The first item of the board, or of a footprint, that no reader of its format knows; "" when there is none.
+priv fn unknown_item(text: str, nodes: [kicad_sexpr.Node], version: i64) -> str {
+    if version < 1 || (version > SEVEN && version != EIGHT && version != NINE) { return "" }
+    let i: u64 = 2
+    while i < nodes.len() {
+        let at = i
+        i = nodes[i].after
+        let h = head(text, nodes, at)
+        let what = unknown_kind(text, nodes, at, h, version)
+        if !what.is_empty() { return what }
+        if h != "footprint" && h != "module" { continue }
+        let j = at + 2
+        while j < nodes[at].after {
+            let w = head(text, nodes, j)
+            let inner = unknown_kind(text, nodes, j, w, version)
+            if !inner.is_empty() { return inner }
+            if w == "pad" && version <= EIGHT && kicad_sexpr.child(text, nodes, j, "padstack").is_some() { return "pads with other shapes on other layers" }
+            j = nodes[j].after
+        }
+    }
+    ""
+}
+
+priv fn unknown_kind(text: str, nodes: [kicad_sexpr.Node], at: u64, h: str, version: i64) -> str {
+    match h {
+        "barcode" => "barcodes"
+        "point" => "reference points"
+        "table" if version <= EIGHT => "tables"
+        "generated" if version <= SEVEN => "tuning patterns"
+        "embedded_files" if version <= EIGHT => if kicad_sexpr.child(text, nodes, at, "file").is_some() { "embedded files" } else { "" }
+        _ => ""
+    }
+}
+
 /// The board `text` in the words of its own format when that is one of KiCad 7 or older. None when it has no others, as every board
 /// that those versions wrote, and for every newer board.
 pub fn older_words(text: str) -> Option<str> {
@@ -85,12 +206,36 @@ pub fn older_words(text: str) -> Option<str> {
     if head(text, nodes, 0) != "kicad_pcb" { return .None }
     let .Some(v) = kicad_sexpr.child(text, nodes, 0, "version") else { return .None }
     let version = std.num.parse_i64(atom(text, nodes, v + 2)) ?? 0
-    if version < 1 || version > SEVEN { return .None }
+    if version < 1 || (version > SEVEN && version != EIGHT && version != NINE) { return .None }
+    // One that cannot be told whole is left as it is.
+    if !unknown_item(text, nodes, version).is_empty() { return .None }
     let swaps: Vec<Swap> = []
     let i: u64 = 2
     while i < nodes.len() {
         let h = head(text, nodes, i)
-        if h.starts_with("gr_") || among("footprint module segment arc via zone group image dimension target", h) { older_list(text, nodes, i, h, version, mut swaps) }
+        // What the board was last plotted with has true and false before KiCad 8.
+        if h == "setup" && version <= SEVEN && kicad_sexpr.child(text, nodes, i, "pcbplotparams") is .Some(p) {
+            let j = p + 2
+            while j < nodes[p].after {
+                if nodes[j].list && j + 3 == nodes[j].after {
+                    let said = atom(text, nodes, j + 2)
+                    if said == "yes" || said == "no" { swaps.push(Swap { from: nodes[j + 2].start, to: nodes[j + 2].end, by: if said == "yes" { "true" } else { "false" } }) }
+                }
+                j = nodes[j].after
+            }
+        }
+        if version <= EIGHT && (h == "embedded_fonts" || h == "embedded_files") { left_out(text, nodes, i, mut swaps) }
+        // How vias are covered, which our versions up to 18.7 wrote on any board, and which then opened nowhere.
+        if h == "setup" {
+            let j = i + 2
+            while j < nodes[i].after {
+                let w = head(text, nodes, j)
+                if among("covering plugging capping filling", w) || (w == "tenting" && version <= EIGHT) { left_out(text, nodes, j, mut swaps) }
+                if w == "tenting" && version == NINE { older_tenting(text, nodes, j, mut swaps) }
+                j = nodes[j].after
+            }
+        }
+        if h.starts_with("gr_") || among("footprint module segment arc via zone group image dimension target table", h) { if version > SEVEN { later_list(text, nodes, i, h, version, mut swaps) } else { older_list(text, nodes, i, h, version, mut swaps) } }
         i = nodes[i].after
     }
     if swaps.is_empty() { return .None }
@@ -126,7 +271,8 @@ pub fn in_older_words(input: str) -> str {
     let out = Older { board: "" }
     if older_words(file) is .Some(text) { out.board = move text; out.warning = lost_in_older_words(file) }
     else {
-        out.error = older_sheet_error(file)
+        out.error = older_board_error(file)
+        if out.error.is_empty() { out.error = older_sheet_error(file) }
         if out.error.is_empty() && older_sheet(file) is .Some(text) { out.board = move text; out.warning = lost_in_older_sheet(file) }
     }
     std.json.encode(out)
@@ -274,6 +420,57 @@ priv fn older_list(text: str, nodes: [kicad_sexpr.Node], at: u64, place: str, ve
             if k + 1 < end && !nodes[k + 1].list && text[nodes[k].start..nodes[k].end] == "locked" { k += 1 }
             swaps.push(Swap { from: nodes[k].end, to: nodes[k].end, by: if upright { " (at 0 0)" } else { " (at 0 0 unlocked)" } })
         }
+    }
+}
+
+/// KiCad 9 names the sides that are covered, and has no yes and no for them.
+priv fn older_tenting(text: str, nodes: [kicad_sexpr.Node], k: u64, mut swaps: Vec<Swap>) {
+    if !has_lists(nodes, k) { return }
+    let sides = ""
+    for side in ["front", "back"] { if kicad_sexpr.child(text, nodes, k, side) is .Some(q) { if said_yes(text, nodes, q) { sides.push(" $side") } } }
+    swaps.push(Swap { from: nodes[k].start, to: nodes[k].end, by: if sides.is_empty() { "(tenting none)" } else { "(tenting$sides)" } })
+}
+
+/// The same for KiCad 8 and 9, which have the forms of today in the main and lack some of the words.
+priv fn later_list(text: str, nodes: [kicad_sexpr.Node], at: u64, place: str, version: i64, mut swaps: Vec<Swap>) {
+    let known: Option<str> = .None
+    if version == EIGHT { for row in EIGHT_WORDS { if among(row.0, place) { known = .Some(row.1.clone()); break } } }
+    else { for row in NINE_WORDS { if among(row.0, place) { known = .Some(row.1.clone()); break } } }
+    let .Some(words) = known else { return }
+    let drawing = place.starts_with("gr_") || place.starts_with("fp_")
+    let j = at + 2
+    while j < nodes[at].after {
+        let n = nodes[j]
+        let k = j
+        j = n.after
+        if !n.list {
+            if place == "via" && text[n.start..n.end] == "buried" { swaps.push(Swap { from: n.start, to: n.end, by: "blind" }) }
+            continue
+        }
+        if k + 1 >= n.after { continue }
+        let h = head(text, nodes, k)
+        let said = if k + 2 < n.after && !nodes[k + 2].list { atom(text, nodes, k + 2) } else { "" }
+        if !among(words, h) {
+            // What has another name or form there.
+            let by = ""
+            if h == "layers" && !said.is_empty() { by = "(layer ${text[nodes[k + 2].start..nodes[k + 2].end]})" }
+            if h == "curved_edges" { by = if said == "no" { "(curve_points 0)" } else { "(curve_points 5)" } }
+            if h == "solder_paste_margin_ratio" && !said.is_empty() { by = "(solder_paste_ratio $said)" }
+            if by.is_empty() { left_out(text, nodes, k, mut swaps) } else { swaps.push(Swap { from: n.start, to: n.end, by }) }
+            continue
+        }
+        if version == EIGHT && (h == "suppress_zeroes" || h == "keep_text_aligned") {
+            if said == "no" { left_out(text, nodes, k, mut swaps) } else { swaps.push(Swap { from: n.start, to: n.end, by: h }) }
+            continue
+        }
+        if h == "fill" && drawing {
+            if !among("none no solid yes", said) { swaps.push(Swap { from: n.start, to: n.end, by: "(fill solid)" }) }
+            continue
+        }
+        if h == "tenting" { older_tenting(text, nodes, k, mut swaps); continue }
+        // Of a zone and of a pad: what they are for, which are single words or read whole.
+        if h == "attr" || (h == "property" && place == "pad") { continue }
+        later_list(text, nodes, k, h, version, mut swaps)
     }
 }
 

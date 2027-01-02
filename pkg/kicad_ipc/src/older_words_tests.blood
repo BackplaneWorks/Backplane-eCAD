@@ -14,7 +14,7 @@ test "what KiCad 7 wrote stays as it is, and so does every newer board" {
   (zone locked (net 1) (net_name \"A\") (layer \"F.Cu\") (tstamp f) (hatch edge 0.5) (attr (teardrop (type padvia))) (fill yes (thermal_gap 0.5)) (filled_polygon (layer \"F.Cu\") (island) (pts (xy 0 0))))
   (group \"g\" locked (id h) (members a b))"
     assert older_words(old_board(good)).is_none()
-    for v in [20231014i64, 20240108, 20241229, 20260206] { assert older_words(old_board("(gr_line (uuid \"d\") (locked yes))", v)).is_none() }
+    for v in [20231014i64, 20240706, 20250210, 20260206] { assert older_words(old_board("(gr_line (uuid \"d\") (locked yes))", v)).is_none() }
 }
 
 test "new items get the words of KiCad 7" {
@@ -87,4 +87,50 @@ test "an editor asks for a sheet as it does for a board" {
     told.board = "(kicad_sch (version 20230121) (text \"T\" (exclude_from_sim no)) (lib_symbols (symbol \"P\" (power local))))"
     got = std.json.decode<Older>(in_older_words(std.json.encode(told))) ?? Older { board: "" }
     assert got.board.is_empty() && !got.error.is_empty()
+}
+
+test "the plot settings of KiCad 7 say true and false" {
+    let setup = "(setup (allow_soldermask_bridges_in_footprints no) (pcbplotparams (layerselection 0x0) (mirror yes) (plotinvisibletext no) (mode 1) (usegerberattributes true)))"
+    assert (older_words("(kicad_pcb (version 20221018) $setup)") ?? "") == "(kicad_pcb (version 20221018) ${setup.replace("mirror yes", "mirror true").replace("invisibletext no", "invisibletext false")})"
+    assert older_words("(kicad_pcb (version 20240108) $setup)").is_none()
+}
+
+test "a board of KiCad 8 or 9 gets the words that they read" {
+    let dim = "(dimension (type aligned) (locked no) (layer \"F.SilkS\") (uuid \"u\") (pts (xy 0 0) (xy 1 0)) (format (units 3) (suppress_zeroes yes)) (style (thickness 0.1) (arrow_direction outward) (keep_text_aligned no)))"
+    let box = "(gr_text_box \"a\" (start 0 0) (end 9 9) (margins 2 2 2 2) (layer \"F.SilkS\") (uuid \"u\") (knockout no) (effects (font (size 1 1))) (border yes) (stroke (width 0.1) (type solid)))"
+    let line = "(segment (start 0 0) (end 1 1) (width 0.2) (layers \"F.Cu\" \"F.Mask\") (solder_mask_margin 0.1) (net 1) (uuid \"u\"))"
+    assert in_old(dim, 20240108) == old_board(dim.replace("(suppress_zeroes yes)", "suppress_zeroes").replace(" (arrow_direction outward)", "").replace(" (keep_text_aligned no)", ""), 20240108)
+    assert in_old(box, 20240108) == old_board(box.replace(" (margins 2 2 2 2)", "").replace(" (knockout no)", ""), 20240108)
+    assert in_old(line, 20240108) == old_board(line.replace("(layers \"F.Cu\" \"F.Mask\") (solder_mask_margin 0.1)", "(layer \"F.Cu\")"), 20240108)
+    assert older_words(old_board("$dim $line", 20241229)).is_none()
+    assert in_old(box, 20241229) == old_board(box.replace(" (knockout no)", ""), 20241229)
+    assert lost_in_older_words(old_board(box, 20240108)).contains("margins") && lost_in_older_words(old_board(box, 20241229)).is_empty()
+    assert lost_in_older_words(old_board(box.replace("2 2 2 2", "0.8 0.8 0.8 0.8"), 20240108)).is_empty()
+}
+
+priv fn covered(version: i64, covers: str) -> str { "(kicad_pcb (version $version) (setup (pad_to_mask_clearance 0)$covers (grid_origin 0 0)))" }
+test "the covers of vias are in the words of the board" {
+    let new = " (tenting (front yes) (back no)) (covering (front no) (back no)) (plugging (front no) (back no)) (capping yes) (filling no)"
+    for v in [20221018i64, 20240108] { assert (older_words(covered(v, new)) ?? "") == covered(v, "") }
+    assert (older_words(covered(20241229, new)) ?? "") == covered(20241229, " (tenting front)")
+    for old in ["", " (tenting front back)", " (tenting none)"] { assert older_words(covered(20241229, old)).is_none() }
+    assert older_words(covered(20260206, new)).is_none()
+}
+
+test "an item that the format does not have is refused and not dropped" {
+    for (item, what, last) in [
+        ("(barcode (at 0 0) (uuid \"u\"))", "barcodes", 20241229i64), ("(point (at 0 0) (uuid \"u\"))", "reference points", 20241229),
+        ("(table (column_count 1))", "tables", 20240108), ("(footprint \"L:A\" (layer \"F.Cu\") (table (column_count 1)))", "tables", 20240108),
+        ("(embedded_files (file (name \"a\")))", "embedded files", 20240108),
+    ] {
+        for v in [20221018i64, 20240108, 20241229] {
+            if v > last { assert older_board_error(old_board(item, v)).is_empty(); continue }
+            let board = old_board("(gr_line (uuid \"d\") (knockout no)) $item", v)
+            assert older_board_error(board).contains("has no $what.") && older_words(board).is_none()
+            let got = std.json.decode<Older>(in_older_words(std.json.encode(Older { board }))) ?? Older { board: "bad" }
+            assert got.board.is_empty() && !got.error.is_empty()
+        }
+        assert older_board_error(old_board(item, 20260206)).is_empty()
+    }
+    assert in_old("(embedded_fonts no) (embedded_files)", 20240108) == old_board("", 20240108).replace("x))\n", "x))")
 }

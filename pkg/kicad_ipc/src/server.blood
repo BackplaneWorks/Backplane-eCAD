@@ -819,10 +819,12 @@ priv fn save_text(mut d: Open) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks
             if !lost.is_empty() { if !warning.is_empty() { warning.push(" ") }; warning.push(lost) }
             out = move filed
         }
-    } else if older_words(out) is .Some(filed) {
-        let lost = lost_in_older_words(out)
-        if !lost.is_empty() { if !warning.is_empty() { warning.push(" ") }; warning.push(lost) }
-        out = move filed
+    } else {
+        if older_words(out) is .Some(filed) {
+            let lost = lost_in_older_words(out)
+            if !lost.is_empty() { if !warning.is_empty() { warning.push(" ") }; warning.push(lost) }
+            out = move filed
+        }
     }
     (move out, warning)
 }
@@ -830,6 +832,10 @@ priv fn save_text(mut d: Open) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks
 /// Write the document over `path`, whole or not at all.
 priv fn save_to(mut d: Open, path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
     let (out, warning) = save_text(mut d)?
+    if d.kind == DOC_PCB {
+        let why = older_board_error(out)
+        if !why.is_empty() { fail Failed { why: "$why; nothing was saved" } }
+    }
     kicad_cli.paths.save_bytes(path, std.bytes.of_str(out)) catch { _ => fail Failed { why: "could not write $path" } }
     warning
 }

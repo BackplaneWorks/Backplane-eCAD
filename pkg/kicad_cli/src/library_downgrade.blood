@@ -202,7 +202,7 @@ priv fn why_not(src: str, version: i64, today: i64) -> str needs { std.sys.Fs } 
 }
 
 /// Whether a text box has the margins that KiCad 8 gives every one, or ones that differ by 1 nm, as halves are rounded in two ways.
-priv fn usual_margins(t: kicad_sexpr.Tree, m: kicad_sexpr.Tree) -> bool {
+pub fn usual_margins(t: kicad_sexpr.Tree, m: kicad_sexpr.Tree) -> bool {
     let high = if t.find("effects") is .Some(e) && e.find("font") is .Some(f) && f.find("size") is .Some(s) { kicad_sexpr.fixed(s.arg(0), 6) ?? 0 } else { 1500000 }
     let pen = if t.find("stroke") is .Some(s) { kicad_sexpr.fixed(s.value("width", 0), 6) ?? 0 } else { 0 }
     let usual = pen / 2 + high * 3 / 4
