@@ -111,6 +111,8 @@ mod sheet_figures;
 mod convert;
 #[path = "mend.rs"]
 mod mend;
+#[path = "late_places.rs"]
+mod late_places;
 #[path = "via_stacks.rs"]
 pub mod via_stacks;
 #[path = "stitching.rs"]
@@ -2316,6 +2318,9 @@ impl Session for Doc {
     }
     fn mend_places(&mut self, actor: &str, path: &Path) -> R<Option<String>> {
         Doc::mend_places(self, actor, path)
+    }
+    fn mend_parts(&mut self, actor: &str) -> R<Option<(String, bool)>> {
+        Doc::mend_parts(self, actor)
     }
     fn mend_nets(&mut self, actor: &str, path: &Path) -> R<bool> {
         Doc::mend_nets(self, actor, path)

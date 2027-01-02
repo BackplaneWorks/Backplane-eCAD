@@ -589,6 +589,23 @@ priv fn without_late_units(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> 
     (try o.to_str()).ok()
 }
 
+/// `board.put_right` for an editor, which opens boards by itself: a board of its footprints alone, as `open_text` puts those
+/// right that our versions up to 18.7 wrote. JSON in and out, `{"board": text}`. The text is empty when all of them are right.
+pub fn put_right(input: str) -> str {
+    let given = std.json.decode<PutRight>(input) catch { _ => return "{\"error\":\"the request cannot be read\"}" }
+    let text = given.board.clone()
+    let changed = false
+    for late in [false, true] {
+        let nodes = kicad_sexpr.parse(text) catch { _ => return "{\"error\":\"the board cannot be read\"}" }
+        let made = if late { without_late_units(text, nodes) } else { with_places_first(text, nodes) }
+        if made is .Some(whole) { text = move whole; changed = true }
+    }
+    std.json.encode(PutRight { board: if changed { text } else { "" } })
+}
+
+@derive(std.Json)
+priv struct PutRight { board: str }
+
 priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Open needs { std.sys.Random } fails { Failed } {
     let may_have_drops = kind == DOC_PCB && has_drop_hint(body)
     let (dir, file) = cut(path)

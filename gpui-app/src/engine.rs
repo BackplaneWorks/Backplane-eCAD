@@ -726,6 +726,11 @@ trait Session {
     fn mend_places(&mut self, _actor: &str, _path: &Path) -> Result<Option<String>, String> {
         Ok(None)
     }
+    /// Footprints that KiCad turns wrong or cannot open, as an earlier version wrote them, are put right. Says what was wrong,
+    /// and whether that gave nets their numbers.
+    fn mend_parts(&mut self, _actor: &str) -> Result<Option<(String, bool)>, String> {
+        Ok(None)
+    }
     /// Nets that a board with numbered nets has by name get their number. Whether there were any.
     fn mend_nets(&mut self, _actor: &str, _path: &Path) -> Result<bool, String> {
         Ok(false)
@@ -1304,12 +1309,17 @@ impl Document {
             kept: vec![],
         };
         // A board that cannot be mended can still be looked at.
+        let (parts, numbered) = match doc.mutate(Actor::Person, Step::Edit, |engine, id| engine.mend_parts(id)) {
+            Ok(None) => (None, false),
+            Ok(Some((told, numbered))) => (Some(told), numbered),
+            Err(e) => (Some(format!("An earlier version wrote footprints of this board in a way that KiCad reads wrongly, and they could not be repaired: {e}")), false),
+        };
         doc.notice = doc.mutate(Actor::Person, Step::Edit, |engine, id| engine.mend_places(id, path)).unwrap_or_else(|e| {
             Some(format!("KiCad 10 cannot open this board, and it could not be repaired: {e}"))
         });
         let nets = match doc.mutate(Actor::Person, Step::Edit, |engine, id| engine.mend_nets(id, path)) {
-            Ok(false) => None,
-            Ok(true) => Some("KiCad 9 and older could not open this board, as some of its nets had no number. They have one now. Save the board to keep that".to_owned()),
+            Ok(false) if !numbered => None,
+            Ok(_) => Some("KiCad 9 and older could not open this board, as some of its nets had no number. They have one now. Save the board to keep that".to_owned()),
             Err(e) => Some(format!("KiCad 9 and older cannot open this board, and its nets could not be repaired: {e}")),
         };
         let lines = match doc.mutate(Actor::Person, Step::Edit, |engine, id| engine.mend_lines(id, path)) {
@@ -1317,7 +1327,7 @@ impl Document {
             Ok(true) => Some("KiCad could not open this file, as it had a line that is too long. It is laid out anew. Save it to keep that".to_owned()),
             Err(e) => Some(format!("KiCad cannot open this file, as it has a line that is too long, and it could not be repaired: {e}")),
         };
-        let all: Vec<String> = [doc.notice.take(), nets, lines].into_iter().flatten().collect();
+        let all: Vec<String> = [parts, doc.notice.take(), nets, lines].into_iter().flatten().collect();
         doc.notice = (!all.is_empty()).then(|| all.join(". "));
         Ok(doc)
     }

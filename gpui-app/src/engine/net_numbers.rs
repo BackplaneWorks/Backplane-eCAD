@@ -23,7 +23,7 @@ fn named(net: &Sexpr) -> Option<String> {
 fn has_nets(n: &Sexpr) -> bool {
     matches!(n.key(), "footprint" | "module" | "segment" | "arc" | "via" | "zone" | "pad") || n.key().starts_with("gr_") || n.key().starts_with("fp_")
 }
-fn any_named(n: &Sexpr) -> bool {
+pub(super) fn any_named(n: &Sexpr) -> bool {
     has_nets(n) && n.items().iter().any(|c| named(c).is_some() || any_named(c))
 }
 
