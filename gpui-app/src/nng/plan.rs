@@ -57,6 +57,8 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
             (5, "embed-gerbview", true),
             (5, "sim-frame", true),
             (5, "em-sim-frame", true),
+            // It asks about unsaved changes of an earlier session before it changes anything.
+            (5, "asks-unsaved-first", true),
             (6, SELECT, has(6, GET)),
             (6, action::RUN, true),
             (6, comment::COMMENT, true),
@@ -284,6 +286,7 @@ mod tests {
                 field(5, b"embed-gerbview"),
                 field(5, b"sim-frame"),
                 field(5, b"em-sim-frame"),
+                field(5, b"asks-unsaved-first"),
                 field(6, action::RUN.as_bytes()),
                 field(6, comment::COMMENT.as_bytes()),
                 field(6, events::FRAMES.as_bytes()),

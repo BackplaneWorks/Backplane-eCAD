@@ -207,7 +207,8 @@ fn clock() -> (i64, i64) {
     (now, offset)
 }
 
-fn local_time() -> i64 {
+/// Seconds since 1970 by the clock on the wall.
+pub(crate) fn local_time() -> i64 {
     let (now, offset) = clock();
     now + offset
 }

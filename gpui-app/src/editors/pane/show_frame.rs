@@ -894,6 +894,9 @@ impl KicadBloodPane {
                 }
             }
         }
+        if mode_code == 2 && matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
+            self.given_up(&modified_frames.iter().map(|f| PathBuf::from(&f.document)).collect::<Vec<_>>());
+        }
         // Capture pre-close FrameInfo encodings (including fields 14–16) before dropping tabs.
         let modified_raw: Vec<Vec<u8>> = modified_frames
             .iter()

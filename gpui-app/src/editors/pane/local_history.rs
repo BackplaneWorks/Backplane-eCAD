@@ -23,7 +23,6 @@ struct Waiting {
     kept: Option<Mark>,
     /// The file as it was when the changes began, or was last put in the history.
     disk: Option<Stamp>,
-    looked: bool,
 }
 static WAITING: LazyLock<Mutex<HashMap<PathBuf, Waiting>>> = LazyLock::new(Default::default);
 /// One of us at a time, so that only other programs find the repository in use.
@@ -37,14 +36,17 @@ enum Next {
     Keep,
     /// It was saved in a way that did not tell.
     Saved,
+    /// All of it was taken back, so what was kept of it is nothing to go back to.
+    Undone,
 }
 impl Waiting {
     fn next(&mut self, now: Instant, after: Duration, dirty: bool, mark: Mark, disk: Option<Stamp>, busy: bool) -> Next {
         if !dirty {
-            let changed = self.since.take().is_some() && self.disk != disk;
+            let had = self.since.take().is_some();
+            let (changed, kept) = (had && self.disk != disk, self.kept.take().is_some());
             self.mark = None;
             self.disk = disk;
-            return if changed { Next::Saved } else { Next::Wait };
+            return if changed { Next::Saved } else if kept { Next::Undone } else { Next::Wait };
         }
         let since = *self.since.get_or_insert(now);
         let of = self.mark.get_or_insert((mark, now));
@@ -77,13 +79,33 @@ pub(super) fn history_of(file: &Path, settings: &Settings) -> Option<(History, P
     Some((History::new(folder, project.clone()), project))
 }
 /// The settings, rules and tables that a document is read with, which belong to its version.
-fn along(project: &Project) -> Vec<PathBuf> {
+pub(super) fn along(project: &Project) -> Vec<PathBuf> {
     let dir = project.dir();
     let all = [project.file.clone(), project.file.with_extension("kicad_dru"), dir.join("fp-lib-table"), dir.join("sym-lib-table")];
     all.into_iter().filter(|f| f.is_file()).collect()
 }
+/// Says it in the next pane that has nothing else to say.
+pub(super) fn tell(why: String) {
+    let mut all = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    *all = Some(all.take().map_or(why.clone(), |w| if w.contains(&why) { w } else { format!("{w}\n{why}") }));
+}
+/// Adds a version, also when another editor happens to write its own at this moment.
+pub(super) fn record(history: &History, files: &[(String, Vec<u8>)], title: &str, saved: Option<&str>) -> Result<Made, String> {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    record_in_turn(history, files, title, saved)
+}
+fn record_in_turn(history: &History, files: &[(String, Vec<u8>)], title: &str, saved: Option<&str>) -> Result<Made, String> {
+    let mut tries = 0;
+    loop {
+        match history.record(files, title, saved) {
+            Err(e) if tries < 10 && e.contains("in use by") => tries += 1,
+            done => return done,
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
 /// Puts files that were just saved in the history. Without a project there is none.
-fn keep_saved(files: &[PathBuf], settings: &Settings) -> Result<(), String> {
+pub(super) fn keep_saved(files: &[PathBuf], settings: &Settings) -> Result<(), String> {
     if !settings.on {
         return Ok(());
     }
@@ -112,15 +134,7 @@ fn keep_saved(files: &[PathBuf], settings: &Settings) -> Result<(), String> {
             texts.push((name, std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?));
         }
         let history = History::new(project.history(settings, folder.as_deref()), project);
-        // A save is kept even when another editor happens to write its own at this moment.
-        let mut tries = 0;
-        while let Err(e) = history.record(&texts, title, Some(kind)) {
-            tries += 1;
-            if tries == 10 || !e.contains("in use by") {
-                return Err(e);
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        record_in_turn(&history, &texts, title, Some(kind))?;
         history.trim(settings.limit)?;
     }
     Ok(())
@@ -204,6 +218,7 @@ impl KicadBloodPane {
         .detach();
     }
     pub(super) fn keep_changes(&mut self, now: Instant, cx: &mut Context<Self>) {
+        self.follow_rescue(cx);
         if self.message.is_none() && let Some(why) = FAILED.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.message = Some(why);
             cx.notify();
@@ -220,12 +235,9 @@ impl KicadBloodPane {
                 let of = waiting.entry(file.clone()).or_default();
                 let dirty = sheet.doc.dirty();
                 let settings = read.get_or_insert_with(settings);
-                if !std::mem::replace(&mut of.looked, true) && !dirty {
-                    jobs.push((file.clone(), None));
-                }
                 let next = of.next(now, settings.after, dirty, sheet.doc.mark(), Stamp::of(&file), sheet.tools.busy());
                 if next != Next::Wait {
-                    jobs.push((file, Some(next)));
+                    jobs.push((file, next));
                 }
             }
         }
@@ -234,17 +246,22 @@ impl KicadBloodPane {
             let settings = settings.clone();
             let work = cx.background_executor().spawn(async move {
                 match next {
-                    // It was only just opened.
-                    None => Ok(super::rescue_autosave::newer(&file, &settings)?.map(|r| r.says(&file))),
-                    Some(Next::Saved) => keep_saved(&[file], &settings).map(|()| None),
-                    Some(_) => keep_unsaved(&file, crate::engine::text_of(&file)?, &settings).map(|()| None),
+                    Next::Saved => {
+                        let files = [file];
+                        keep_saved(&files, &settings).map(|()| super::rescue_autosave::saved(&files))
+                    }
+                    Next::Undone => {
+                        super::rescue_autosave::given_up(&[file], &settings);
+                        Ok(())
+                    }
+                    _ => keep_unsaved(&file, crate::engine::text_of(&file)?, &settings),
                 }
             });
             cx.spawn(async move |this, cx| {
                 let done = work.await;
                 let _ = this.update(cx, |this, cx| {
                     let say = match done {
-                        Ok(say) => say,
+                        Ok(()) => None,
                         // The next one will do.
                         Err(e) if e.contains("in use") => None,
                         Err(e) => Some(e),
@@ -272,9 +289,10 @@ impl KicadBloodPane {
             }
         }
         let work = move || {
-            let done = keep_saved(&files, &settings());
-            if let Err(e) = done {
-                *FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("Saved, but not kept in the local history: {e}"));
+            let settings = settings();
+            match keep_saved(&files, &settings) {
+                Ok(()) => super::rescue_autosave::saved(&files),
+                Err(e) => tell(format!("Saved, but not kept in the local history: {e}")),
             }
         };
         if wait {

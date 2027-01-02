@@ -10,6 +10,18 @@ use std::{
 };
 
 type R<T> = Result<T, String>;
+const UNANSWERED: &str = "refs/tags/Save_unanswered_restore";
+const PUT_BY: &str = "refs/tags/Save_declined_";
+/// A file's name in such a tag.
+fn plain(of: &str) -> Option<String> {
+    let mut parts = of.split('-');
+    let mut all = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        all.push(u8::from_str_radix(part.get(..2)?, 16).ok()?);
+        all.extend(part.get(2..)?.bytes());
+    }
+    String::from_utf8(all).ok()
+}
 fn why(e: git2::Error) -> String {
     format!("Local history: {}", e.message())
 }
@@ -76,6 +88,38 @@ impl Project {
             _ => None,
         });
         parts.collect::<Option<Vec<_>>>().filter(|p| !p.is_empty()).map(|p| p.join("/"))
+    }
+    /// The file that the repository calls so. None when that is no name within the project.
+    pub fn place(&self, name: &str) -> Option<PathBuf> {
+        let inside = Path::new(name);
+        (!name.is_empty() && inside.components().all(|c| matches!(c, Component::Normal(_)))).then(|| self.dir().join(inside))
+    }
+    /// The boards and sheets that have a recovery file, or one that was declined, when backups are archives.
+    pub fn kept(&self, settings: &Settings, folder: Option<&Path>) -> Vec<PathBuf> {
+        fn walk(dir: &Path, depth: usize, see: &mut impl FnMut(&Path)) {
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let Ok(kind) = e.file_type() else { continue };
+                let name = e.file_name().to_string_lossy().into_owned();
+                if kind.is_file() {
+                    see(&e.path());
+                } else if kind.is_dir() && depth < 16 && !name.starts_with('.') && !name.starts_with("_restore_backup_") && !name.ends_with("-backups") {
+                    walk(&e.path(), depth + 1, see);
+                }
+            }
+        }
+        let apart = folder.filter(|_| settings.in_settings).map(|f| f.join("autosave").join(self.key()));
+        let root = apart.as_deref().unwrap_or(self.dir());
+        let mut all = vec![];
+        walk(root, 0, &mut |kept| {
+            let name = kept.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let declined = name.strip_prefix("_declined-").and_then(|n| n.strip_suffix(".bak"));
+            let own = declined.or_else(|| if apart.is_some() { Some(name.as_str()) } else { name.strip_prefix("_autosave-") });
+            let Some(own) = own.filter(|n| n.ends_with(".kicad_pcb") || n.ends_with(".kicad_sch")) else { return };
+            if let Ok(inside) = kept.with_file_name(own).strip_prefix(root) { all.push(self.dir().join(inside)) }
+        });
+        all.sort();
+        all.dedup();
+        all
     }
     fn key(&self) -> String {
         use sha2::{Digest, Sha256};
@@ -286,6 +330,10 @@ impl History {
         }
         Ok(kept)
     }
+    /// The files that are in a version.
+    pub fn names(&self, id: Oid) -> R<Vec<String>> {
+        Ok(print(&self.open()?, id, "")?.into_iter().map(|p| p.0).collect())
+    }
     pub fn file(&self, id: Oid, name: &str) -> R<Option<Vec<u8>>> {
         let repo = self.open()?;
         let tree = repo.find_commit(id).and_then(|c| c.tree()).map_err(why)?;
@@ -298,6 +346,51 @@ impl History {
     /// The version that was made when documents of `kind` were last saved.
     pub fn last_save(&self, kind: &str) -> Option<Oid> {
         self.open().ok()?.refname_to_id(&format!("refs/tags/Last_Save_{kind}")).ok()
+    }
+    /// The version with changes that a person was not asked about yet, or has not answered. The hub sets it too.
+    pub fn unanswered(&self) -> Option<Oid> {
+        self.open().ok()?.refname_to_id(UNANSWERED).ok()
+    }
+    pub fn set_unanswered(&self, id: Oid) -> R<()> {
+        let _lock = Lock::take(&self.folder)?;
+        self.open()?.reference(UNANSWERED, id, true, "").map(drop).map_err(why)
+    }
+
+    /// Keeps `name` as it is in a version, which the person did not want back for now. KiCad's own trimming keeps every
+    /// version with a tag that starts like this, and so does ours. It writes them anew, so only the tag finds them.
+    pub fn put_by(&self, v: &Snapshot, name: &str) -> R<()> {
+        let _lock = Lock::take(&self.folder)?;
+        let of = name.bytes().fold(String::new(), |s, b| if b.is_ascii_alphanumeric() { s + &char::from(b).to_string() } else { format!("{s}-{b:02x}") });
+        self.open()?.reference(&format!("{PUT_BY}{}_{of}", v.at), v.id, true, "").map(drop).map_err(why)
+    }
+    /// What was put by, the newest first: the version and the file's name.
+    pub fn all_put_by(&self) -> R<Vec<(Snapshot, String)>> {
+        let mut all: Vec<(Snapshot, String)> = self.tags_put_by()?.into_iter().map(|t| (t.1, t.2)).collect();
+        all.sort_by_key(|(v, name)| (std::cmp::Reverse(v.at), name.clone()));
+        Ok(all)
+    }
+    fn tags_put_by(&self) -> R<Vec<(String, Snapshot, String)>> {
+        let versions = self.snapshots()?;
+        if versions.is_empty() {
+            return Ok(vec![]);
+        }
+        let repo = self.open()?;
+        let tags = repo.references_glob(&format!("{PUT_BY}*")).map_err(why)?;
+        Ok(tags.flatten().filter_map(|t| {
+            let name = plain(t.name()?.strip_prefix(PUT_BY)?.split_once('_')?.1)?;
+            Some((t.name()?.to_owned(), versions.iter().find(|v| Some(v.id) == t.target())?.clone(), name))
+        }).collect())
+    }
+    /// Lets go of what was put by: all of it, or what the file `name` has by now. It stays until the next trimming.
+    pub fn let_go(&self, of: Option<(&str, &[u8])>) -> R<()> {
+        for (tag, v, name) in self.tags_put_by()? {
+            if let Some((file, text)) = of && (file != name || self.file(v.id, file)?.as_deref() != Some(text)) {
+                continue;
+            }
+            let _lock = Lock::take(&self.folder)?;
+            self.open()?.find_reference(&tag).and_then(|mut t| t.delete()).map_err(why)?;
+        }
+        Ok(())
     }
 
     /// Brings the repository under `limit` bytes: packed, and if that is not enough without its oldest versions,
@@ -320,7 +413,7 @@ impl History {
             self.rebuild(keep)?;
         }
     }
-    /// The newest `keep` versions in a single pack, and nothing else.
+    /// The newest `keep` versions and those with what was put by in a single pack, and nothing else.
     fn rebuild(&self, keep: usize) -> R<()> {
         let repo = self.open()?;
         let all = chain(&repo)?;
@@ -328,8 +421,12 @@ impl History {
         let mut now: HashMap<Oid, Oid> = all.iter().map(|id| (*id, *id)).collect();
         if keep < all.len() {
             now.clear();
+            let mut by = vec![];
+            for kind in [PUT_BY, UNANSWERED] {
+                by.extend(repo.references_glob(&format!("{kind}*")).map_err(why)?.flatten().filter_map(|t| t.target()));
+            }
             let mut parent: Option<Oid> = None;
-            for id in all[..keep].iter().rev() {
+            for id in all.iter().enumerate().filter(|(i, id)| *i < keep || by.contains(id)).map(|(_, id)| id).rev() {
                 let old = repo.find_commit(*id).map_err(why)?;
                 let before = parent.map(|p| repo.find_commit(p)).transpose().map_err(why)?;
                 let tree = old.tree().map_err(why)?;

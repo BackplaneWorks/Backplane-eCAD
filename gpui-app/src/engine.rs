@@ -1068,6 +1068,14 @@ fn opened_at<T>(path: &Path, f: impl FnOnce(&Opened) -> Option<T>) -> Option<T> 
     all.retain(|o| o.origin.strong_count() > 0);
     find_opened(&all, path).and_then(f)
 }
+/// Seconds since 1970 by the clock on the wall.
+pub(crate) fn local_time() -> i64 {
+    blood::text_vars::local_time()
+}
+/// Whether a document in this folder is open.
+pub(crate) fn any_open(dir: &Path) -> bool {
+    lock_opened().iter().any(|o| o.origin.strong_count() > 0 && o.place.path().starts_with(dir))
+}
 /// Avoid waiting for an agent when the host considers releasing an idle editor.
 pub(crate) fn try_idle_turn() -> Option<agents::Turn> {
     agents::person_now()
@@ -2027,6 +2035,7 @@ impl Document {
     /// The first part of a save that does not hold anybody up while the disk is slow: `write` what this gives on
     /// another thread, then `finish_save` with it here. `None` when it is saved already.
     pub fn begin_save(&mut self) -> Result<Option<Saving>, String> {
+        agents::held().map_or(Ok(()), Err)?;
         let _turn = self.turn()?;
         self.know_touched();
         if !self.dirty() && !self.written_elsewhere() {
@@ -2066,6 +2075,7 @@ impl Document {
     }
     pub fn save(&mut self) -> Result<(), String> {
         let _turn = agents::person();
+        agents::held().map_or(Ok(()), Err)?;
         self.follow_name();
         self.save_as(&self.path.clone())
     }

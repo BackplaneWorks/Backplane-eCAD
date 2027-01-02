@@ -116,13 +116,8 @@ fn history_and_plan_commands_do_what_they_say_in_a_window() {
             window.update(cx, |_, _, cx| pane.update(cx, |p, cx| p.read_back(board.clone(), cx))).unwrap();
             until(cx, "the file again", &|p| !p.sheet().unwrap().doc.unsaved_now() && !p.sheet().unwrap().doc.text().unwrap().contains("70000000-0000-4000-8000-000000000002")).await;
             assert_eq!(run(cx, "pcbnew.EditorControl.rescueAutosave").await, 0);
-            // The dialog is the window system's, or drawn by the window.
-            let settings = settings();
-            let rescue = rescue_autosave::newer(&board, &settings).unwrap().unwrap();
-            pane.update(cx, |p, cx| {
-                let mark = p.sheet().unwrap().doc.mark();
-                p.rescue_agreed(&board, false, mark, &rescue, &settings, cx).unwrap();
-            }).unwrap();
+            until(cx, "the question", &|p| p.rescue_asked()).await;
+            pane.update(cx, |p, cx| p.rescue_answer(true, cx)).unwrap();
             until(cx, "the autosave", &|p| p.sheet().unwrap().doc.text().unwrap().contains("70000000-0000-4000-8000-000000000002")).await;
             assert!(std::fs::read_to_string(&board).unwrap().contains("70000000-0000-4000-8000-000000000002"));
             assert!(history.snapshots().unwrap().iter().any(|s| history.file(s.id, "carrier.kicad_pcb").unwrap().as_ref() == Some(&saved)), "the save is still there");
@@ -150,6 +145,188 @@ fn history_and_plan_commands_do_what_they_say_in_a_window() {
             assert_eq!(plan().layer, "B.Cu");
             palette(cx, "plan.reject_layer");
             until(cx, "the layer is rejected", &|p| p.message.as_deref().is_some_and(|m| m.contains("on"))).await;
+            ended.set(true);
+            cx.update(crate::window_test::finish).unwrap();
+        }).detach();
+    });
+    assert!(done.get());
+}
+
+/// The session before this one ended with unsaved changes of the board.
+#[test]
+#[ignore = "requires isolated X display and Blood runtime"]
+fn unsaved_changes_of_an_earlier_session_are_asked_about_before_anything_changes() {
+    crate::window_test::on_main(unsaved_changes_of_an_earlier_session_in_a_window)
+}
+
+fn unsaved_changes_of_an_earlier_session_in_a_window() {
+    use crate::engine::agents::{Answer, answer, field, part};
+    struct Shows(Entity<KicadBloodPane>);
+    impl Render for Shows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/multiboard_sample/carrier");
+    for f in ["carrier.kicad_pcb", "carrier.kicad_pro", "carrier.kicad_sch"] {
+        std::fs::copy(from.join(f), dir.join(f)).unwrap();
+        let before = std::time::SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::options().write(true).open(dir.join(f)).unwrap().set_modified(before).unwrap();
+    }
+    let board = dir.join("carrier.kicad_pcb");
+    let saved = std::fs::read_to_string(&board).unwrap();
+    const LOST: &str = "70000000-0000-4000-8000-00000000000a";
+    let end = saved.trim_end().len() - 1;
+    let lost = format!("{}(segment (start 60 40) (end 60 50) (width 0.25) (layer \"F.Cu\") (net 1) (uuid \"{LOST}\"))\n)\n", &saved[..end]);
+    super::keep_unsaved(&board, lost, &settings()).unwrap();
+    let done = Rc::new(Cell::new(false));
+    let ended = done.clone();
+    Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+        let made = Rc::new(std::cell::RefCell::new(None));
+        let (keep, path) = (made.clone(), board.clone());
+        let window = cx.open_window(WindowOptions::default(), |window, cx| {
+            let pane = cx.new(|cx| KicadBloodPane::new(Options { started: Instant::now(), path: Some(path), socket: None, timings: false }, window, cx));
+            keep.replace(Some(pane.clone()));
+            cx.new(|_| Shows(pane))
+        }).unwrap();
+        let pane = made.take().unwrap();
+        cx.spawn(async move |cx| {
+            let until = async |cx: &mut gpui::AsyncApp, what: &str, ready: &dyn Fn(&mut KicadBloodPane) -> bool| {
+                for _ in 0..200 {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                    if pane.update(cx, |p, _| ready(p)).unwrap() {
+                        return;
+                    }
+                }
+                let said = pane.update(cx, |p, _| p.message.clone()).unwrap();
+                panic!("not in time: {what}, it says {said:?}");
+            };
+            // As an agent asks. The status, and why not.
+            let agent = async |cx: &mut gpui::AsyncApp, what: &str| {
+                let any = [field(1, format!("type.googleapis.com/kiapi.common.commands.{what}").as_bytes()), field(2, &field(1, &[8, 3]))].concat();
+                let request = [field(1, &field(2, b"agent:a")), field(2, &any)].concat();
+                let asked = cx.background_executor().spawn(async move { answer(&request, Duration::ZERO) });
+                let Answer::Reply(reply) = asked.await.unwrap() else { panic!("{what} waits") };
+                let status = part(&reply, 2).unwrap().to_vec();
+                (crate::engine::agents::number(&status, 1), String::from_utf8_lossy(part(&status, 2).unwrap_or_default()).into_owned())
+            };
+            let has = |p: &mut KicadBloodPane| p.sheet().is_ok_and(|s| s.doc.text().unwrap().contains(LOST));
+            until(cx, "the board", &|p| p.sheets.contains_key(&EditorMode::Pcb) && p.loading.is_none()).await;
+            assert!(pane.update(cx, |p, _| p.rescue_asked() && !has(p)).unwrap(), "it is asked with the saved file behind it");
+
+            // Nobody changes or saves anything before the answer, and agents are told why.
+            for what in ["BeginCommit", "SaveDocument", "CreateItems"] {
+                let (status, why) = agent(cx, what).await;
+                assert!(status == 7 && why.contains("carrier.kicad_pcb has unsaved changes from an earlier session"), "{what}: {status} {why}");
+            }
+            assert_eq!(agent(cx, "SaveDocumentToString").await.0, 1, "they can look");
+            let track = crate::editors::sexpr::parse(r#"(segment (start 70 40) (end 70 50) (width 0.25) (layer "F.Cu") (net 1) (uuid "70000000-0000-4000-8000-00000000000b"))"#).unwrap();
+            pane.update(cx, |p, _| p.sheet().unwrap().doc.rewrite("Track", &[track.clone()]).unwrap()).unwrap();
+            assert!(pane.update(cx, |p, _| p.sheet().unwrap().doc.save()).unwrap().unwrap_err().contains("has unsaved changes from an earlier session"));
+            assert_eq!(std::fs::read_to_string(&board).unwrap(), saved);
+            window.update(cx, |_, window, cx| pane.update(cx, |p, cx| p.run(Command::Undo, window, cx))).unwrap();
+            assert!(pane.update(cx, |p, _| p.sheet().unwrap().doc.unsaved_now()).unwrap(), "no command either");
+            pane.update(cx, |p, _| p.sheet().unwrap().doc.undo().unwrap()).unwrap();
+
+            // The saved file, and still a way back.
+            pane.update(cx, |p, cx| {
+                p.rescue_key("enter", cx);
+                assert!(p.rescue_asked(), "no answer is chosen yet");
+                p.rescue_key("tab", cx);
+                p.rescue_key("tab", cx);
+                p.rescue_key("enter", cx);
+                assert!(!p.rescue_asked() && p.message.is_none(), "{:?}", p.message);
+                assert!(p.rescue_bar(cx).is_some());
+            }).unwrap();
+            assert_eq!(std::fs::read_to_string(&board).unwrap(), saved);
+            // Also after they saved something else.
+            let after = pane.update(cx, |p, cx| {
+                p.sheet().unwrap().doc.rewrite("Track", &[track]).unwrap();
+                p.sheet().unwrap().doc.save().unwrap();
+                p.keep_saves(vec![board.clone()], true);
+                std::fs::read_to_string(&board).unwrap()
+            }).unwrap();
+            assert!(after.contains("70000000-0000-4000-8000-00000000000b") && !after.contains(LOST));
+            until(cx, "the save in the history", &|p| p.stands().is_some_and(|s| s.rescue.over)).await;
+            assert!(pane.update(cx, |p, cx| p.rescue_bar(cx).is_some()).unwrap());
+            assert_eq!(agent(cx, "BeginCommit").await.0, 1);
+
+            // They change their mind.
+            window.update(cx, |_, window, cx| pane.update(cx, |p, cx| p.act(UiAction::ExecuteCommand("file.rescue_autosave".into()), window, cx))).unwrap();
+            until(cx, "the question again", &|p| p.rescue_asked()).await;
+            pane.update(cx, |p, cx| p.rescue_answer(true, cx)).unwrap();
+            until(cx, "the unsaved changes", &has).await;
+            assert!(std::fs::read_to_string(&board).unwrap().contains(LOST));
+            pane.update(cx, |p, cx| p.keep_changes(Instant::now(), cx)).unwrap();
+            assert!(crate::engine::agents::held().is_none(), "agents go on");
+            let backup = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("_restore_backup_")).unwrap();
+            assert_eq!(std::fs::read_to_string(backup.join("carrier.kicad_pcb")).unwrap(), after);
+            assert!(backup.join("carrier.kicad_sch").is_file() && backup.join("carrier.kicad_pro").is_file());
+            ended.set(true);
+            cx.update(crate::window_test::finish).unwrap();
+        }).detach();
+    });
+    assert!(done.get());
+}
+
+#[test]
+#[ignore = "requires isolated X display and Blood runtime"]
+fn unsaved_changes_of_a_schematic_are_restored() {
+    crate::window_test::on_main(unsaved_changes_of_a_schematic_are_restored_in_a_window)
+}
+
+fn unsaved_changes_of_a_schematic_are_restored_in_a_window() {
+    struct Shows(Entity<KicadBloodPane>);
+    impl Render for Shows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/multiboard_sample/carrier");
+    for f in ["carrier.kicad_pcb", "carrier.kicad_pro", "carrier.kicad_sch"] {
+        std::fs::copy(from.join(f), dir.join(f)).unwrap();
+        let before = std::time::SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::options().write(true).open(dir.join(f)).unwrap().set_modified(before).unwrap();
+    }
+    let sheet = dir.join("carrier.kicad_sch");
+    let saved = std::fs::read_to_string(&sheet).unwrap();
+    const LOST: &str = "70000000-0000-4000-8000-00000000000c";
+    let end = saved.trim_end().len() - 1;
+    let lost = format!("{}(junction (at 50.8 50.8) (diameter 0) (color 0 0 0 0) (uuid \"{LOST}\"))\n)\n", &saved[..end]);
+    super::keep_unsaved(&sheet, lost.clone(), &settings()).unwrap();
+    let done = Rc::new(Cell::new(false));
+    let ended = done.clone();
+    Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+        let made = Rc::new(std::cell::RefCell::new(None));
+        let (keep, path) = (made.clone(), sheet.clone());
+        cx.open_window(WindowOptions::default(), |window, cx| {
+            let pane = cx.new(|cx| KicadBloodPane::new(Options { started: Instant::now(), path: Some(path), socket: None, timings: false }, window, cx));
+            keep.replace(Some(pane.clone()));
+            cx.new(|_| Shows(pane))
+        }).unwrap();
+        let pane = made.take().unwrap();
+        cx.spawn(async move |cx| {
+            let has = |p: &mut KicadBloodPane| p.sheet().is_ok_and(|s| s.doc.text().unwrap().contains(LOST));
+            let until = async |cx: &mut gpui::AsyncApp, what: &str, ready: &dyn Fn(&mut KicadBloodPane) -> bool| {
+                for _ in 0..200 {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                    if pane.update(cx, |p, _| ready(p)).unwrap() {
+                        return;
+                    }
+                }
+                panic!("not in time: {what}");
+            };
+            until(cx, "the schematic", &|p| p.sheets.contains_key(&EditorMode::Schematic) && p.loading.is_none()).await;
+            assert!(pane.update(cx, |p, _| p.rescue_asked() && !has(p)).unwrap());
+            pane.update(cx, |p, cx| p.rescue_answer(true, cx)).unwrap();
+            until(cx, "the unsaved changes", &has).await;
+            assert_eq!(std::fs::read_to_string(&sheet).unwrap(), lost);
+            let backup = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("_restore_backup_")).unwrap();
+            assert_eq!(std::fs::read_to_string(backup.join("carrier.kicad_sch")).unwrap(), saved);
             ended.set(true);
             cx.update(crate::window_test::finish).unwrap();
         }).detach();

@@ -2660,6 +2660,8 @@ pub struct KicadBloodPane {
     print_choice: print::Choice,
     /// The pages of the last preview, which its viewer may still read.
     print_preview: Option<tempfile::TempDir>,
+    /// Which answer the keys are at, and whether that one restores.
+    rescue_pick: Option<bool>,
     statistics: Option<statistics::Counted>,
     resolution: Option<resolution::Report>,
     version_control: Option<version_control::Panel>,
@@ -2744,6 +2746,7 @@ impl Preload {
             if work.is_empty() {
                 return (vec![Err("The project has no schematic or board".to_string())], 0.);
             }
+            rescue_autosave::look(&work);
             let began = Instant::now();
             // The board and the schematic do not wait for each other.
             let read = std::thread::scope(|scope| {
@@ -3048,6 +3051,7 @@ impl KicadBloodPane {
             importing: None,
             print_choice: Default::default(),
             print_preview: None,
+            rescue_pick: None,
             statistics: None,
             resolution: None,
             version_control: None,
@@ -8234,6 +8238,9 @@ impl KicadBloodPane {
             }
             return;
         }
+        if self.rescue_asked() {
+            return self.rescue_key(&k.key, cx);
+        }
         if self.design_blocks.apply_summary.is_some() {
             if matches!(k.key.as_str(), "escape" | "enter") {
                 self.handle_design_block_panel_action(
@@ -8559,6 +8566,9 @@ impl KicadBloodPane {
     }
 
     pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rescue_asked() {
+            return;
+        }
         self.message = None;
         self.ui.status_bar.takeover_banner = None;
         // Anything but a step or a look around gives up a turn by hand.
@@ -9514,6 +9524,9 @@ impl KicadBloodPane {
             UiAction::SelectTool(tool) => return self.run(tool_command(tool), window, cx),
             UiAction::ExecuteCommand(id) => {
                 self.ui.command_palette.close();
+                if self.rescue_asked() {
+                    return;
+                }
                 if self.spice_sim.is_open && !id.starts_with("sim.") {
                     self.say(Err(
                         "Close the SPICE Simulator before running canvas commands.".into(),
@@ -9870,7 +9883,7 @@ impl KicadBloodPane {
                         return;
                     }
                     Some(Entry::Rescue) => {
-                        let res = self.rescue_autosave(window, cx);
+                        let res = self.rescue_autosave(cx);
                         self.say(res);
                         cx.notify();
                         return;
@@ -11664,7 +11677,7 @@ impl KicadBloodPane {
     }
     /// A dialog, a list or a question is over the page.
     fn overlaid(&self) -> bool {
-        self.overlaid_except_simulator() || self.spice_sim.is_open
+        self.rescue_asked() || self.overlaid_except_simulator() || self.spice_sim.is_open
     }
 
     /// True when any modal other than the SPICE simulator is open (used so `sim.*` IPC
@@ -15616,7 +15629,8 @@ impl KicadBloodPane {
         middle = middle.children(self.sketch_words());
         middle = middle.children(self.angle_field(cx));
         middle = middle.children(op_badges);
-        let mut top = div().absolute().top_0().left_0().right_0().children(self.sheets.contains_key(&mode).then(|| self.conflict_bar(cx)).flatten()).children(options).children(self.sketch_bar());
+        let mut top = div().absolute().top_0().left_0().right_0().children(self.sheets.contains_key(&mode).then(|| self.conflict_bar(cx)).flatten())
+            .children(self.rescue_bar(cx)).children(options).children(self.sketch_bar());
         if self.ui.review_banner.active && matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
             top = top.child(div().occlude().child(ui::render_review_banner(&self.ui.review_banner, unit, theme, &cb)));
         }
@@ -15920,6 +15934,7 @@ impl KicadBloodPane {
             .children(self.older.clone())
             .children(self.importing.clone())
             .when_some(self.printing.as_ref(), |d, p| d.child(print::render(p, &self.print_choice, theme, cx)))
+            .children(self.rescue_question(cx))
             .when_some(self.statistics.as_ref(), |d, s| d.child(statistics::render(s, self.count_options, unit, theme, cx)))
             .when_some(self.resolution.as_ref(), |d, r| d.child(resolution::render(r, theme, cx)))
             .when_some(self.assign.as_ref(), |d, a| d.child(symbol_fields::assign_view::render(a, theme, cx)))

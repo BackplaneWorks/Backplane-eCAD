@@ -615,7 +615,10 @@ impl KicadBloodPane {
                         }
                     }
                     1 if now.iter().any(|f| !unsaved.contains(f)) => return this.before_closing(look, window, cx, then),
-                    1 => this.drop_apart(&now),
+                    1 => {
+                        this.drop_apart(&now);
+                        this.given_up(&now);
+                    }
                     _ => return this.group.stay(),
                 }
                 then(this, window, cx);
@@ -638,6 +641,8 @@ impl KicadBloodPane {
             }
         } else if self.unsaved(cx).iter().any(|f| !asked.contains(f)) {
             return false;
+        } else {
+            self.given_up(asked);
         }
         self.leaves(turn);
         true
@@ -656,6 +661,10 @@ impl KicadBloodPane {
             // The process ends now. An agent's edit would still be answered OK, and be lost.
             std::mem::forget(turn);
         }
+    }
+    /// The person gave up these files' changes, so they are not offered when the files are opened again.
+    pub fn given_up(&mut self, files: &[PathBuf]) {
+        rescue_autosave::given_up(files, &local_history::settings());
     }
     /// The person gave up these files' changes. The engine would otherwise keep those of sheets that nobody has
     /// open, and bring them back with the next one who opens or saves them.

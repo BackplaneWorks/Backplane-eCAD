@@ -69,6 +69,21 @@ pub(super) fn person() -> Turn {
 pub(super) fn background() -> Turn {
     take(false)
 }
+/// Why nothing of what is open may be changed or saved now.
+static HELD: Mutex<Option<String>> = Mutex::new(None);
+pub(crate) fn hold(why: Option<String>) {
+    *lock(&HELD) = why;
+}
+pub(crate) fn held() -> Option<String> {
+    lock(&HELD).clone()
+}
+/// Whether a request leaves the documents and their files as they are. What is not known does not.
+fn only_looks(request: &[u8]) -> bool {
+    kind(request).and_then(|k| k.rsplit('.').next()).is_some_and(|k| {
+        ["Get", "List", "Describe", "Run", "Check", "Expand", "Search", "HitTest"].iter().any(|s| k.starts_with(s))
+            || matches!(k, "Ping" | "SaveDocumentToString" | "SaveSelectionToString" | "CancelProgress" | "Release" | "ReleaseClaim" | "SetAgentActivity")
+    })
+}
 /// The turn if no one has it, for work that can wait a frame.
 pub(super) fn person_now() -> Option<Turn> {
     let me = std::thread::current().id();
@@ -1034,7 +1049,11 @@ fn person_request(request: &[u8], pid: u32, person: &str) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn rejected(reason: &str) -> Answer {
-    let mut status = vec![8, 3]; // ApiStatusCode.AS_BAD_REQUEST
+    refused(3, reason) // ApiStatusCode.AS_BAD_REQUEST
+}
+/// 7 is ApiStatusCode.AS_BUSY.
+fn refused(code: u8, reason: &str) -> Answer {
+    let mut status = vec![8, code];
     status.extend(field(2, reason.as_bytes()));
     Answer::Reply(field(2, &status))
 }
@@ -1056,6 +1075,8 @@ pub(crate) fn answer_from(
     loop {
         let turn = (!apart).then(|| take(false));
         let done = match prepare(a, apart) {
+            // In the turn, so that none is under way when the question comes up.
+            Ok(true) if held().is_some() && !only_looks(request) => return Ok(refused(7, &held().unwrap_or_default())),
             Ok(true) => {
                 let server = {
                     let desk = lock(&DESK);

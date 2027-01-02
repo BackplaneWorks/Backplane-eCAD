@@ -61,6 +61,9 @@ impl KicadBloodPane {
 
     /// The dialog over the page, by its title. The simulator is an editor of its own.
     fn dialog_title(&self) -> Option<String> {
+        if self.rescue_asked() {
+            return Some(rescue_autosave::TITLE.into());
+        }
         if self.prompt.is_some() {
             return Some(self.prompt_title.clone());
         }

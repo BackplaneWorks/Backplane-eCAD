@@ -1270,7 +1270,7 @@ impl KicadBloodPane {
         let overlay_busy = if sim_action { self.overlaid_except_simulator() } else { self.overlaid() };
         let busy = overlay_busy || self.plan_hand.is_some() || self.filling || doc_blocked;
         if busy {
-            return answer(request, Err(Refusal(BUSY, OCCUPIED.into())));
+            return answer(request, Err(Refusal(BUSY, crate::engine::agents::held().unwrap_or_else(|| OCCUPIED.into()))));
         }
         let pages = matches!(does, Does::Run(Command::Page(_)));
         if self.mode() != mode && !pages {
