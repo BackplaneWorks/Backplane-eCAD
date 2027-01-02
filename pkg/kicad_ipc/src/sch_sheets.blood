@@ -438,7 +438,7 @@ priv fn lone_sheet(mut s: Server, spec: [u8]) -> Option<u64> needs { std.sys.Fs,
 /// or the root schematic plus all dirty lazy-opened sub-sheets in the same project.
 /// `alone` (`only_this_sheet`, field 100 of `SaveDocument`) writes the target's own file only: sheets below it keep
 /// their changes unsaved, also ones that have no file yet.
-pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8], alone: bool = false) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8], alone: bool = false) -> Reply needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if s.docs[target_idx].kind != DOC_SCH || alone || has(doc_spec, 3) {
         return save_document(mut s.docs[target_idx])
     }
@@ -474,9 +474,8 @@ pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8], alo
     for i in targets {
         if !modified(s.docs[i]) { continue }
         let file = s.docs[i].path.clone()
-        if stamp(file) != s.docs[i].stamp {
-            return refuse(BUSY, "$file changed on disk since it was opened here; nothing was saved")
-        }
+        let kept = not_ours(mut s.docs[i])
+        if !kept.is_empty() { return refuse(BUSY, kept) }
         let sheet = kicad_doc.render(s.docs[i].src) catch { kicad_sexpr.Bad { at } => return refuse(INTERNAL, "$file is malformed at byte $at; nothing was saved") }
         let why = older_sheet_error(sheet)
         if !why.is_empty() { return refuse(BAD, "$file: $why Nothing was saved.") }

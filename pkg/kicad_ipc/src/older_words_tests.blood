@@ -136,7 +136,7 @@ test "an item that the format does not have is refused and not dropped" {
 }
 
 test "a save that cannot put an unchanged file right says so and writes nothing" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/m")?
         let layers = "(layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (37 \"F.SilkS\" user))"
         let barcode = "(barcode (at 1 1) (layer \"F.SilkS\") (uuid \"22222222-1111-4111-8111-111111111111\"))"

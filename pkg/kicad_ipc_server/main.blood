@@ -207,6 +207,7 @@ priv fn serve(mut s: kicad_ipc.Server, mut runner: Simulations, mut c: Conn) -> 
                 let now = millis()
                 let a = kicad_ipc.handle_with_card(mut s, c.inbox.view_range(from, to), now, now)
                 if !a.warning.is_empty() { std.sys.Stdio.eprintln("kicad-blood-ipc: ${a.warning}") }
+                for t in kicad_ipc.take_troubles(mut s) { std.sys.Stdio.eprintln("kicad-blood-ipc: $t") }
                 if a.contact is .Some(task) {
                     let models: Map<str, Vec<f64>> = Map.new()
                     for path in task.paths {
@@ -257,6 +258,7 @@ priv fn retry(mut s: kicad_ipc.Server, mut runner: Simulations, mut c: Conn) -> 
     let now = millis()
     let a = kicad_ipc.handle_with_card(mut s, c.parked, c.arrived, now)
     if !a.warning.is_empty() { std.sys.Stdio.eprintln("kicad-blood-ipc: ${a.warning}") }
+    for t in kicad_ipc.take_troubles(mut s) { std.sys.Stdio.eprintln("kicad-blood-ipc: $t") }
     if a.again > now { return true }
     kicad_ipc.push_frame(mut c.outbox, c.head, a.bytes.view_of())
     c.parked.clear()

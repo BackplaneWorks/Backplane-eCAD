@@ -81,7 +81,8 @@ test "a save of one sheet that isn't open, or changed on disk, writes nothing" {
         assert one_save(mut s, sw_test_doc_spec("/o/parts/other.kicad_sch"), true) != OK
         assert one_state(s) == "root unsaved, mid unsaved, leaf unsaved, "
         // The changed file is the leaf's: it stops a save of the leaf, not one of the sheet above.
-        s.docs[2].stamp = (0, 0)
+        std.sys.write_text("/o/parts/leaf.kicad_sch", one_file("f", ""))?
+        s.docs[2].stamp = (1, 1)
         assert one_save(mut s, sw_test_doc_spec("/o/parts/leaf.kicad_sch"), true) == BUSY
         assert one_save(mut s, sw_test_doc_spec("/o/parts/mid.kicad_sch"), true) == OK
         assert one_state(s) == "root unsaved, mid saved, leaf unsaved, "

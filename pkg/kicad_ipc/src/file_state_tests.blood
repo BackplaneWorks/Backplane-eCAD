@@ -1,0 +1,115 @@
+namespace kicad_ipc
+
+// Whether a save may be written over its file when the system's word on the file, its size and time, is missing or has changed.
+
+priv fn state_board(words: str) -> str { "(kicad_pcb (version 20241229) (generator \"pcbnew\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user)) (setup (pad_to_mask_clearance 0)) (net 0 \"\") (gr_text \"$words\" (at 1 1 0) (layer \"F.SilkS\") (uuid \"10000000-0000-4000-8000-000000000001\") (effects (font (size 1 1) (thickness 0.15)))))\n" }
+
+/// A board opened from its file, with one text added and not saved.
+priv fn state_open(path: str) -> Open needs { std.sys.Fs, std.sys.Random } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/s")?
+    std.sys.write_text(path, state_board("first"))?
+    let d = open_doc(DOC_PCB, path)?
+    state_edit(mut d, 2)
+    d
+}
+
+priv fn state_edit(mut d: Open, n: u64) {
+    let id = "10000000-0000-4000-8000-00000000000$n"
+    let e = kicad_doc.raw(id, "(gr_text \"added $n\" (at 2 2 0) (layer \"F.SilkS\") (uuid \"$id\") (effects (font (size 1 1) (thickness 0.15))))")
+    assert commit(mut d, "agent", "CreateItems", [e], 0, 0).status == "OK"
+}
+
+test "a board whose size and time were not told on opening is saved, now and the next time" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        let d = state_open("/s/a.kicad_pcb")?
+        d.stamp = (0, 0)
+        assert save_document(mut d).code == OK && !modified(d)
+        assert std.sys.Fs.read_text("/s/a.kicad_pcb")?.contains("added 2")
+        assert d.troubles.len() == 1 && d.troubles[0].contains("not known from the last time")
+        // The same after a save.
+        d.stamp = (0, 0)
+        state_edit(mut d, 3)
+        assert save_document(mut d).code == OK && std.sys.Fs.read_text("/s/a.kicad_pcb")?.contains("added 3")
+    }
+}
+
+test "what another program saved right behind our own save is kept" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        let d = state_open("/s/a.kicad_pcb")?
+        assert d.sure && save_document(mut d).code == OK && !d.sure
+        std.sys.write_text("/s/a.kicad_pcb", state_board("other"))?
+        // As if its save had come before the look at our own.
+        d.stamp = stamp("/s/a.kicad_pcb")
+        state_edit(mut d, 3)
+        let r = save_document(mut d)
+        assert r.code == BUSY && r.words.contains("changed on disk") && modified(d)
+        assert std.sys.Fs.read_text("/s/a.kicad_pcb")? == state_board("other")
+    }
+}
+
+test "without anything to compare an unknown state is told as that" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        let d = state_open("/s/a.kicad_pcb")?
+        d.held = ""
+        assert not_ours(mut d) == ""
+        d.stamp = (0, 0)
+        let why = not_ours(mut d)
+        assert why.contains("were not known") && !why.contains("changed on disk")
+    }
+}
+
+test "a new document is written only where no file is, and a board rewritten in memory is no new one" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/s")?
+        for taken in [false, true] {
+            // As a sheet symbol adds its new sheet.
+            let path = "/s/new$taken.kicad_sch"
+            let d = open_text(DOC_SCH, path, (0, 0), "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"${fresh_id()}\") (paper \"A4\") (lib_symbols))\n")?
+            d.saved = 18446744073709551615
+            if taken { std.sys.write_text(path, "another program's")? }
+            let r = save_document(mut d)
+            if taken { assert r.code == BUSY && modified(d) && std.sys.Fs.read_text(path)? == "another program's" } else { assert r.code == OK && std.sys.Fs.read_text(path)?.contains("kicad_sch") }
+        }
+        let d = state_open("/s/a.kicad_pcb")?
+        d.saved = 18446744073709551615
+        std.sys.Fs.remove("/s/a.kicad_pcb")?
+        assert save_document(mut d).words.contains("is no longer there")
+    }
+}
+
+test "another time alone does not stop a save, and is remembered" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        let d = state_open("/s/a.kicad_pcb")?
+        d.stamp = (d.stamp.0, d.stamp.1 + 7)
+        assert not_ours(mut d) == "" && d.stamp == stamp("/s/a.kicad_pcb") && d.troubles.is_empty()
+    }
+}
+
+test "another program's file is kept, also one of the same size" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        for (words, was) in [("other", (1u64, 1i64)), ("much longer words", (1, 1)), ("other", (0, 0))] {
+            let d = state_open("/s/a.kicad_pcb")?
+            std.sys.write_text("/s/a.kicad_pcb", state_board(words))?
+            d.stamp = was
+            let r = save_document(mut d)
+            assert r.code == BUSY && r.words.contains("changed on disk") && modified(d)
+            assert std.sys.Fs.read_text("/s/a.kicad_pcb")? == state_board(words)
+            // Nor the next time, when the size and time are the same again.
+            d.stamp = stamp("/s/a.kicad_pcb")
+            assert save_document(mut d).code == BUSY && std.sys.Fs.read_text("/s/a.kicad_pcb")? == state_board(words)
+        }
+    }
+}
+
+test "a file that is gone is told as gone, and a copy saved elsewhere says nothing about the first file" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        let d = state_open("/s/a.kicad_pcb")?
+        let _ = save_to(mut d, "/s/copy.kicad_pcb")?
+        d.stamp = (0, 0)
+        assert not_ours(mut d) == ""
+        std.sys.Fs.remove("/s/a.kicad_pcb")?
+        let r = save_document(mut d)
+        assert r.code == BUSY && r.words.contains("is no longer there") && modified(d)
+        assert !(std.sys.Fs.exists("/s/a.kicad_pcb") ?? true)
+    }
+}

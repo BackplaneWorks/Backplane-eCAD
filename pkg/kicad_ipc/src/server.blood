@@ -61,8 +61,16 @@ priv struct Open {
     saved: u64
     /// Changes already copied to the server's journal.
     synced: u64
-    /// Size and time of the file as last read or written here.
+    /// Size and time of the file as last read or written here, (0, 0) when the system did not tell them.
     stamp: (u64, i64)
+    /// What the file held then, as a check sum; empty when the program around this server read or wrote it.
+    held: str = ""
+    /// Whether `stamp` is surely that of `held`. After a save it may be that of another program which saved right behind it.
+    sure: bool = false
+    /// The check sum of what `save_to` wrote last, wherever.
+    wrote: str = ""
+    /// What went wrong with the file without stopping anything, for the log.
+    troubles: Vec<str> = []
     order: Vec<str>
     known: Set<str>
     /// Net names in order of appearance; the index is KiCad's net code.
@@ -374,8 +382,81 @@ priv fn cut(path: str) -> (str, str) {
 
 priv fn stem(file: str) -> str { if last_at(file, ".") is .Some(i) { file[0..i].clone() } else { file.clone() } }
 
-priv fn stamp(path: str) -> (u64, i64) needs { std.sys.Fs } {
-    try { let st = std.sys.Fs.stat(path)?; (st.len, st.modified.ns) } catch { _ => (0, 0) }
+priv fn stamp(path: str) -> (u64, i64) needs { std.sys.Fs } { look(path).mark }
+
+/// A file's size and time, or why there are none: it is gone, or the system did not tell them.
+priv struct Look { mark: (u64, i64), gone: bool = false, why: str = "" }
+
+/// The state of the file a link leads to, not of the link.
+priv fn look(path: str) -> Look needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind == .Symlink { st = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+        Look { mark: (st.len, st.modified.ns) }
+    } catch { std.sys.IoError { kind, .. } => Look { mark: (0, 0), gone: kind == .NotFound, why: "$kind" } }
+}
+
+/// Two contents of one check sum do not come by chance: it is made with SHA-1.
+priv fn check_sum(content: str) -> str { endpoint_uuid(content) }
+
+/// Why the document must not be written over its file, "" when it may be: another program may have saved the file since, and
+/// its work wins. Size and time only give a first answer. Where they differ, cannot be had or may be another program's, what
+/// the file holds decides.
+priv fn not_ours(mut d: Open) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now = look(d.path)
+    // A new document has no file yet. `saved` does not tell: a board rewritten in memory has it as well.
+    if now.gone && d.stamp == (0, 0) && d.held.is_empty() { return "" }
+    if now.why.is_empty() && now.mark == d.stamp && (d.held.is_empty() || d.sure) { return "" }
+    // In doubt now, and the next time as well until the content is seen to be the same.
+    d.sure = false
+    // On Windows another program that has the file for a moment is enough for a refusal, and one that replaces it for a file
+    // that is not there.
+    for turn in 1..8 {
+        if !now.why.is_empty() { trouble_with(mut d, "could not ask for the size and time of ${d.path} (${now.why})") }
+        let trouble = now.why.clone()
+        if trouble.is_empty() {
+            if d.held.is_empty() { break }
+            let content: Option<str> = try { .Some(std.sys.Fs.read_text(d.path)?) } catch {
+                std.sys.IoError { kind, .. } => {
+                    trouble = "$kind"
+                    trouble_with(mut d, "could not read ${d.path} ($kind)")
+                    .None
+                }
+                // Not even text any more.
+                std.Malformed { .. } => .None
+            }
+            if trouble.is_empty() {
+                if content is .Some(c) && check_sum(c) == d.held {
+                    // Looked at before it was read: what comes later has another time.
+                    if d.stamp == (0, 0) { trouble_with(mut d, "the size and time of ${d.path} were not known from the last time; it still holds the same") }
+                    d.stamp = now.mark
+                    d.sure = true
+                    return ""
+                }
+                break
+            }
+        }
+        if turn == 7 {
+            if now.gone { return "${d.path} is no longer there; nothing was saved. Save a copy" }
+            return "could not see whether another program changed ${d.path} ($trouble); nothing was saved. Save again"
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        now = look(d.path)
+    }
+    if d.held.is_empty() && d.stamp == (0, 0) {
+        return "the size and time of ${d.path} were not known here, so what it holds may be another program's; nothing was saved. Save a copy, or revert to read it again"
+    }
+    "${d.path} changed on disk since it was opened here; nothing was saved. Save a copy, or revert to read it again"
+}
+
+/// What went wrong with files since this was last asked, for the log.
+pub fn take_troubles(mut s: Server) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in 0..s.docs.len() {
+        for t in s.docs[i].troubles { all.push(t.clone()) }
+        s.docs[i].troubles.clear()
+    }
+    all
 }
 
 priv fn atom(text: str, nodes: [kicad_sexpr.Node], i: u64) -> str {
@@ -396,7 +477,11 @@ priv fn open_doc(kind: u64, path: str) -> Open needs { std.sys.Fs, std.sys.Rando
     // Before reading: a write in between must look like a change, not be missed.
     let mark = stamp(path)
     let body = std.sys.Fs.read_text(path) catch { _ => fail Failed { why: "File not found: $path" } }
-    open_text(kind, path, mark, move body)?
+    let held = check_sum(body)
+    let d = open_text(kind, path, mark, move body)?
+    d.held = move held
+    d.sure = mark != (0, 0)
+    move d
 }
 
 /// KiCad writes (legacy_teardrops no) even on boards without teardrops.
@@ -832,14 +917,69 @@ priv fn save_text(mut d: Open) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks
     (move out, warning)
 }
 
-/// Write the document over `path`, whole or not at all.
-priv fn save_to(mut d: Open, path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+/// Remembers what went wrong with the file, once in a row.
+priv fn trouble_with(mut d: Open, what: str) { if d.troubles.is_empty() || d.troubles[d.troubles.len() - 1] != what { d.troubles.push(what.clone()) } }
+
+/// The document as its file is to be, and what the format leaves out.
+priv fn ready_text(mut d: Open) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
     let (out, warning) = save_text(mut d)?
     if d.kind == DOC_PCB {
         let why = older_board_error(out)
         if !why.is_empty() { fail Failed { why: "$why; nothing was saved" } }
     }
+    (out, warning)
+}
+
+/// Writes `out` over the document's own file unless another program's work is there. Gives the refusal, if any. The new file is
+/// written first and then only moved, so that nearly nothing lies between the last look at the old one and its end. On Windows a
+/// program that only reads the file for a moment keeps it from being replaced, so that is tried again. What holds the file may
+/// change it before it lets go: each time the content is looked at anew.
+priv fn write_own(mut d: Open, out: str) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock } {
+    let early = not_ours(mut d)
+    if !early.is_empty() { return .Some(refuse(BUSY, early)) }
+    let fresh = ""
+    let path = ""
+    let trouble = ""
+    for turn in 1..8 {
+        if turn > 1 { std.sys.Clock.sleep(std.time.millis(20)) }
+        trouble = ""
+        if fresh.is_empty() {
+            try {
+                let (f, p) = kicad_cli.paths.stage(d.path, std.bytes.of_str(out), true)?
+                fresh = move f
+                path = move p
+            } catch { std.sys.IoError { kind, .. } => { trouble = "$kind" } }
+            if trouble.is_empty() && fresh.is_empty() { d.wrote = check_sum(out); return .None }
+        }
+        // There the system itself waits up to 60 ms for a program that keeps the file from being replaced. It is to wait now and not
+        // after the last look: a file moved to its own name stays as it is, and is waited for just the same.
+        if trouble.is_empty() && std.os.target() is .Windows {
+            try { std.sys.Fs.rename(path, path)? } catch { std.sys.IoError { kind, .. } => { if kind != .NotFound { trouble = "$kind" } } }
+        }
+        if trouble.is_empty() {
+            // The same size and time are not enough here: the file may have been changed twice within one tick of its clock.
+            d.sure = false
+            let why = not_ours(mut d)
+            // A link that leads to another file by now: neither that one nor the first is to be replaced.
+            if why.is_empty() && path != d.path && (std.sys.Fs.resolve(d.path) ?? "") != path { why = "${d.path} leads to another file than before; nothing was saved. Save again" }
+            if !why.is_empty() {
+                std.sys.Fs.remove(fresh) ?? ()
+                return .Some(refuse(BUSY, why))
+            }
+            try { std.sys.Fs.rename(fresh, path)? } catch { std.sys.IoError { kind, .. } => { trouble = "$kind" } }
+            if trouble.is_empty() { d.wrote = check_sum(out); return .None }
+        }
+        trouble_with(mut d, "could not write ${d.path} ($trouble)")
+    }
+    if !fresh.is_empty() { std.sys.Fs.remove(fresh) ?? () }
+    .Some(refuse(INTERNAL, "could not write ${d.path} ($trouble); nothing was saved. Save again"))
+}
+
+/// Write the document over `path`, whole or not at all.
+priv fn save_to(mut d: Open, path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let (out, warning) = ready_text(mut d)?
     kicad_cli.paths.save_bytes(path, std.bytes.of_str(out)) catch { _ => fail Failed { why: "could not write $path" } }
+    d.wrote = check_sum(out)
     warning
 }
 

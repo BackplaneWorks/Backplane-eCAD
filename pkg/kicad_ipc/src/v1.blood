@@ -686,18 +686,16 @@ priv fn not_written(d: Open) -> str {
     if d.kind == DOC_SCH { older_sheet_error(file) } else { older_board_error(file) }
 }
 
-priv fn save_document(mut d: Open) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn save_document(mut d: Open) -> Reply needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if !modified(d) {
         let why = not_written(d)
         return if why.is_empty() { done() } else if d.kind == DOC_SCH { refuse(INTERNAL, "$why Nothing was saved.") } else { refuse(INTERNAL, "$why; nothing was saved") }
     }
-    // Another program may have saved the file meanwhile; its work wins.
-    if stamp(d.path) != d.stamp {
-        return refuse(BUSY, "${d.path} changed on disk since it was opened here; nothing was saved. Save a copy, or revert to read it again")
-    }
-    let path = d.path.clone()
-    let warning = save_to(mut d, path) catch { Failed { why } => return refuse(INTERNAL, why) }
-    d.stamp = stamp(path)
+    let (out, warning) = ready_text(mut d) catch { Failed { why } => return refuse(INTERNAL, why) }
+    if write_own(mut d, out) is .Some(refused) { return refused }
+    d.stamp = stamp(d.path)
+    d.held = d.wrote.clone()
+    d.sure = false
     d.saved = kicad_doc.sequence(d.src.doc)
     d.markers_dirty = false
     d.left_out = ""

@@ -118,6 +118,7 @@ pub fn lend(mut s: Server, id: str, mut src: kicad_doc.Source, saved: u64) -> bo
         // The program saved it since; that write is no one else's.
         s.docs[i].saved = saved
         s.docs[i].stamp = stamp(s.docs[i].path)
+        s.docs[i].held = ""
     }
     true
 }

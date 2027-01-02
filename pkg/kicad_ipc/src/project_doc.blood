@@ -1086,6 +1086,8 @@ priv fn handle_save_document_as(mut s: Server, body: [u8]) -> Reply needs { std.
     s.docs[idx].file = file
     s.docs[idx].project = proj
     s.docs[idx].stamp = stamp(path)
+    s.docs[idx].held = s.docs[idx].wrote.clone()
+    s.docs[idx].sure = false
     s.docs[idx].saved = kicad_doc.sequence(s.docs[idx].src.doc)
     done(warning)
 }
