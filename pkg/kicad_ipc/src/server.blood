@@ -686,6 +686,12 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
         body = move whole
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
     }
+    if kind == DOC_SCH && older_sheet(body) is .Some(whole) {
+        put_right = true
+        left_out = lost_in_older_sheet(body)
+        body = move whole
+        nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
+    }
     if kind == DOC_PCB && with_ids(body, nodes) is .Some(whole) {
         body = move whole
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
@@ -805,7 +811,15 @@ priv fn save_text(mut d: Open) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks
     out = with_settled_nets(d, move out)
     if without_table_ids(out) is .Some(filed) { out = move filed }
     let warning = d.left_out.clone()
-    if older_words(out) is .Some(filed) {
+    if d.kind == DOC_SCH {
+        let why = older_sheet_error(out)
+        if !why.is_empty() { fail Failed { why: move why } }
+        if older_sheet(out) is .Some(filed) {
+            let lost = lost_in_older_sheet(out)
+            if !lost.is_empty() { if !warning.is_empty() { warning.push(" ") }; warning.push(lost) }
+            out = move filed
+        }
+    } else if older_words(out) is .Some(filed) {
         let lost = lost_in_older_words(out)
         if !lost.is_empty() { if !warning.is_empty() { warning.push(" ") }; warning.push(lost) }
         out = move filed

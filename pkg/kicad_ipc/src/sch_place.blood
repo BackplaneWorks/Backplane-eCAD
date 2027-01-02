@@ -82,6 +82,8 @@ priv fn resolve_placement(ctx: PlacementContext, path: str, sheet: str, id: str,
     if result.files.len() != 1 || normalize_path(result.files[0].path) != path {
         return .Err("symbol placement changed an unexpected sheet")
     }
+    let why = older_sheet_error(result.files[0].text)
+    if !why.is_empty() { return .Err(why) }
     let updated = kicad_doc.open(result.files[0].text) catch { _ => return .Err("invalid placed schematic") }
     let .Some(item) = kicad_doc.item(updated.doc, id) else { return .Err("missing placed symbol") }
     let symbol = item.fields.lookup("sexpr") ?? ""
