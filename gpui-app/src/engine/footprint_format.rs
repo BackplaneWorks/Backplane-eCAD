@@ -19,6 +19,26 @@ pub(super) fn version_of(file: &Sexpr) -> i64 {
     said(file).max(file.get("footprint").and_then(said)).unwrap_or(UNSAID)
 }
 
+/// Footprints have points from here on.
+const POINTS: i64 = 20250901;
+pub(crate) const NO_POINTS: &str = "Reference points were left out: this board has an older format, which has none. They only mark places on a drawing layer";
+
+/// Takes the points out of a library's footprint for a board of version `to` that can have none, as KiCad does when it writes an
+/// older format. Whether there were any.
+pub(super) fn leave_points(footprint: &mut Sexpr, to: i64) -> bool {
+    if to >= POINTS || footprint.get("point").is_none() {
+        return false;
+    }
+    let gone: Vec<String> = footprint.all("point").filter_map(|p| p.get("uuid").map(|u| u.arg(0))).collect();
+    footprint.items_mut().retain(|c| c.key() != "point");
+    for group in footprint.items_mut().iter_mut().filter(|c| c.key() == "group") {
+        if let Some(members) = group.get_mut("members") {
+            members.items_mut().retain(|m| !gone.contains(&m.text()));
+        }
+    }
+    true
+}
+
 /// `footprint` says on a board of version `to` what it said in a file of version `from`, or the reason why it cannot.
 pub(super) fn fit(footprint: &mut Sexpr, from: i64, to: i64) -> R<()> {
     if from > to {

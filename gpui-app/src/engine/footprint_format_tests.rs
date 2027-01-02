@@ -273,3 +273,43 @@ fn keepouts_of_mended_parts_are_told_about_and_updated() {
     let told = Document::open(&file).unwrap().take_notice().unwrap();
     assert!(told.contains("U3") && !told.contains("U1"), "{told}");
 }
+
+#[test]
+fn points_stay_off_boards_that_cannot_have_them_and_that_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("T.pretty")).unwrap();
+    let lib = dir.path().join("T.pretty/P.kicad_mod");
+    let part = r#"(footprint "P" (version 20260206) (generator "pcbnew") (generator_version "10.0") (layer "F.Cu")
+        (property "Reference" "REF**" (at 0 0 0) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000001") (effects (font (size 1 1) (thickness 0.15))))
+        (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "F.Fab") (uuid "00000000-0000-4000-8000-000000000002"))
+        (point (at 1 1) (size 1.27) (layer "F.Fab") (uuid "00000000-0000-4000-8000-000000000003"))
+        (group "g" (uuid "00000000-0000-4000-8000-000000000004") (members "00000000-0000-4000-8000-000000000002" "00000000-0000-4000-8000-000000000003"))
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000005")))"#;
+    std::fs::write(dir.path().join("fp-lib-table"), r#"(fp_lib_table (version 7) (lib (name "T") (type "KiCad") (uri "${KIPRJMOD}/T.pretty") (options "") (descr "")))"#).unwrap();
+    for (version, points) in [(20241229, 0), (20260206, 1)] {
+        std::fs::write(&lib, part).unwrap();
+        let file = dir.path().join(format!("{version}.kicad_pcb"));
+        std::fs::write(&file, format!(r#"(kicad_pcb (version {version}) (generator "pcbnew") (generator_version "9.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (35 "F.Fab" user)) (setup (pad_to_mask_clearance 0)) (net 0 ""))"#)).unwrap();
+        let mut doc = Document::open(&file).unwrap();
+        doc.take_notice();
+        doc.apply(&Edit::PlaceFootprint { lib_id: lib.to_str().unwrap().into(), at: [30., 30.], angle: 0. }).unwrap();
+        assert_eq!(doc.take_notice().as_deref(), (points == 0).then_some(NO_POINTS));
+        doc.save().unwrap();
+        let board = parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let fp = board.get("footprint").unwrap();
+        assert_eq!(fp.all("point").count(), points);
+        assert_eq!(fp.get("group").unwrap().get("members").unwrap().items().len(), 2 + points);
+        assert_eq!(board.get("version").unwrap().arg(0), version.to_string());
+        let ids: Vec<u64> = doc.footprint_shelf(&[], None).unwrap().parts.iter().map(|p| p.id).collect();
+        let renew = Edit::RenewFootprints { ids, to: None, how: Taking::usual(false) };
+        // Without its points the part still is the library's.
+        assert_eq!(doc.apply(&renew).unwrap_err(), "Up to date with the libraries");
+        assert_eq!(doc.take_notice(), None);
+        std::fs::write(&lib, part.replace("(end 1 0)", "(end 2 0)")).unwrap();
+        doc.apply(&renew).unwrap();
+        assert_eq!(doc.take_notice().as_deref(), (points == 0).then_some(NO_POINTS));
+        doc.save_changed().unwrap();
+        let board = parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(board.get("footprint").unwrap().all("point").count(), points);
+    }
+}

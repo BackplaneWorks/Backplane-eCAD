@@ -738,6 +738,7 @@ impl Doc {
         let asked = self.asked_variants(netlist, version)?;
         let others = other_parts(&asked, netlist, &parts, &self.folder)?;
         let mut out = BoardUpdate { revision: self.rev, ..Default::default() };
+        self.points_out.set(false);
         let mut there: Vec<(Raw, Sexpr)> = vec![];
         for t in self.items.iter().filter(|t| t.kind == KB_ITEM_FOOTPRINT) {
             there.push((*t, self.expression(*t)?));
@@ -892,6 +893,9 @@ impl Doc {
                 &deleted_fp_uuids,
                 &mut out,
             )?;
+        }
+        if self.points_out.take() {
+            out.warnings.push(footprint_format::NO_POINTS.into());
         }
         Ok(out)
     }

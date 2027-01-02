@@ -715,6 +715,10 @@ trait Session {
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> Result<Vec<u64>, String>;
     /// Write these items over the ones with the same uuids, in one step.
     fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
+    /// Whether a library's footprint was read without its points since this was last asked.
+    fn points_left_out(&self) -> bool {
+        false
+    }
     /// The version at the head of a board.
     fn board_version(&self) -> Result<i64, String> {
         Err("This is no board".into())
@@ -2825,7 +2829,12 @@ impl Document {
         if let Some(plan) = self.engine.stitch_plan(edit)? {
             return self.apply_stitched(actor, edit, plan);
         }
-        self.mutate(actor, Step::Edit, |engine, id| engine.apply(id, edit))
+        self.engine.points_left_out();
+        let done = self.mutate(actor, Step::Edit, |engine, id| engine.apply(id, edit))?;
+        if self.engine.points_left_out() {
+            self.notice = Some(blood::NO_POINTS.into());
+        }
+        Ok(done)
     }
     /// A board's `general`, `layers` or `setup`, as it is now.
     pub fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String> {

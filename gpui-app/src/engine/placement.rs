@@ -483,7 +483,11 @@ impl Doc {
             }
             if self.h != 0 {
                 // KiCad takes a board that does not say its version for one of this.
-                footprint_format::fit(&mut n, version, Some(self.file_version()?).filter(|v| *v > 0).unwrap_or(20201115))?;
+                let to = Some(self.file_version()?).filter(|v| *v > 0).unwrap_or(20201115);
+                if footprint_format::leave_points(&mut n, to) {
+                    self.points_out.set(true);
+                }
+                footprint_format::fit(&mut n, version, to)?;
             }
             if !lib.ends_with(".kicad_mod") {
                 // By the name the library has in the table, which its folder need not have.

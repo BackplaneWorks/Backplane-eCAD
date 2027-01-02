@@ -793,6 +793,39 @@ priv fn board_parts(text: str, name: str, id: str, s: pcbnew.footprint_library.S
     }
 }
 
+/// From here on, footprints and boards may have points.
+priv const POINTS: i64 = 20250901
+
+/// The footprint `file` without its points, when it has any and boards of format `version` have none. They are marks on a
+/// drawing layer, and KiCad leaves them out when it writes an older format.
+priv fn without_points(file: kicad_sexpr.Tree, version: i64) -> Option<str> {
+    if version >= POINTS || !file.parts().any({ x => x.is("point") }) { return .None }
+    let gone: Vec<str> = []
+    for x in file.parts() { if x.is("point") && !x.value("uuid", 0).is_empty() { gone.push(x.value("uuid", 0)) } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in file.items() {
+        if x.is("point") { continue }
+        let members = x.find("members")
+        if x.is("group") && members.is_some() && !gone.is_empty() {
+            let left: Vec<kicad_sexpr.Tree> = []
+            for m in (members ?? x).items() { let word = m.text(); if !gone.any({ id => id == word }) { left.push(m.clone()) } }
+            out.push(x.with("members", .List(move left)))
+            continue
+        }
+        out.push(x.clone())
+    }
+    let done: kicad_sexpr.Tree = .List(move out)
+    .Some(done.pretty())
+}
+
+/// What to say when `without_points` took something from the library file `text`; "" when not.
+priv fn points_note(text: str, version: i64) -> str {
+    if !text.contains("(point") { return "" }
+    let file = kicad_sexpr.tree(text) catch { _ => return "" }
+    if without_points(file, version) is .None { return "" }
+    "Reference points were left out: this board has an older format, which has none. They only mark places on a drawing layer"
+}
+
 /// A library file in a format that a board of format `version` may hold.
 priv fn board_footprint(text: str, version: i64) -> Result<str, str> needs { std.sys.Fs } {
     let file = kicad_sexpr.tree(text) catch { _ => return .Err("it is not a footprint file") }
@@ -800,7 +833,8 @@ priv fn board_footprint(text: str, version: i64) -> Result<str, str> needs { std
     // No writer goes further back than KiCad 8. What an older board has other words for is put right when it is saved, see `older_words`.
     let like: i64 = if version < 20240108 { 20240108 } else { version }
     if own <= like { return .Ok(text.clone()) }
-    try { .Ok(kicad_cli.downgrade.footprint_like(text, like)?) } catch {
+    let whole = without_points(file, like)
+    try { .Ok(kicad_cli.downgrade.footprint_like(whole ?? text, like)?) } catch {
         kicad_cli.upgrade.NoUpgrade { what } => .Err("it does not fit on this board, which has format $version: $what")
     }
 }
@@ -851,7 +885,9 @@ pub fn place_footprint_from_library(mut d: Open, c: Call, body: [u8], home: eesc
     if fp_to_proto(placed, d.id, Around { version: d.version, numbered: d.numbered.clone() }) is .Some(fp_msg) {
         put_any(mut rep, 2, FOOTPRINT_TYPE, fp_msg.view_of())
     }
-    good("kiapi.common.commands.PlaceFromLibraryResponse", move rep)
+    let reply = good("kiapi.common.commands.PlaceFromLibraryResponse", move rep)
+    reply.warning = points_note(mod_text, d.version)
+    reply
 }
 
 /// Unified dispatcher for `UpdateBoardStackup`, `SetBoardEnabledLayers`, `RefillZones`, and `PlaceFootprintFromLibrary`.

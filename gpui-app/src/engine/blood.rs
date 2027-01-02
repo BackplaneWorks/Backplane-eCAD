@@ -219,6 +219,7 @@ mod junctions;
 pub(crate) mod text_vars;
 #[path = "footprint_format.rs"]
 mod footprint_format;
+pub(crate) use footprint_format::NO_POINTS;
 #[path = "old_footprint.rs"]
 mod old_footprint;
 #[path = "change_footprint.rs"]
@@ -379,6 +380,8 @@ struct Doc {
     locked: HashMap<u64, bool>,
     /// Of the file, once asked for: the engine goes through the whole board to say it.
     version: std::cell::Cell<Option<i64>>,
+    /// A library's footprint was read without its points since this was last asked.
+    points_out: std::cell::Cell<bool>,
     groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
@@ -2352,6 +2355,9 @@ impl Session for Doc {
     }
     fn mend_words(&mut self, actor: &str) -> R<Option<(u32, Option<String>)>> {
         Doc::mend_words(self, actor)
+    }
+    fn points_left_out(&self) -> bool {
+        self.points_out.take()
     }
     fn board_version(&self) -> R<i64> {
         self.file_version()

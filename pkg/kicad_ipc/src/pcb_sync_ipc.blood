@@ -384,7 +384,14 @@ pub fn update_footprints_from_library_ipc(mut d: Open, body: [u8], home: eeschem
         put_fpid_str(mut rb, 4, r.new_fpid)
         put_uint(mut rb, 5, fp_update_status_enum(r.status))
         put_bool(mut rb, 6, r.shifted)
-        if !r.message.is_empty() { put_text(mut rb, 7, r.message) }
+        let message = r.message.clone()
+        if r.status == "FUS_UPDATED" && (try r.new_fpid.split_once(":")).ok() is .Some(id) {
+            if footprint_file(libraries_of(home, d.dir, LIB_FOOTPRINTS), id.before, id.after) is .Ok(path) {
+                let note = points_note(std.sys.Fs.read_text(path) ?? "", d.version)
+                if !note.is_empty() { message = "$message. $note" }
+            }
+        }
+        if !message.is_empty() { put_text(mut rb, 7, message) }
         put_message(mut o, 7, rb)
     }
     good("kiapi.backplane.UpdateFootprintsFromLibraryResponse", move o)
