@@ -212,7 +212,10 @@ pub fn refused(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.s
     let folder = false
     for w in words { if w == "--mode-multi" { folder = true } }
     for f in FOLDERS { if f == cmd { folder = true } }
-    if unmade(if folder { out } else { kicad_cli.paths.parent(out) }) is .Some(why) {
+    // KiCad opens the board before it makes a folder. What is wrong with one is said after this.
+    let dir = if folder { out.clone() } else { kicad_cli.paths.parent(out) }
+    if pcb && !dir.is_empty() && !(std.sys.Fs.exists(dir) ?? false) && kicad_cli.unreadable.look(file, "kicad_pcb") is .NoPicture | .Layerless(_) { return .None }
+    if unmade(dir) is .Some(why) {
         if cmd != "sch export python-bom" { std.sys.Stdio.eprintln(why) }
         std.sys.Stdio.eprintln("Failed to create output directory")
         return .Some(4)

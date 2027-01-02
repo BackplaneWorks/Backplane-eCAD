@@ -405,7 +405,7 @@ impl Doc {
         // The engine does it in a transaction that is not kept, and what is there then is taken over.
         let (a, name) = (api(), "Set place");
         let mut tx = 0;
-        status("begin", unsafe { a.kb_tx_begin(self.h, name.as_ptr(), name.len(), name.as_ptr(), name.len(), &mut tx) })?;
+        status("begin", waited(|| unsafe { a.kb_tx_begin(self.h, name.as_ptr(), name.len(), name.as_ptr(), name.len(), &mut tx) }))?;
         let mut symbols = None;
         // The engine refuses a turn of nothing.
         let still = |e: &Edit| matches!(e, Edit::Rotate { degrees, .. } if *degrees == 0.) || matches!(e, Edit::Move { delta, .. } if *delta == [0.; 2]);

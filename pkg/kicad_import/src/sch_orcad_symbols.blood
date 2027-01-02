@@ -610,7 +610,7 @@ fn ora_drawn_box(items: [str]) -> OraBBox fails { Broken } {
     let b = OraBBox {}
     for text in items {
         if text.is_empty() { continue }
-        let t = kicad_sexpr.tree(text) catch { _ => fail broken("") }
+        let t = kicad_sexpr.tree(text) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
         let at: Vec<kicad_plot.P> = []
         let marks = t.items()
         if t.find("pts") is .Some(l) { for q in l.items() { marks.push(q.clone()) } }
@@ -645,7 +645,7 @@ test "OrCAD symbol bodies have the box KiCad draws" {
     assert b.valid && b.x1 == -1270 && b.y1 == -12700 && b.x2 == 63500 && b.y2 == 52070
 }
 
-fn ora_mm_iu(s: str) -> i64 fails { Broken } { nearest((std.num.parse_f64(s) ?? fail broken("")) * 10000.0) }
+fn ora_mm_iu(s: str) -> i64 fails { Broken } { nearest((std.num.parse_f64(s) ?? fail unread("a symbol in it is damaged")) * 10000.0) }
 
 fn ora_iu_point(t: kicad_sexpr.Tree) -> kicad_plot.P fails { Broken } { pt(ora_mm_iu(t.arg(0))?, -ora_mm_iu(t.arg(1))?) }
 
@@ -818,5 +818,5 @@ fn ora_build_lib_symbol_tree(mut pens: OraPens, lib: OraLib, syms: Map<str, OraS
         }
     }
     out.push(")")
-    kicad_sexpr.tree(out) catch { _ => fail broken("") }
+    kicad_sexpr.tree(out) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
 }

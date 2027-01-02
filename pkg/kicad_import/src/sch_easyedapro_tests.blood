@@ -170,7 +170,7 @@ test "easyedapro v3 schematic import parses epru docs, multi-sheet, wires, and n
         seen += 1
     }
     assert seen == 2
-    let zip = epro_make_zip([("project2.json", "{}"), ("design.epru", epru)])
+    let zip = epro_make_zip([("project2.json", "{}"), ("design.epru", epru.clone())])
     assert pro_version("demo.epro2", zip) == 3
     let d = read_sch_easyeda_pro_v3("demo.epro2", zip, mut heard)?
     assert d.sheets.len() == 2
@@ -183,6 +183,12 @@ test "easyedapro v3 schematic import parses epru docs, multi-sheet, wires, and n
         if it.is("sheet") { subsheets += 1 }
     }
     assert syms == 1 && glabels == 1 && wires == 1 && subsheets == 1
+    // An empty reference leaves the library's own, and one with a variable stays as written.
+    for (told, kept) in [("", "?"), ("={Value}", "={Value}")] {
+        let other = epru.replace("\"value\":\"R1\"", "\"value\":\"$told\"")
+        let sheet = read_sch_easyeda_pro_v3("demo.epro2", epro_make_zip([("project2.json", "{}"), ("design.epru", other)]), mut heard)?.sheets[0]
+        for it in sheet.items { if it.is("symbol") && it.pretty().contains("R_0402") { assert it.pretty().contains("(property \"Reference\" \"$kept\"") } }
+    }
 }
 
 test "easyedapro rejects non-zip and empty archives cleanly" {
@@ -190,8 +196,27 @@ test "easyedapro rejects non-zip and empty archives cleanly" {
     let bad = (try read_sch_easyeda_pro("bad.epro", std.bytes.of_str("not a zip"), mut heard)).is_err()
     assert bad
     let empty_zip = epro_make_zip([("readme.txt", "hello")])
-    let empty_v3 = read_sch_easyeda_pro_v3("empty.epro2", empty_zip, mut heard)?
-    assert empty_v3.sheets.is_empty()
+    let what = ""
+    heard.zip = Zip.new("empty.epro2")
+    let _ = read_sch_easyeda_pro_v3("empty.epro2", empty_zip, mut heard) catch { Broken { what: w } => { what = w; SchDesign.new() } }
+    assert what == "'empty.epro2' does not appear to be a valid EasyEDA (JLCEDA) Pro v3 project. Cannot find project2.json and .epru documents."
+}
+
+test "EasyEDA Pro symbol field errors keep the platform prefix" {
+    let why = "[json.exception.type_error.302] type must be string, but is null"
+    let r = pro_json("[null]", "")?
+    let msg = (try epro_symbol_text(r, 0, "a.esym")).err() ?? fail broken("expected a type error")
+    let expected = if std.os.macos() { "Error reading 'a.esym': $why" } else { why }
+    assert msg.what == expected
+    assert epro_said("a.esym", why).what == "JSON error reading 'a.esym': $why"
+}
+
+test "a rotated SVG ellipse rounds the same way as the platform's KiCad" {
+    let svg = r#"<svg viewBox="0 0 1692.9 341.5"><ellipse transform="matrix(0.01063674 -0.9999 0.9999 0.01063674 1334.6039 1665.1678)" cx="1508.8" cy="158.1" rx="13.3" ry="13.3"/></svg>"#
+    let fonts = SvgFonts {}
+    let (_, pts) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 0.0, 0.0, 26.416, 5.08, false)?
+    let y = if std.os.macos() { 2371500i64 } else { 2371400i64 }
+    assert pts.any({ p => p.0 == 23335700 && p.1 == y })
 }
 
 test "svg_shapes parses CSS, compound path holes, ellipse transforms, and xMidYMid meet" {
@@ -203,7 +228,7 @@ test "svg_shapes parses CSS, compound path holes, ellipse transforms, and xMidYM
         </g>
     </svg>"#
     let fonts = SvgFonts {}
-    let (shapes, bpts) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 10.0, 20.0, 20.0, 8.0, false)
+    let (shapes, bpts) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 10.0, 20.0, 20.0, 8.0, false)?
     assert shapes.len() == 2
     assert !bpts.is_empty()
     assert shapes[0].is("polyline")
@@ -364,7 +389,7 @@ test "easyedapro keeps symbols of one title apart and turns the net port's words
 
 test "svg_shapes drops a point that is there twice" {
     let fonts = SvgFonts {}
-    let (shapes, _) = svg_to_lib_symbol_shapes(svg_drawing("<svg viewBox=\"0 0 100 100\" width=\"100\" height=\"100\"><path d=\"M10,10 L90,10 L90,10 L90,90 Z\" fill=\"#ff0000\"/></svg>", mut fonts)?, 0.0, 0.0, 10.0, 10.0, false)
+    let (shapes, _) = svg_to_lib_symbol_shapes(svg_drawing("<svg viewBox=\"0 0 100 100\" width=\"100\" height=\"100\"><path d=\"M10,10 L90,10 L90,10 L90,90 Z\" fill=\"#ff0000\"/></svg>", mut fonts)?, 0.0, 0.0, 10.0, 10.0, false)?
     assert shapes.len() == 1
     let ends = (shapes[0].find("pts") ?? .List([])).parts()
     for k in 1..ends.len() { assert ends[k].pretty() != ends[k - 1].pretty() }
@@ -396,4 +421,117 @@ test "easyedapro turns a net's label without a style by its direction, and shows
     seen.sort()
     assert seen == ["N0 0 left", "N180 180 right", "N270 90 left", "N90 270 right"]
     assert shown
+}
+
+test "an empty sheet keeps its page in the third version, and has the smallest in the second" {
+    let font = kicad_plot.Font.new()
+    assert epro_adjust_page([], Map.new(), 200, font)[0].arg(0) == "A4"
+    assert epro_adjust_page([], Map.new(), 0, font)[0].arg(0) == "User"
+}
+
+test "numbers past the end of KiCad's 32 bits become what its processor makes of them" {
+    assert epro_scale(1.0) == 254000 && epro_scale(-0.05) == -25400 && epro_scale(0.04) == 0
+    if !std.os.macos() { assert epro_scale(1.0e20) == -214748364800 && epro_scale(-1.0e300) == -214748364800 }
+    assert epro_scale(std.f64.from_bits(0x7ff8000000000000)) == 0
+    assert epro_down(-214748364800) == EPRO_MOST && epro_up(-214748364800) == -214748364800 && epro_up(5) == -5
+    assert epro_sum(214748364700, 100) == -214748364800 && epro_sum(1000, 200) == 1200
+    assert epro_radius(0) == 100 && epro_radius(-2540000) == 2540000 && epro_radius(-214748364800) == 107374182400
+    assert epro_letters(0) == 1000 && epro_letters(-5) == 1000 && epro_letters(999999999999) == 250000000
+    let v = pro_json(r#"[3000000000,-3000000000,18446744073709551615,99999999999999999999,1e3,-0,2.5,true]"#, "")?
+    assert whole64(cell(v, 0)?) == .Some(3000000000) && whole64(cell(v, 2)?) == .Some(-1) && whole64(cell(v, 3)?).is_none() && whole64(cell(v, 4)?).is_none() && whole64(cell(v, 5)?) == .Some(0)
+    assert row_int(v, 0)? == -1294967296 && row_int(v, 1)? == 1294967296 && row_int(v, 6)? == 2 && row_int(v, 7)? == 1
+    assert worded(cell(v, 2)?) == .Some("-1") && worded(cell(v, 4)?) == .Some("1000")
+}
+
+test "names in a field are filled in, and those that stand for nothing stay marked" {
+    let a: Map<str, str> = Map.new()
+    a.insert("Value", "5µ")
+    a.insert("Way", "={Value}!")
+    assert epro_resolve_vars("={Value}x{No}é", a) == "5µx{No!}é"
+    assert epro_resolve_vars("={Value}x{No", a) == "={Value}x{No"
+    assert epro_resolve_vars("={Way}", a) == "5µ!" && epro_resolve_vars("{Value}", a) == "{Value}"
+}
+
+fn epro_color_words(s: str) -> str { (epro_color_tree(s) ?? .List([])).pretty().trim() }
+
+test "a color is read as KiCad reads it" {
+    assert epro_color_words("#a1b2c3") == "(color 161 178 195 1)" && epro_color_words(" #a1b2c380 ") == "(color 161 178 195 0.5019607843)"
+    assert epro_color_words("red") == "(color 255 0 0 1)" && epro_color_words("rgb(1,2,3)") == "(color 1 2 3 1)"
+    // Of `#12345` KiCad takes nothing, of seven letters the number they begin with.
+    assert epro_color_words("#12345") == "(color 0 0 0 1)" && epro_color_words("#12zzzz") == "(color 0 0 18 1)" && epro_color_words("") == "(color 0 0 0 1)"
+}
+
+fn epro3_lines(kind: str, id: str, rows: [str]) -> str {
+    let out = "{\"type\":\"DOCHEAD\"}||{\"docType\":\"$kind\",\"uuid\":\"$id\"}|\n"
+    for r in rows { out = "$out$r\n" }
+    out
+}
+fn epro3_page_lines(n: str, body: str) -> str { epro3_lines("SCH_PAGE", n, ["{\"type\":\"META\"}||{\"title\":\"$n\",\"schematic\":\"c\"}|", body.clone()]) }
+
+test "a symbol, a page or a device of the third version that KiCad cannot read is left out with a word" {
+    let sym = epro3_lines("SYMBOL", "s", [r#"{"type":"META"}||{"title":"S","docType":2}|"#, r#"{"type":"PART","id":"A"}||{}|"#, r#"{"type":"BEZIER","id":"b"}||{"partId":"A","controls":[0,0,null,5]}|"#])
+    let dev = epro3_lines("DEVICE", "d", [r#"{"type":"META"}||{"title":"D","attributes":{"Symbol":"s"}}|"#])
+    let sch = epro3_lines("SCH", "c", [r#"{"type":"META"}||{"title":"C"}|"#])
+    let text = "$sym$dev$sch${epro3_page_lines("p1", r#"{"type":"RECT","id":"r"}||5|"#)}${epro3_page_lines("p2", r#"{"type":"TEXT","id":"t"}||{"x":1,"y":2,"value":"hi","rotation":-30.5}|"#)}"
+    let heard = EsHeard {}
+    let d = read_sch_easyeda_pro_v3("a.epro2", epro_make_zip([("project2.json", "{}"), ("a.epru", text)]), mut heard)?
+    let why = "was skipped due to parse error: [json.exception.type_error"
+    assert heard.warned == ["EasyEDA Pro v3 symbol 's' $why.302] type must be number, but is null", "EasyEDA Pro v3 schematic page 'p1' $why.306] cannot use value() with number",
+        "EasyEDA Pro v3 device 'D' $why.302] type must be number, but is null"]
+    // The next page is the first then.
+    assert d.sheets.len() == 1 && d.sheets[0].page == "2" && d.parts.is_empty()
+    let turns: Vec<str> = []
+    for t in d.sheets[0].items { if t.is("text") { turns.push(t.value("at", 2)) } }
+    assert turns == ["329.5"]
+}
+
+test "a curve that was just read takes no room, and what it lacks is at the middle" {
+    let stroke = kicad_sexpr.tree("(stroke (width 0.254) (type solid))")?
+    let c = epro_strand([(0, 0), (100000000, 0)], true, stroke)?
+    assert (c.find("pts") ?? .List([])).items().len() == 5 && c.value("bends", 0) == "-1" && epro_unmarked(c).find("bends").is_none()
+    assert (try epro_strand([], false, stroke)).is_err()
+    let m = SchMeasure.new()
+    let alone = kicad_sexpr.Tree.List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("A"), .List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("A_1_0"), c.clone()])])
+    assert !m.body(alone, "", 1, 1, true).set
+    let box = kicad_sexpr.tree("(rectangle (start 2 -2) (end 3 -3) (stroke (width 0)))")?
+    let both = kicad_sexpr.Tree.List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("A"), .List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("A_1_0"), box, c])])
+    let b = m.body(both, "", 1, 1, true)
+    assert b.x0 == -1270 && b.y0 == -1270 && b.x1 == 30000 && b.y1 == 30000
+}
+
+test "a picture isn't moved or mirrored out of KiCad's numbers" {
+    assert room_for(pt(0, 0), 2540, 2540) && !room_for(pt(2147483000, 0), 2540, 2540) && !room_for(pt(0, -2147483000), 2540, 2540)
+    let t = kicad_sexpr.tree("(image (at 214748 0) (room 2540 2540))")?
+    assert epro_shift_tree(t, 300000, 0).value("at", 0) == "214748"
+    assert epro_shift_tree(t, -1000000, 0).value("at", 0) == "214747"
+}
+
+test "a text style without a word for its colour has none" {
+    let styles: Map<str, std.json.Value> = Map.new()
+    for (id, colour) in [("none", ""), ("red", "#ff0000")] { styles.insert(id.clone(), pro_json("[\"FONTSTYLE\",\"$id\",null,\"$colour\",null,10,0,0,0,null,0,0]", "")?) }
+    let heard = EsHeard {}
+    assert epro_font_style(styles, "none", "a", 0, 0, mut heard)?.color.is_none() && epro_font_style(styles, "red", "a", 0, 0, mut heard)?.color.is_some()
+}
+
+test "the middle of an arc at the lowest height of 32 bits is above it" {
+    let pen = kicad_sexpr.tree("(stroke (width 0) (type default))")?
+    let low = epro_arc((-2286000, 1270000), (-1270000, -214748364800), (-254000, 1270000), pen, true)
+    let near = epro_arc((-2286000, 1270000), (-1270000, -2000000000), (-254000, 1270000), pen, true)
+    assert low.value("start", 0) != near.value("start", 0)
+    assert low.value("start", 0) == "-2.286"
+}
+
+test "the height of an object runs down in the third version, also at the ends of 32 bits" {
+    assert epro_low(EproObject { y: 60.0 }) == -152400 && epro_low(EproObject { y: 60.0, down: true }) == 152400
+    assert epro_low(EproObject { y: -3000000000.0, down: true }) == -2147483648
+}
+
+test "a reference without its number" {
+    assert gs_ref_stem("Q12?") == "Q" && gs_ref_stem("12") == "" && gs_ref_stem("={Value}") == "={Value}" && gs_ref_prefix("12") == "12"
+}
+
+test "a text without the name of a font is in KiCad's own" {
+    let heard = EsHeard {}
+    assert epro3_font_style(pro_json(r#"{"fontFamily":""}"#, "")?, "a", mut heard).face == "KiCad Font"
+    assert epro3_font_style(pro_json(r#"{}"#, "")?, "a", mut heard).face.is_empty() && heard.fonts.is_empty()
 }

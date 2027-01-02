@@ -33,7 +33,7 @@ fn PbBuild.letters(b: PbBuild, k: PbLook) -> (i64, i64) fails { Broken } {
     let face = b.p.face_of(k)
     if face.is_empty() { return (nearest(high * 0.46), nearest(high * 0.5)) }
     // Without the font only KiCad can tell.
-    let v = nearest(high * (b.cells.lookup(pb_cell_key(face, k.bold, k.italic)) ?? fail broken("")))
+    let v = nearest(high * (b.cells.lookup(pb_cell_key(face, k.bold, k.italic)) ?? fail unread("a text has a font that cannot be measured")))
     (v, v)
 }
 
@@ -172,7 +172,7 @@ fn PbBuild.look_of(mut b: PbBuild, q: PbPart) -> (Vec<Vec<str>>, str, i64) fails
         for _ in 0..t.gates.len() + 1 { units.push([]) }
         for g in t.gates {
             let own = g.unit == q.unit
-            if !own && g.decal < 0 { fail broken("") }
+            if !own && g.decal < 0 { fail unread("a part has no shape") }
             let rows = b.unit(if own { q.decal } else { g.decal.to_u64() }, g.pins, .None, if own || g.pins.is_empty() { .None } else { .Some(g.pins.len()) })?
             while units.len() <= g.unit.to_u64() { units.push([]) }
             units[g.unit.to_u64()] = move rows
@@ -202,7 +202,7 @@ fn pb_look_text(units: [Vec<str>], head: str, several: bool, reference: str) -> 
     "$out)"
 }
 
-fn pb_tree(s: str) -> kicad_sexpr.Tree fails { Broken } { kicad_sexpr.tree(s) catch { _ => fail broken("") } }
+fn pb_tree(s: str) -> kicad_sexpr.Tree fails { Broken } { kicad_sexpr.tree(s) catch { _ => fail unread("text in it cannot be written to a KiCad file") } }
 
 fn PbBuild.place(mut b: PbBuild, q: PbPart, mut items: Vec<str>) fails { Broken } {
     let (units, reference, unit) = b.look_of(q)?

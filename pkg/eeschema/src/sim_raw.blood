@@ -63,13 +63,17 @@ fn read_plots(data: Vec<u8>) -> Vec<RawPlot> {
     out
 }
 
-/// One vector's values, real or imaginary.
-fn column(data: Vec<u8>, p: RawPlot, i: u64, imaginary: bool) -> Vec<f64> {
+/// One vector's values, real or imaginary. An empty list of indices asks for all points.
+fn column(data: Vec<u8>, p: RawPlot, i: u64, imaginary: bool, keep: Vec<u64> = []) -> Vec<f64> {
     let size: u64 = if p.complex { 16 } else { 8 }
     let from = p.from + i * size + (if imaginary { 8 } else { 0 })
     let step = p.width()
     let out: Vec<f64> = []
-    for k in 0..p.points { out.push(double_at(data, from + k * step)) }
+    if keep.is_empty() {
+        for k in 0..p.points { out.push(double_at(data, from + k * step)) }
+    } else {
+        for k in keep { out.push(double_at(data, from + k * step)) }
+    }
     out
 }
 

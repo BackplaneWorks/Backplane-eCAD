@@ -26,6 +26,13 @@ impl std::error::Error for ParseError {}
 /// Nested deeper than any KiCad file; stops a hostile file from overflowing the stack when the tree is dropped.
 const MAX_DEPTH: usize = 256;
 
+/// Whether a list starts here without its bracket. Some versions of KiCad 9 wrote `(curved_edges no)filter_ratio 0.9)` into
+/// teardrops, and all of them read it. `list` is the name of the list around it.
+pub fn bare_ratio(text: &[u8], i: usize, list: &str) -> bool {
+    const WORD: &[u8] = b"filter_ratio";
+    list == "teardrops" && i > 0 && text[i - 1] == b')' && text[i..].starts_with(WORD) && text.get(i + WORD.len()).is_some_and(u8::is_ascii_whitespace)
+}
+
 pub fn parse(src: &str) -> Result<Sexpr, ParseError> {
     let b = src.as_bytes();
     let fail = |offset, message| Err(ParseError { offset, message });
@@ -83,6 +90,9 @@ pub fn parse(src: &str) -> Result<Sexpr, ParseError> {
             }
             _ => {
                 let start = i;
+                if c == b'f' && open.last().is_some_and(|list| matches!(list.first(), Some(Sexpr::Atom(k)) if bare_ratio(b, i, k))) {
+                    open.push(Vec::new());
+                }
                 while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'(' | b')' | b'"') {
                     i += 1;
                 }
@@ -280,6 +290,8 @@ impl Sexpr {
 const XY_COLUMN_LIMIT: usize = 99;
 /// Past this column a list's further plain tokens go one per line (image data, group members).
 const TOKEN_WRAP_COLUMN: usize = 72;
+/// An attachment's data between its bars, per line.
+const DATA_LINE: usize = 76;
 
 fn prettify(src: &str) -> String {
     fn newline(out: &mut Vec<u8>, depth: usize) {
@@ -290,6 +302,8 @@ fn prettify(src: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(b.len() * 5 / 4);
     let (mut depth, mut column, mut last, mut slashes) = (0usize, 0usize, 0u8, 0usize);
     let (mut quoted, mut in_xy, mut multiline, mut spaced) = (false, false, false, false);
+    // How much of an attachment's data is on this line.
+    let mut barred: Option<usize> = None;
     for i in 0..b.len() {
         let c = b[i];
         if c == b' ' && !quoted {
@@ -308,6 +322,19 @@ fn prettify(src: &str) -> String {
             continue;
         }
         spaced = false;
+        if c == b'|' && !quoted {
+            barred = if barred.is_none() && out.ends_with(b"(data ") { Some(0) } else { None };
+        } else if let Some(n) = &mut barred {
+            if c == b'\n' {
+                (*n, multiline) = (0, true);
+            } else if !c.is_ascii_whitespace() {
+                if *n == DATA_LINE {
+                    newline(&mut out, depth);
+                    (*n, multiline) = (0, true);
+                }
+                *n += 1;
+            }
+        }
         match c {
             b'(' if !quoted => {
                 let xy = b[i + 1..].starts_with(b"xy ");
@@ -361,12 +388,35 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn a_teardrop_ratio_without_its_bracket_is_a_list() {
+        let via = parse("(via (teardrops (curved_edges no)filter_ratio 0.9)\n(enabled yes)) (uuid \"a\"))").unwrap();
+        assert_eq!(via.compact(), "(via (teardrops (curved_edges no) (filter_ratio 0.9) (enabled yes)) (uuid \"a\"))");
+        // Anywhere else it is a word.
+        for other in ["(custom (x) filter_ratio 1)", "(teardrops filter_ratio 1)"] {
+            assert_eq!(parse(other).unwrap().compact(), other);
+        }
+    }
+
+    #[test]
     fn atoms_keep_their_spelling_and_text_unescapes() {
         let src = r#"(a "q\"\\\n" 1.270 (b) %R ${X})"#;
         let t = parse(src).unwrap();
         assert_eq!(t.compact(), src);
         assert_eq!(t.arg(0), "q\"\\\n");
         assert_eq!(quote(&t.arg(0)), t.items()[1]);
+    }
+
+    #[test]
+    fn an_attachment_is_written_in_short_lines() {
+        let data: String = (0..1000u32).map(|i| char::from(b'A' + (i % 26) as u8)).collect();
+        let file = parse(&format!("(embedded_files (file (name \"a|b (data |\") (type other) (data |{data}|) (checksum \"0\")))")).unwrap();
+        let text = file.to_file();
+        assert!(text.lines().all(|l| l.trim_start_matches('\t').len() <= "(data |".len() + 76), "{text}");
+        assert!(text.contains("\n\t\t)\n\t\t(checksum \"0\")"), "{text}");
+        let again = parse(&text).unwrap();
+        assert_eq!(again.at(&["file", "data"]).unwrap().arg(0).split_whitespace().collect::<String>(), format!("|{data}|"));
+        assert_eq!(again.get("file").unwrap().get("name"), file.get("file").unwrap().get("name"));
+        assert_eq!(again.to_file(), text);
     }
 
     #[test]

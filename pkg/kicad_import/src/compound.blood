@@ -77,7 +77,7 @@ pub fn open_compound(move data: Vec<u8>) -> Compound fails { Broken } {
     while true {
         let (id, folder) = todo.pop() catch { _ => break }
         if id == NO_ENTRY { continue }
-        if id >= max_entries { fail Broken { what: "" } }
+        if id >= max_entries { fail unread("its list of parts is damaged") }
         if id >= count { fail Broken { what: "File corrupted" } }
         if seen[id] { continue }
         seen[id] = true
@@ -194,7 +194,12 @@ fn Compound.mini_addr(c: Compound, mini_sector: u64) -> u64 fails { Broken } {
 pub fn Compound.stream_strict(c: Compound, path: str) -> Option<Vec<u8>> fails { Broken } {
     let .Some(place) = c.places.lookup(path) else { return .None }
     let (first, size) = place
-    if size > 128 * 1024 * 1024 { fail Broken { what: "" } }
+    if size > 128 * 1024 * 1024 { fail unread("a part of it is larger than 128 MB") }
+    .Some(c.chain(first, size)?)
+}
+
+/// The `size` bytes that begin in sector `first`.
+fn Compound.chain(c: Compound, first: u64, size: u64) -> Vec<u8> fails { Broken } {
     let out = std.bytes.Bytes.with_capacity(size)
     let rem = size
     let s = first
@@ -217,7 +222,7 @@ pub fn Compound.stream_strict(c: Compound, path: str) -> Option<Vec<u8>> fails {
             s = c.next_mini_sector(s)?
         }
     }
-    .Some(out.into_vec())
+    out.into_vec()
 }
 
 /// Text in two bytes a letter, up to the first zero.

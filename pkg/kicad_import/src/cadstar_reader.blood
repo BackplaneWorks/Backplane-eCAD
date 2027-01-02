@@ -1,12 +1,13 @@
 namespace kicad_import
 
 // Reads CADSTAR's archives: lists in round brackets whose first word is their name.
-// What KiCad would not read fails without words, and is left to KiCad.
+// What KiCad does not read either fails with KiCad's words.
 
 /// `words` are all that stands in a list, the names of the lists in it too.
 pub struct CadNode { name: str, words: Vec<str>, kids: Vec<u64> }
 
-pub struct Cadstar { nodes: Vec<CadNode> }
+/// `texts` are the lists of texts that are read, in the order KiCad reads them.
+pub struct Cadstar { nodes: Vec<CadNode>, texts: Vec<u64> = [], library: bool = false }
 
 /// Whether a file is one of CADSTAR's boards, by its first words.
 pub fn is_cadstar(d: [u8]) -> bool {
@@ -23,13 +24,13 @@ const HIGH_1252: [u64; 32] = [
     0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
 ]
 
-/// Text of Windows' Western letters.
+/// Text of Windows' Western letters, up to one of number 0. KiCad has none at all from one with a letter that Windows does not know.
 fn strict_western(d: [u8]) -> str fails { Broken } {
     let out = std.bytes.Bytes.new()
     for b in d {
-        if b < 0x80 { if b == 0 { fail broken("") }; out.push_byte(b); continue }
+        if b < 0x80 { if b == 0 { break }; out.push_byte(b); continue }
         let code = if b < 0xa0 { HIGH_1252[(b - 0x80).to_u64()] } else { b.to_u64() }
-        if code == 0 { fail broken("") }
+        if code == 0 { return "" }
         if code < 0x800 { out.push_byte((0xc0 | code >> 6).to_u8()) }
         else { out.push_byte((0xe0 | code >> 12).to_u8()); out.push_byte((0x80 | code >> 6 & 63).to_u8()) }
         out.push_byte((0x80 | code & 63).to_u8())
@@ -71,37 +72,37 @@ fn quoted_word(d: [u8], at: u64, line: u64 = 1, line_start: u64 = 0, source: str
         let col = (at - line_start) + out.len() + (if i < d.len() && d[i] == '\n' { 1 } else { 0 }) + 1
         fail broken("Unterminated delimited string in '$source', line $line, offset $col.")
     }
-    fail broken("")
+    fail unread("a text in it does not end")
 }
 
 /// The lists of a file.
-fn read_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
+fn read_lists(d: [u8], source: str = "", root: str = "CADSTARPCB") -> Cadstar fails { Broken } {
     let c = Cadstar { nodes: [] }
     let open: Vec<u64> = []
-    let (at, fresh, done, named, line, line_start) = (0u64, true, false, true, 1u64, 0u64)
+    let (at, fresh, named, line, line_start) = (0u64, true, true, 1u64, 0u64)
     while at < d.len() {
         let b = d[at]
         if b == '\n' { fresh = true; at += 1; line += 1; line_start = at; continue }
         if b == ' ' || b == '\r' || b == '\t' || b == 0 { at += 1; continue }
         if fresh && b == '#' { while at < d.len() && d[at] != '\n' { at += 1 }; continue }
         fresh = false
-        if b == '(' {
-            // Another list at the end, or a list without a name.
-            if done || !named { fail broken("") }
+        if b == '(' && named {
             named = false
             at += 1
             continue
         }
-        if b == ')' {
-            if !named { fail broken("") }
+        if b == ')' && named {
             if open.is_empty() { fail broken("The selected file is not valid or might be corrupt!") }
             open.truncate(open.len() - 1)
-            if open.is_empty() { done = true }
             at += 1
             continue
         }
         let word = ""
-        if b == '"' {
+        if b == '(' || b == ')' {
+            // KiCad takes whatever comes next for the name of a list.
+            word = if b == '(' { "(" } else { ")" }
+            at += 1
+        } else if b == '"' {
             let (w, next) = quoted_word(d, at, line, line_start, source)?
             word = w; at = next
         } else {
@@ -109,7 +110,6 @@ fn read_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
             while at < d.len() && d[at] != ' ' && d[at] != '\n' && d[at] != '\r' && d[at] != '\t' && d[at] != 0 && d[at] != '(' && d[at] != ')' { at += 1 }
             word = strict_western(d[from..at])?
         }
-        if done { fail broken("The selected file is not valid or might be corrupt!") }
         if !named {
             let k = c.nodes.len()
             if !open.is_empty() {
@@ -117,48 +117,52 @@ fn read_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
                 c.nodes[up].words.push(word.clone())
                 c.nodes[up].kids.push(k)
             }
+            if k == 0 && word != root { fail broken("The selected file is not valid or might be corrupt!") }
             c.nodes.push(CadNode { name: word, words: [], kids: [] })
             open.push(k)
             named = true
-            if open.len() > 200 { fail broken("") }
             continue
         }
         if open.is_empty() { fail broken("The selected file is not valid or might be corrupt!") }
         c.nodes[open[open.len() - 1]].words.push(word)
     }
-    if !named { fail broken("") }
-    if !done || c.nodes.is_empty() || c.nodes[0].name != "CADSTARPCB" { fail broken("The selected file is not valid or might be corrupt!") }
+    // What follows the first list is read and forgotten.
+    if !named || !open.is_empty() || c.nodes.is_empty() { fail broken("The selected file is not valid or might be corrupt!") }
     c
 }
 
-/// A whole number, as strict as KiCad is.
+/// A whole number, as strict as KiCad is: spaces may stand before it, and it has to fit 64 bits.
 fn cad_long(s: str) -> Option<i64> {
     let (at, less) = (0u64, false)
-    if s.len() > 0 && (s.byte(0) == '-' || s.byte(0) == '+') { less = s.byte(0) == '-'; at = 1 }
-    if at == s.len() || s.len() > 12 { return .None }
+    while at < s.len() && (s.byte(at) == ' ' || s.byte(at) >= 9 && s.byte(at) <= 13) { at += 1 }
+    if at < s.len() && (s.byte(at) == '-' || s.byte(at) == '+') { less = s.byte(at) == '-'; at += 1 }
+    if at == s.len() { return .None }
+    // Counted downwards, as there is one number more below nothing than above it.
     let v: i64 = 0
     while at < s.len() {
         let b = s.byte(at)
         if b < '0' || b > '9' { return .None }
-        v = v * 10 + (b - '0').to_i64()
+        let digit = (b - '0').to_i64()
+        if v < (-9223372036854775807 + digit - 1) / 10 { return .None }
+        v = v * 10 - digit
         at += 1
     }
-    .Some(if less { -v } else { v })
+    if less { .Some(v) } else if v == -9223372036854775807 - 1 { .None } else { .Some(-v) }
 }
 
 /// What the words of each list are: `s` a text and `l` a number that must be there, `-` one that is not read,
-/// `n` a number or NONE, `*` numbers all of them.
-const CAD_WORDS: [(str, str); 188] = [
-    ("FORMAT", "sll"), ("JOBFILE", "s"), ("JOBTITLE", "s"), ("GENERATOR", "s"), ("TIMESTAMP", "llllll"),
-    ("VMASTER", "sss"), ("VARIANT", "ssss"), ("LINECODE", "ssl"), ("STYLE", "s"), ("HATCH", "l-l"), ("HATCHCODE", "ss"), ("FONT", "sll"), ("TEXTCODE", "sslll"),
-    ("ROUTEREASSIGN", "s"), ("NECKWIDTH", "l"), ("SROUTEWIDTH", "l"), ("MINWIDTH", "l"), ("MAXWIDTH", "l"), ("ROUTECODE", "ss"), ("E", "ll"), ("PT", "ll"), ("HATCHED", "s"),
+/// `n` a number or NONE, `*` numbers all of them. `t`, `w` and `e` are numbers that KiCad has other words for.
+const CAD_WORDS: [(str, str); 185] = [
+    ("FORMAT", "sll"), ("JOBFILE", "s"), ("JOBTITLE", "s"), ("GENERATOR", "s"), ("TIMESTAMP", "tttttt"),
+    ("VMASTER", "sss"), ("VARIANT", "ssss"), ("LINECODE", "ssw"), ("STYLE", "s"), ("HATCH", "l-l"), ("HATCHCODE", "ss"), ("FONT", "sll"), ("TEXTCODE", "sslll"),
+    ("ROUTEREASSIGN", "s"), ("NECKWIDTH", "l"), ("SROUTEWIDTH", "l"), ("MINWIDTH", "l"), ("MAXWIDTH", "l"), ("ROUTECODE", "ss"), ("E", "ee"), ("PT", "ll"), ("HATCHED", "s"),
     ("UNITS", "s"), ("ANGUNITS", "s"), ("STEPGRID", "sll"), ("FRACTIONALGRID", "sll"), ("UNITSPRECISION", "l"), ("INTERLINEGAP", "l"), ("BARLINEGAP", "l"), ("ANGULARPRECISION", "l"), ("PINNOOFFSET", "l"), ("PINNOANGLE", "l"),
     ("ALIGN", "s"), ("JUSTIFICATION", "s"), ("READABILITY", "s"), ("ATTRLOC", "ss"), ("ORIENT", "l"), ("COLUMNORDER", "ll"), ("COLUMNWIDTH", "ll"), ("ATTRNAME", "ss"), ("ATTROWNER", "s"), ("ATTRUSAGE", "s"),
     ("ATTR", "ss"), ("TEXTLOC", "ss"), ("ATTRREF", "s"), ("NETCLASS", "ss"), ("SPCCLASSNAME", "ss"), ("SWAPRULE", "s"), ("REUSEBLOCK", "sss"), ("REUSEBLOCKREF", "ss"), ("GROUP", "ss"), ("GROUPREF", "s"),
     ("FIGURE", "sss"), ("TEXT", "ssss"), ("SYMDEF", "sss"), ("VERSION", "l"), ("GATEDEFINITION", "sssl"), ("PINTYPE", "s"), ("PARTDEFINITIONPIN", "l"), ("PINNAME", "s"), ("PINLABEL", "s"), ("PINSIGNAL", "s"), ("PINTERM", "sl"),
     ("PINLOAD", "l"), ("PINPOSITION", "l"), ("PINIDENTIFIER", "s"), ("PARTPIN", "l"), ("PINEQUIVALENCE", "*"), ("SWAPGATE", "*"), ("SWAPGROUP", "s"), ("PARTDEFINITION", "s"), ("MAXPIN", "l"), ("PART", "ss"),
     ("JPT", "ss"), ("CONN", "sss"), ("NET", "s"), ("NETCODE", "s"), ("SIGNAME", "s"), ("SIGNUM", "l"), ("NETCLASSREF", "s"), ("SPACINGCLASS", "s"), ("DOCSYMBOL", "sss"), ("SCALE", "ll"),
-    ("DFLTSETTINGS", "s"), ("ATTRCOL", "ss"), ("PARTNAMECOL", "s"), ("SWAPPAIR", "ss"), ("RULESET", "ss"), ("ROUCODEREF", "s"), ("VIACODEREF", "s"), ("MATERIAL", "sss"), ("LAYER", "ss"), ("LAYERHEIGHT", "l"), ("MAKE", "sl"),
+    ("SWAPPAIR", "ss"), ("RULESET", "ss"), ("ROUCODEREF", "s"), ("VIACODEREF", "s"), ("MATERIAL", "sss"), ("LAYER", "ss"), ("LAYERHEIGHT", "l"), ("MAKE", "sl"),
     ("EMBEDS", "s"), ("BIAS", "s"), ("POWER", "l"), ("ELEC", "l"), ("NONELEC", "l"), ("DESCRIPTION", "s"), ("LASUBTYP", "s"), ("COPREASSIGN", "sl"), ("COPPERCODE", "ssl"), ("SPACEREASSIGN", "sl"), ("SPACINGCODE", "sl"),
     ("ANNULUS", "ll"), ("BULLET", "lll"), ("FINGER", "lll"), ("RECTANGLE", "lll"), ("ROUNDED", "llll"), ("DIAMOND", "l"), ("OCTAGON", "l"), ("SQUARE", "l"), ("ROUND", "l"), ("PADREASSIGN", "s"), ("VIAREASSIGN", "s"),
     ("PADCODE", "ss"), ("VIACODE", "ss"), ("CLEARANCE", "l"), ("RELIEFWIDTH", "l"), ("DRILL", "l"), ("OVERSIZE", "l"), ("DRILLLENGTH", "l"), ("DRILLORIENTATION", "l"), ("DRILLXOFFSET", "l"), ("DRILLYOFFSET", "l"),
@@ -170,108 +174,272 @@ const CAD_WORDS: [(str, str); 188] = [
     ("POURING", "sslllllnn"), ("HATCHCODEREF", "s"), ("TEMPLATE", "sssss"), ("TERM", "l"), ("NETREF", "s"), ("COPPER", "sss"), ("POURED", "s"), ("DRILLTABLE", "ss"), ("NETSYNCH", "s"),
 ]
 
-/// The lists that must be in others, and how many times.
-const CAD_KIDS: [(str, str, u64); 30] = [
-    ("LINECODE", "STYLE", 1), ("HATCH", "ORIENT", 1), ("ACWARC", "PT", 2), ("CWARC", "PT", 2), ("ACWSEMI", "PT", 1), ("CWSEMI", "PT", 1), ("DESIGNAREA", "PT", 2), ("DESIGNORIGIN", "PT", 1), ("DESIGNREF", "PT", 1), ("DESIGNLIMIT", "PT", 1),
-    ("ATTRLOC", "PT", 1), ("TEXTLOC", "PT", 1), ("TEXT", "PT", 1), ("DOCSYMBOL", "PT", 1), ("COMP", "PT", 1), ("PAD", "PT", 1), ("VIA", "PT", 1), ("JPT", "PT", 1), ("RELPERMIT", "E", 1), ("LOSSTANGENT", "E", 1), ("RESISTIVITY", "E", 1),
-    ("DIMARROW", "ARROWSTYLE", 1), ("DIMARROW", "ARROWANGLEA", 1), ("DIMARROW", "ARROWANGLEB", 1), ("EXTLINE", "PT", 2), ("LINEARLINE", "PT", 2), ("LEADERLINE", "PT", 2), ("ANGULARLINE", "PT", 3), ("RESOLUTION", "METRIC", 1), ("ROUTE", "PT", 1),
+/// The lists that KiCad reads in others. Others are passed over, and so is all that is in them.
+const CAD_TREE: [(str, str); 85] = [
+    ("CADSTARPCB", "HEADER ASSIGNMENTS LIBRARY PARTS LAYOUT"), ("HEADER", "FORMAT JOBFILE JOBTITLE GENERATOR RESOLUTION TIMESTAMP"), ("RESOLUTION", "METRIC"),
+    ("ASSIGNMENTS", "LAYERDEFS CODEDEFS TECHNOLOGY GRIDS"), ("LAYERDEFS", "MATERIAL LAYER SWAPPAIR"), ("MATERIAL", "RELPERMIT LOSSTANGENT RESISTIVITY"), ("RELPERMIT", "E"), ("LOSSTANGENT", "E"), ("RESISTIVITY", "E"),
+    ("LAYER", "POWER ELEC NONELEC CONSTRUCTION DESCRIPTION LASUBTYP"), ("POWER", "MAKE LAYERHEIGHT BIAS"), ("ELEC", "MAKE LAYERHEIGHT BIAS"), ("NONELEC", "MAKE LAYERHEIGHT BIAS"), ("CONSTRUCTION", "MAKE LAYERHEIGHT BIAS"), ("MAKE", "EMBEDS"), ("LAYERHEIGHT", "EMBEDS"),
+    ("CODEDEFS", "LINECODE HATCHCODE TEXTCODE ROUTECODE ATTRNAME NETCLASS SPCCLASSNAME COPPERCODE SPACINGCODE RULESET PADCODE VIACODE LAYERPAIR SPCCLASSSPACE"),
+    ("LINECODE", "STYLE"), ("HATCHCODE", "HATCH"), ("HATCH", "ORIENT"), ("TEXTCODE", "FONT"), ("ROUTECODE", "NECKWIDTH SROUTEWIDTH MINWIDTH MAXWIDTH ROUTEREASSIGN"), ("ROUTEREASSIGN", "NECKWIDTH SROUTEWIDTH MINWIDTH MAXWIDTH"),
+    ("ATTRNAME", "ATTROWNER ATTRUSAGE COLUMNORDER COLUMNWIDTH"), ("NETCLASS", "ATTR"), ("ATTR", "ATTRLOC"), ("ATTRLOC", "PT ORIENT ALIGN JUSTIFICATION"), ("COPPERCODE", "COPREASSIGN"), ("SPACINGCODE", "SPACEREASSIGN"), ("RULESET", "ROUCODEREF VIACODEREF SPACINGCODE"),
+    ("PADCODE", "ANNULUS BULLET ROUND DIAMOND FINGER OCTAGON RECTANGLE ROUNDED SQUARE CLEARANCE RELIEFWIDTH DRILL DRILLLENGTH DRILLORIENTATION DRILLXOFFSET DRILLYOFFSET PADREASSIGN"),
+    ("VIACODE", "ANNULUS BULLET ROUND DIAMOND FINGER OCTAGON RECTANGLE ROUNDED SQUARE CLEARANCE RELIEFWIDTH DRILL VIAREASSIGN"), ("DRILL", "OVERSIZE"),
+    ("PADREASSIGN", "ANNULUS BULLET ROUND DIAMOND FINGER OCTAGON RECTANGLE ROUNDED SQUARE"), ("VIAREASSIGN", "ANNULUS BULLET ROUND DIAMOND FINGER OCTAGON RECTANGLE ROUNDED SQUARE"), ("LAYERPAIR", "VIACODEREF"),
+    ("TECHNOLOGY", "UNITS UNITSPRECISION INTERLINEGAP BARLINEGAP ANGULARPRECISION DESIGNORIGIN DESIGNAREA DESIGNREF DESIGNLIMIT PINNOOFFSET PINNOANGLE MINROUTEWIDTH MINNECKED MINUNNECKED MINMITER MAXMITER MAXPHYSLAYER TRACKGRID VIAGRID"), ("DESIGNAREA", "PT"),
+    ("GRIDS", "WORKINGGRID SCREENGRID STEPGRID FRACTIONALGRID"), ("WORKINGGRID", "STEPGRID FRACTIONALGRID"), ("SCREENGRID", "STEPGRID FRACTIONALGRID"),
+    ("LIBRARY", "SYMDEF"), ("SYMDEF", "PT VERSION FIGURE TEXT TEXTLOC ATTR SYMHEIGHT COMPCOPPER COMPAREA PAD DIMENSIONS"), ("FIGURE", "OPENSHAPE OUTLINE SOLID HATCHED SWAPRULE GROUPREF REUSEBLOCKREF ATTR"),
+    ("COMPCOPPER", "OPENSHAPE OUTLINE SOLID HATCHED SWAPRULE ASSOCPIN"), ("COMPAREA", "OPENSHAPE OUTLINE SOLID HATCHED SWAPRULE"), ("PAD", "ORIENT PADIDENTIFIER PT"),
+    ("TEXT", "PT ORIENT SWAPRULE ALIGN JUSTIFICATION GROUPREF REUSEBLOCKREF"), ("TEXTLOC", "PT ORIENT ALIGN JUSTIFICATION ATTRREF"), ("DIMENSIONS", "LINEARDIM LEADERDIM ANGLEDIM"),
+    ("LINEARDIM", "DIMREF UNITS ANGUNITS DIMARROW DIMTEXT EXTLINE LINEARLINE LEADERLINE ANGULARLINE TEXT GROUPREF REUSEBLOCKREF"), ("LEADERDIM", "DIMREF UNITS ANGUNITS DIMARROW DIMTEXT EXTLINE LINEARLINE LEADERLINE ANGULARLINE TEXT GROUPREF REUSEBLOCKREF"),
+    ("ANGLEDIM", "DIMREF UNITS ANGUNITS DIMARROW DIMTEXT EXTLINE LINEARLINE LEADERLINE ANGULARLINE TEXT GROUPREF REUSEBLOCKREF"), ("DIMARROW", "ARROWSTYLE ARROWANGLEA ARROWANGLEB"), ("DIMTEXT", "TXTSTYLE"), ("EXTLINE", "PT"),
+    ("LINEARLINE", "DIMLINETYPE PT"), ("ANGULARLINE", "DIMLINETYPE PT"), ("LEADERLINE", "DIMLINETYPE PT LEADERANG"),
+    ("PARTS", "PART"), ("PART", "VERSION PARTDEFINITION PARTPIN ATTR"), ("PARTDEFINITION", "MAXPIN GATEDEFINITION PARTDEFINITIONPIN ATTR PINEQUIVALENCE SWAPGROUP"), ("SWAPGROUP", "SWAPGATE"),
+    ("PARTDEFINITIONPIN", "PINNAME PINLABEL PINSIGNAL PINTERM PINTYPE PINLOAD PINPOSITION PINIDENTIFIER"), ("PARTPIN", "PINNAME PINTYPE PINIDENTIFIER"),
+    ("LAYOUT", "NETSYNCH GROUP REUSEBLOCK BOARD FIGURE AREA COMP TRUNK NET TEMPLATE COPPER TEXT DOCSYMBOL DIMENSIONS DRILLTABLE VHIERARCHY"), ("VHIERARCHY", "VMASTER VARIANT"), ("GROUP", "GROUPREF REUSEBLOCKREF"), ("REUSEBLOCK", "ORIENT"),
+    ("BOARD", "OPENSHAPE OUTLINE SOLID HATCHED ATTR GROUPREF REUSEBLOCKREF"), ("AREA", "OPENSHAPE OUTLINE SOLID HATCHED AREAHEIGHT GROUPREF REUSEBLOCKREF ATTR"),
+    ("COMP", "PT GROUPREF REUSEBLOCKREF READABILITY ORIENT VCOMPMASTER TEXTLOC ATTR PINATTR COMPPINLABEL PADEXCEPTION"), ("PINATTR", "ATTR TESTLAND"), ("PADEXCEPTION", "PADCODEREF SIDE ORIENT"),
+    ("NET", "JPT NETCODE SIGNAME SIGNUM NETCLASSREF SPACINGCLASS ATTR PIN VIA COPTERM CONN"), ("JPT", "PT GROUPREF REUSEBLOCKREF TRUNKREF"), ("VIA", "PT GROUPREF REUSEBLOCKREF TRUNKREF TESTLAND"), ("CONN", "GROUPREF REUSEBLOCKREF ATTR ROUTE UNROUTE TRUNKREF"),
+    ("TEMPLATE", "OPENSHAPE OUTLINE SOLID HATCHED POURING GROUPREF REUSEBLOCKREF ATTR"), ("POURING", "HATCHCODEREF"), ("COPPER", "OPENSHAPE OUTLINE SOLID HATCHED NETREF GROUPREF REUSEBLOCKREF POURED ATTR"), ("NETREF", "TERM"), ("TERM", "PT"),
+    ("DRILLTABLE", "PT ORIENT READABILITY GROUPREF REUSEBLOCKREF"), ("DOCSYMBOL", "PT GROUPREF REUSEBLOCKREF READABILITY ORIENT ATTR SCALE"),
 ]
 
-/// The largest number that is still a place on a board.
-const CAD_MOST: i64 = 210000000
+/// What only schematics have, or have otherwise.
+const CAD_SCH_WORDS: [(str, str); 33] = [
+    ("TERMINALCODE", "ss"), ("TERMINAL", "ls"), ("PINLABELLOC", "ls"), ("PINNUMNAMELOC", "ls"), ("SHEET", "ss"), ("COMP", "s"), ("PARTREF", "s"), ("TERMATTR", "l"), ("SYMPINNAME", "ls"), ("SYMPINLABEL", "ls"), ("PINNUM", "ll"),
+    ("GLOBALSIGNAL", "s"), ("SIGNALREFERENCELINK", "s-s"), ("SYMBOL", "sss"), ("VSYMMASTER", "ss"), ("GATE", "s"), ("SIGLOC", "s"), ("BUS", "sss"), ("BUSNAME", "s"), ("BLOCK", "s-s"), ("PARENT", "s"), ("CHILD", "s"), ("BLOCKNAME", "s"),
+    ("TERM", "ssl"), ("BUSTERM", "ss"), ("BLOCKTERM", "ssl"), ("CONN", "ssss"), ("CONLINECODE", "s"), ("JPT", "sss"), ("DANGLER", "sss"), ("ATTRCOL", "ss"), ("SYMDEF", "sss"), ("NET", "s"),
+]
 
-/// Whether KiCad would read all lists of a file.
-fn Cadstar.check(c: Cadstar) fails { Broken } {
-    let forms: Map<str, str> = Map.new()
-    for f in CAD_WORDS { forms.insert(f.0.clone(), f.1.clone()) }
-    let musts: Map<str, Vec<(str, u64)>> = Map.new()
-    for f in CAD_KIDS {
-        let all = (musts.lookup(f.0) ?? []).clone()
-        all.push((f.1.clone(), f.2))
-        musts.insert(f.0.clone(), all)
+const CAD_SCH_TREE: [(str, str); 34] = [
+    ("CADSTARSCM", "HEADER ASSIGNMENTS LIBRARY PARTS SHEETS SCHEMATIC DISPLAY"), ("ASSIGNMENTS", "CODEDEFS SETTINGS GRIDS"), ("CODEDEFS", "LINECODE HATCHCODE TEXTCODE ROUTECODE ATTRNAME NETCLASS SPCCLASSNAME TERMINALCODE"),
+    ("SETTINGS", "UNITS UNITSPRECISION INTERLINEGAP BARLINEGAP ANGULARPRECISION DESIGNORIGIN DESIGNAREA DESIGNREF DESIGNLIMIT PINNOOFFSET PINNOANGLE"),
+    ("TERMINALCODE", "ANNULUS BOX BULLET ROUND CROSS DIAMOND FINGER OCTAGON PLUS POINTER RECTANGLE ROUNDED SQUARE STAR TRIANGLE"),
+    ("SYMDEF", "PT VERSION FIGURE TEXT TEXTLOC ATTR TERMINAL PINLABELLOC PINNUMNAMELOC"), ("TERMINAL", "ORIENT PT"), ("PINLABELLOC", "PT ORIENT ALIGN JUSTIFICATION"), ("PINNUMNAMELOC", "PT ORIENT ALIGN JUSTIFICATION"),
+    ("SHEETS", "SHEET"), ("SCHEMATIC", "GROUP REUSEBLOCK FIGURE SYMBOL BUS BLOCK NET TEXT DOCSYMBOL VHIERARCHY"), ("COMP", "ATTRLOC"), ("PARTREF", "ATTRLOC"), ("TERMATTR", "ATTR"), ("SYMPINNAME", "ATTRLOC"), ("SYMPINLABEL", "ATTRLOC"), ("PINNUM", "ATTRLOC"),
+    ("SYMBOLVARIANT", "GLOBALSIGNAL"), ("SIGNALREFERENCELINK", "PT ORIENT ALIGN JUSTIFICATION"), ("SYMBOL", "PT COMP PARTREF VSYMMASTER GROUPREF REUSEBLOCKREF SIGNALREFERENCELINK ORIENT SCALE READABILITY GATE SYMBOLVARIANT TERMATTR SYMPINLABEL SYMPINNAME PINNUM ATTR"),
+    ("SIGLOC", "PT ORIENT ALIGN JUSTIFICATION"), ("BUS", "OPENSHAPE OUTLINE SOLID HATCHED BUSNAME"), ("BUSNAME", "SIGLOC"), ("BLOCK", "PARENT CHILD BLOCKNAME TERMINAL FIGURE"), ("BLOCKNAME", "ATTRLOC"),
+    ("TERM", "SIGLOC"), ("BUSTERM", "SIGLOC PT"), ("BLOCKTERM", "SIGLOC"), ("CONN", "GROUPREF REUSEBLOCKREF ATTR PATH CONLINECODE"), ("NET", "JPT NETCODE SIGNAME SIGNUM NETCLASSREF SPACINGCLASS ATTR TERM BUSTERM BLOCKTERM DANGLER CONN"),
+    ("JPT", "PT GROUPREF REUSEBLOCKREF SIGLOC"), ("DANGLER", "SIGLOC PT"), ("DISPLAY", "ATTRCOLORS"), ("ATTRCOLORS", "ATTRCOL"),
+]
+
+/// What a schematic keeps the first of only, by its first word.
+const CAD_SCH_NAMED: [str; 26] = ["LINECODE", "HATCHCODE", "TEXTCODE", "ROUTECODE", "ATTRNAME", "SYMDEF", "PART", "FIGURE", "TEXT", "ATTR", "TERMINAL", "PINLABELLOC", "PINNUMNAMELOC", "SYMBOL", "BUS", "BLOCK", "NET", "JPT", "TERM", "BUSTERM", "BLOCKTERM", "DANGLER", "DOCSYMBOL", "ATTRCOL", "PINNUM", "SYMPINNAME"]
+
+/// The lists of which KiCad looks at the first one in them only.
+const CAD_FIRST: [str; 15] = ["RESOLUTION", "RELPERMIT", "LOSSTANGENT", "RESISTIVITY", "MAKE", "LAYERHEIGHT", "LINECODE", "HATCH", "TEXTCODE", "PADREASSIGN", "VIAREASSIGN", "LAYERPAIR", "WORKINGGRID", "SCREENGRID", "DIMTEXT"]
+
+/// What KiCad takes the first of only, by where it is: those of one kind have one number.
+const CAD_ONCE: [(str, str); 12] = [
+    ("FIGURE BOARD AREA COMPAREA COMPCOPPER TEMPLATE COPPER", "OPENSHAPE|OUTLINE|SOLID|HATCHED"), ("COMP DOCSYMBOL TERM DRILLTABLE", "PT"), ("TEMPLATE", "POURING"), ("COPPER", "NETREF"), ("LAYOUT", "NETSYNCH"), ("LAYOUT", "DIMENSIONS"),
+    ("LINEARDIM LEADERDIM ANGLEDIM", "DIMREF"), ("LINEARDIM LEADERDIM ANGLEDIM", "UNITS|ANGUNITS"), ("LINEARDIM LEADERDIM ANGLEDIM", "DIMARROW"), ("LINEARDIM LEADERDIM ANGLEDIM", "DIMTEXT|EXTLINE|TEXT"), ("LINEARDIM LEADERDIM ANGLEDIM", "LINEARLINE|LEADERLINE|ANGULARLINE"), ("TEXTLOC", "ATTRREF"),
+]
+
+/// How KiCad reads a file, by the names of its lists.
+struct CadGrammar { forms: Map<str, str>, kids: Map<str, Set<str>>, once: Map<(str, str), u64>, first: Set<str>, schematic: bool = false }
+
+fn cad_grammar(schematic: bool = false) -> CadGrammar {
+    let g = CadGrammar { forms: Map.new(), kids: Map.new(), once: Map.new(), first: Set.new() }
+    for f in CAD_WORDS { g.forms.insert(f.0.clone(), f.1.clone()) }
+    for f in CAD_TREE {
+        let all: Set<str> = Set.new()
+        for w in f.1.split(" ") { all.insert(w.clone()) }
+        g.kids.insert(f.0.clone(), all)
     }
-    let up: Map<u64, u64> = Map.new()
-    for k in 0..c.nodes.len() { for i in c.nodes[k].kids { up.insert(i, k) } }
-    // A number too large for a board matters only where nothing else is wrong with the file.
-    let far = false
-    let todo: Vec<u64> = [0]
-    while !todo.is_empty() {
-        let k = todo[todo.len() - 1]
-        todo.truncate(todo.len() - 1)
-        let name = c.nodes[k].name.clone()
-        if name == "DEFAULTS" || name == "DISPLAY" { continue }
-        if forms.lookup(name) is .Some(form) {
-            if c.check_words(k, form) catch { Broken { what } => fail broken(if what.is_empty() { what } else { "$what${c.whilst(k, up)}" }) } { far = true }
+    for f in CAD_FIRST { g.first.insert(f.clone()) }
+    let n = 0u64
+    for f in CAD_ONCE { for where in f.0.split(" ") { for w in f.1.split("|") {
+        // A dimension has one of each of these.
+        if f.1.starts_with("DIMTEXT") { n += 1 }
+        g.once.insert((where.clone(), w.clone()), n)
+    } }; n += 1 }
+    if schematic {
+        g.schematic = true
+        for f in CAD_SCH_WORDS { g.forms.insert(f.0.clone(), f.1.clone()) }
+        for f in CAD_SCH_TREE {
+            let all: Set<str> = Set.new()
+            for w in f.1.split(" ") { all.insert(w.clone()) }
+            g.kids.insert(f.0.clone(), all)
         }
-        if name == "ACWARC" || name == "CWARC" || name == "ACWSEMI" || name == "CWSEMI" {
-            let (points, most) = (c.all(k, "PT"), if name.ends_with("ARC") { 2u64 } else { 1 })
-            for p in points { c.check_words(p, "ll") catch { Broken { what } => fail broken(if what.is_empty() { what } else { "$what${c.whilst(p, up)}" }) } }
-            if points.len() != most { fail broken("Unexpected number of points in '$name'. Found ${points.len()} but expected $most.${c.whilst(k, up)}") }
-        }
-        if musts.lookup(name) is .Some(kids) {
-            for m in kids {
-                if c.all(k, m.0).len() < m.1 {
-                    if name == "TEXT" {
-                        if c.nodes[k].kids.is_empty() { fail broken("Missing node 'PT' in 'TEXT'") }
-                        fail broken("")
-                    }
-                    if name == "HATCH" || name == "ATTRLOC" || name == "TEXTLOC" {
-                        fail broken("Missing node '${m.0}' in '$name'")
-                    }
-                    if name == "DIMARROW" || name == "EXTLINE" || name == "LINEARLINE" || name == "LEADERLINE" || name == "ANGULARLINE" || name == "ROUTE" {
-                        fail broken("Missing Parameter '${m.0}' in '$name'")
-                    }
-                    fail broken("")
-                }
-            }
-        }
-        if name == "MATERIAL" || name == "LAYERDEFS" || name == "ASSIGNMENTS" { if c.nodes[k].kids.is_empty() { fail broken("") } }
-        if name == "FIGURE" || name == "BOARD" || name == "AREA" || name == "COMPAREA" || name == "COMPCOPPER" || name == "TEMPLATE" || name == "COPPER" {
-            if c.shape_in(k).is_none() {
-                if !c.nodes[k].kids.is_empty() || name == "TEMPLATE" || name == "COPPER" { fail broken("") }
-                let where = if name == "FIGURE" { "Figure ${c.s(k, 0)}" } else if name == "COMPCOPPER" { name.clone() } else { "$name ${c.s(k, 0)}" }
-                fail broken("Missing node 'Shape' in '$where'")
-            }
-        }
-        // KiCad takes -1 for a number that is not there, and a symbol must have a place.
-        if name == "SYMDEF" && !c.has(k, "STUB") {
-            let home = if c.last(k, "PT") is .Some(p) { c.place(p) } else { pt(-1, -1) }
-            if home.x == -1 || home.y == -1 { fail broken("Missing Parameter 'PT' in 'SYMDEF'") }
-        }
-        let nk = c.nodes[k].kids.len()
-        for r in 0..nk { todo.push(c.nodes[k].kids[nk - 1 - r]) }
+        for w in ["BUSNAME", "BLOCKNAME"] { g.first.insert(w.clone()) }
+        for w in ["SYMBOL", "DANGLER"] { g.once.insert((w.clone(), "PT"), n) }
     }
-    if far { fail broken("") }
+    g
 }
 
-/// Where in an outline KiCad was when it met what it could not read.
-fn Cadstar.whilst(c: Cadstar, k: u64, up: Map<u64, u64>) -> str {
-    let out = ""
-    let at = k
-    while c.nodes[at].name == "CUTOUT" || is_corner(c.nodes[at].name) {
-        let over = up.lookup(at) ?? break
-        let name = c.nodes[over].name.clone()
-        if !["OPENSHAPE", "OUTLINE", "SOLID", "HATCHED", "CUTOUT", "ACWARC", "CWARC", "ACWSEMI", "CWSEMI"].any({ e => e == name }) { break }
-        out.push(" (whilst parsing '${c.nodes[at].name}' in '$name')")
-        at = over
+fn is_shape(name: str) -> bool { name == "OPENSHAPE" || name == "OUTLINE" || name == "SOLID" || name == "HATCHED" }
+
+/// Reads a list as KiCad does, and leaves out of it what KiCad passes over though it has a name that is read.
+fn Cadstar.take(mut c: Cadstar, g: CadGrammar, k: u64) fails { Broken } {
+    let name = c.nodes[k].name.clone()
+    if name == "DESIGNORIGIN" || name == "DESIGNREF" || name == "DESIGNLIMIT" {
+        // Whatever is in it is taken for a point.
+        if c.nodes[k].kids.is_empty() { fail broken("Missing node 'PT' in '$name'") }
+        c.check_words(c.nodes[k].kids[0], "ll")?
+        return
     }
-    out
+    if name == "ROUTE" { c.take_route(k)?; return }
+    if is_shape(name) || name == "CUTOUT" || name == "PATH" { c.take_outline(k)?; return }
+    if is_corner(name) { c.take_corner(k)?; return }
+    if name == "METRIC" {
+        c.check_words(k, "s")?
+        if c.s(k, 0) == "HUNDREDTH" { c.check_words(k, "ss")? }
+        return
+    }
+    let first = if c.nodes[k].kids.is_empty() { "" } else { c.nodes[c.nodes[k].kids[0]].name.clone() }
+    if g.schematic && (g.kids.lookup("TERMINALCODE") ?? Set.new()).contains(name) {
+        c.check_word(k, 0)?
+        match name {
+            "ROUND" | "DIAMOND" | "OCTAGON" | "SQUARE" => {},
+            "ANNULUS" | "BOX" | "CROSS" | "PLUS" | "STAR" => c.check_word(k, 1)?,
+            _ => {
+                if name == "ROUNDED" { c.check_word(k, 3)? }
+                if c.nodes[k].words.len() > 2 { c.check_word(k, 2)? }
+                c.check_word(k, 1)?
+            }
+        }
+        if first == "ORIENT" { c.check_words(c.nodes[k].kids[0], "l")? }
+        return
+    }
+    if name == "ROUNDED" || name == "BULLET" || name == "FINGER" || name == "RECTANGLE" || name == "DIAMOND" || name == "OCTAGON" || name == "SQUARE" {
+        if name == "ROUNDED" { c.check_word(k, 3)? }
+        if name == "ROUNDED" || name == "BULLET" || name == "FINGER" || name == "RECTANGLE" { c.check_word(k, 2)?; c.check_word(k, 1)? }
+        if first == "ORIENT" { c.check_words(c.nodes[k].kids[0], "l")? }
+        c.check_word(k, 0)?
+        return
+    }
+    if g.forms.lookup(name) is .Some(form) { c.check_words(k, form)? }
+    if c.nodes[k].kids.is_empty() {
+        let id = if c.nodes[k].words.is_empty() { "" } else { c.nodes[k].words[0].clone() }
+        match name {
+            "CADSTARPCB" => fail broken("Missing node 'HEADER' in 'CADSTARPCB'"),
+            "CADSTARSCM" => fail broken("Missing node 'HEADER' in 'CADSTARSCM'"),
+            "TERMINAL" => fail broken("Missing node 'PT' in 'TERMINAL ${c.n(k, 0)}'"),
+            "ASSIGNMENTS" if g.schematic => {}
+            "ASSIGNMENTS" => fail broken("Missing node 'TECHNOLOGY' in 'ASSIGNMENTS'"),
+            "LAYERDEFS" => fail broken("Missing Parameter 'LAYERSTACK' in 'LAYERDEFS'"),
+            "MATERIAL" => fail broken("Missing Parameter 'RESISTIVITY' in 'MATERIAL ${c.s(k, 1)}'"),
+            "RELPERMIT" | "LOSSTANGENT" | "RESISTIVITY" => fail broken("Missing node 'E' in '$name'"),
+            "FIGURE" => fail broken("Missing node 'Shape' in 'Figure $id'"),
+            "COMPCOPPER" => fail broken("Missing node 'Shape' in 'COMPCOPPER'"),
+            "BOARD" | "AREA" | "COMPAREA" => fail broken("Missing node 'Shape' in '$name $id'"),
+            "PAD" => fail broken("Missing node 'PT' in 'PAD ${c.n(k, 0)}'"),
+            "TEXT" => fail broken("Missing node 'PT' in 'TEXT'"),
+            "LINECODE" => fail broken("Missing node 'STYLE' in 'LINECODE -> ${c.s(k, 1)}'"),
+            _ => {}
+        }
+    }
+    if name == "LINECODE" && first != "STYLE" { fail broken("Unknown node '$first' in 'LINECODE -> ${c.s(k, 1)}'") }
+    if name == "HATCH" && first != "ORIENT" { fail broken("Missing node 'ORIENT' in 'HATCH'") }
+    if g.kids.lookup(name) is .Some(known) {
+        let met: Set<u64> = Set.new()
+        let (left, points, kept): (Vec<u64>, u64, Vec<u64>) = (c.nodes[k].kids.clone(), 0, [])
+        let most: u64 = if name == "EXTLINE" || name == "LINEARLINE" || name == "LEADERLINE" { 2 } else if name == "ANGULARLINE" { 3 } else { left.len() }
+        let special = name == "TEXTLOC" && CAD_SPOTS.any({ s => s.0 == c.s(k, 0) })
+        let (routed, unrouted) = (false, false)
+        for i in 0..left.len() {
+            let what = c.nodes[left[i]].name.clone()
+            if !known.contains(what) { kept.push(left[i]); continue }
+            if i > 0 && g.first.contains(name) { continue }
+            if g.once.lookup((name.clone(), what.clone())) is .Some(kind) { if special || !met.insert(kind) { continue } }
+            if what == "PT" { points += 1; if points > most { continue } }
+            if what == "ROUTE" { if routed || unrouted { continue }; routed = true }
+            if what == "UNROUTE" { if routed { continue }; unrouted = true }
+            if what == "TEXT" && !name.ends_with("DIM") { c.texts.push(left[i]) }
+            kept.push(left[i])
+            c.take(g, left[i]) catch { Broken { what: why } => fail broken(if name == "DESIGNAREA" { "$why (whilst parsing '$what' in '$name')" } else { why }) }
+            if what == "HEADER" && !g.schematic {
+                // What another header does not say stays as it was.
+                let kind = ""
+                for h in kept { if c.nodes[h].name == "HEADER" { if c.last(h, "FORMAT") is .Some(f) { kind = c.s(f, 0) } } }
+                if c.library { if kind != "LIBRARY" { fail broken("The selected file is not a valid CADSTAR library file.") }; continue }
+                if kind == "LIBRARY" { fail broken("The selected file is a CADSTAR library file (as opposed to a layout file). You can import this library by adding it to the library table.") }
+                if kind != "LAYOUT" { fail broken("The selected file is an unknown CADSTAR format so cannot be imported into KiCad.") }
+            }
+        }
+        if g.schematic {
+            let named: Set<(str, str)> = Set.new()
+            let all = kept.clone()
+            kept = []
+            for i in all {
+                let what = c.nodes[i].name.clone()
+                if CAD_SCH_NAMED.any({ w => w == what }) && !named.insert((what, c.s(i, 0))) { continue }
+                kept.push(i)
+            }
+        }
+        c.nodes[k].kids = kept
+        if (name == "EXTLINE" || name == "LINEARLINE" || name == "LEADERLINE" || name == "ANGULARLINE") && points < most { fail broken("Missing Parameter 'PT' in '$name'") }
+        if name == "DESIGNAREA" && points != 2 { fail broken("Unexpected number of points in '$name'. Found $points but expected 2.") }
+    }
+    if name == "DIMARROW" { for w in ["ARROWSTYLE", "ARROWANGLEA", "ARROWANGLEB"] { if !c.has(k, w) { fail broken("Missing Parameter '$w' in 'DIMARROW'") } } }
+    if g.schematic {
+        if name == "ASSIGNMENTS" && !c.has(k, "SETTINGS") { fail broken("Missing node 'SETTINGS' in 'ASSIGNMENTS'") }
+        if name == "BUSTERM" && c.all(k, "PT").len() < 2 { fail broken("Missing node 'PT' in 'BUSTERM'") }
+    }
+    if (name == "COMP" && !g.schematic || name == "DOCSYMBOL" || name == "SYMBOL") && !c.has(k, "PT") { fail broken("Missing Parameter 'PT' in '$name'") }
+    if ["ATTRLOC", "TEXTLOC", "SIGLOC", "PINLABELLOC", "PINNUMNAMELOC", "SIGNALREFERENCELINK"].any({ w => w == name }) || name == "SYMDEF" && !c.has(k, "STUB") {
+        // -1 stands for a place that is not there.
+        let home = c.home(k)
+        if home.x == -1 || home.y == -1 { fail broken(if name == "SYMDEF" { "Missing Parameter 'PT' in 'SYMDEF'" } else { "Missing node 'PT' in '$name'" }) }
+    }
 }
 
-/// Whether one of the numbers is too large for a place on a board.
-fn Cadstar.check_words(c: Cadstar, k: u64, form: str) -> bool fails { Broken } {
-    let n = c.nodes[k].words.len()
-    if form == "*" { for w in c.nodes[k].words { if cad_long(w).is_none() { fail broken("") } }; return false }
-    let far = false
+fn Cadstar.take_corner(c: Cadstar, k: u64) fails { Broken } {
+    let name = c.nodes[k].name.clone()
+    if name == "PT" { c.check_words(k, "ll")?; return }
+    let (points, most) = (c.all(k, "PT"), if name.ends_with("ARC") { 2u64 } else { 1 })
+    for p in points { c.check_words(p, "ll") catch { Broken { what } => fail broken("$what (whilst parsing 'PT' in '$name')") } }
+    if points.len() != most { fail broken("Unexpected number of points in '$name'. Found ${points.len()} but expected $most.") }
+}
+
+/// The corners of an outline come before its holes, and what it is called comes last.
+fn Cadstar.take_outline(c: Cadstar, k: u64) fails { Broken } {
+    let name = c.nodes[k].name.clone()
+    for i in c.nodes[k].kids { if is_corner(c.nodes[i].name) { c.take_corner(i) catch { Broken { what } => fail broken("$what (whilst parsing '${c.nodes[i].name}' in '$name')") } } }
+    if name == "OPENSHAPE" || name == "CUTOUT" || name == "PATH" { return }
+    for i in c.all(k, "CUTOUT") { c.take_outline(i) catch { Broken { what } => fail broken("$what (whilst parsing 'CUTOUT' in '$name')") } }
+    if name == "HATCHED" { c.check_words(k, "s")? }
+}
+
+fn Cadstar.take_route(c: Cadstar, k: u64) fails { Broken } {
+    c.check_words(k, "s")?
+    let (started, open, waits) = (false, false, false)
+    for i in c.nodes[k].kids {
+        let name = c.nodes[i].name.clone()
+        if !waits && !started && name == "PT" { started = true; open = false; c.check_words(i, "ll")?; continue }
+        if is_corner(name) { open = true; waits = false; c.take_corner(i)? }
+        if name == "ROUTEWIDTH" { open = true; waits = true; c.check_words(i, "l")? }
+        // What belongs to no corner is passed over.
+        if open && (name == "TDROPATSTART" || name == "TDROPATEND") { c.check_words(i, "l")? }
+    }
+}
+
+fn Cadstar.check_word(c: Cadstar, k: u64, i: u64) fails { Broken } {
+    if i >= c.nodes[k].words.len() { fail broken("Missing Parameter '$i' in '${c.nodes[k].name}'") }
+    if cad_long(c.nodes[k].words[i]).is_none() { fail broken("Unable to parse '$i' in '${c.nodes[k].name}'") }
+}
+
+fn Cadstar.check_words(c: Cadstar, k: u64, form: str) fails { Broken } {
+    let (n, name) = (c.nodes[k].words.len(), c.nodes[k].name.clone())
+    if form == "*" {
+        for w in c.nodes[k].words { if cad_long(w).is_none() { fail broken(if name == "ASSOCPIN" { "Unable to parse 'ASSOCPIN' in 'COMPCOPPER'" } else { "Unknown Parameter '$w' in '$name'" }) } }
+        return
+    }
     for i in 0..form.len() {
         let kind = form.byte(i)
         if kind == '-' { continue }
-        if i >= n { fail broken("Missing Parameter '$i' in '${c.nodes[k].name}'") }
-        if kind == 's' || (kind == 'n' && c.nodes[k].words[i] == "NONE") { continue }
-        let v = cad_long(c.nodes[k].words[i]) ?? fail broken("Unable to parse '$i' in '${c.nodes[k].name}'")
-        if v > CAD_MOST || v < -CAD_MOST { far = true }
+        if i >= n { fail broken("Missing Parameter '$i' in '$name'") }
+        if kind == 's' || (kind == 'n' && c.nodes[k].words[i] == "NONE") || cad_long(c.nodes[k].words[i]).is_some() { continue }
+        if kind == 't' { fail broken("Unable to parse 'TIMESTAMP' in 'HEADER'") }
+        if kind == 'w' { fail broken("Unable to parse 'Line Width' in 'LINECODE -> ${c.s(k, 1)}'") }
+        if kind == 'e' { let up = c.over(k); fail broken("Unable to parse 'Base and Exponent' in '$up->$up'") }
+        fail broken("Unable to parse '$i' in '$name'")
     }
-    far
+}
+
+/// The name of the list another one is in.
+fn Cadstar.over(c: Cadstar, k: u64) -> str {
+    for n in c.nodes { if n.kids.any({ i => i == k }) { return n.name.clone() } }
+    ""
 }
 
 fn Cadstar.s(c: Cadstar, k: u64, i: u64) -> str { if i < c.nodes[k].words.len() { c.nodes[k].words[i].clone() } else { "" } }
@@ -299,10 +467,15 @@ fn Cadstar.has(c: Cadstar, k: u64, name: str) -> bool { c.first(k, name).is_some
 fn Cadstar.said(c: Cadstar, k: u64, name: str) -> str { if c.last(k, name) is .Some(i) { c.s(i, 0) } else { "" } }
 /// The first number of the last list of this name.
 fn Cadstar.number(c: Cadstar, k: u64, name: str, usual: i64) -> i64 { if c.last(k, name) is .Some(i) { c.n(i, 0) } else { usual } }
-fn Cadstar.place(c: Cadstar, k: u64) -> kicad_plot.P { pt(c.n(k, 0), c.n(k, 1)) }
+fn Cadstar.place(c: Cadstar, k: u64) -> kicad_plot.P { pt(low_32(c.n(k, 0)), low_32(c.n(k, 1))) }
+/// The last place in a list, -1 and -1 when there is none.
+fn Cadstar.home(c: Cadstar, k: u64) -> kicad_plot.P { if c.last(k, "PT") is .Some(p) { c.place(p) } else { pt(-1, -1) } }
+
+/// A number as the 32 bits KiCad keeps of it.
+fn low_32(v: i64) -> i64 { ((v & 4294967295) ^ 2147483648) - 2147483648 }
 
 fn Cadstar.shape_in(c: Cadstar, k: u64) -> Option<u64> {
-    for i in c.nodes[k].kids { let n = c.nodes[i].name.clone(); if n == "OPENSHAPE" || n == "OUTLINE" || n == "SOLID" || n == "HATCHED" { return .Some(i) } }
+    for i in c.nodes[k].kids { if is_shape(c.nodes[i].name) { return .Some(i) } }
     .None
 }
 
@@ -321,16 +494,11 @@ fn Cadstar.table(c: Cadstar, parts: [u64], name: str) -> Map<str, u64> {
     out
 }
 
-/// A board's file as lists that KiCad would read as well.
-pub fn read_cadstar_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
+/// The file of a board, or of a `library`, as lists that KiCad would read as well.
+pub fn read_cadstar_lists(d: [u8], source: str = "", library: bool = false) -> Cadstar fails { Broken } {
     let c = read_lists(d, source)?
-    if c.nodes[0].kids.is_empty() { fail broken("Missing node 'HEADER' in 'CADSTARPCB'") }
-    for head in c.all(0, "HEADER") {
-        let kind = if c.last(head, "FORMAT") is .Some(f) { c.s(f, 0) } else { "" }
-        if kind == "LIBRARY" { fail broken("The selected file is a CADSTAR library file (as opposed to a layout file). You can import this library by adding it to the library table.") }
-        if kind != "LAYOUT" { fail broken("The selected file is an unknown CADSTAR format so cannot be imported into KiCad.") }
-    }
-    c.check()?
+    c.library = library
+    c.take(cad_grammar(), 0)?
     c
 }
 
@@ -346,7 +514,7 @@ test "CADSTAR's lists, with quotes and comments" {
     assert c.n(1, 1) == -7 && c.s(2, 0) == "a\"bAA" && c.s(2, 1) == "x"
     assert is_cadstar(bytes_of("\n (CADSTARPCB")) && !is_cadstar(bytes_of("(CADSTARSCM"))
     assert (try read_lists(bytes_of("(CADSTARPCB (PT 5 -7)"))).ok().is_none() && (try read_lists(bytes_of("(CADSTARPCB))"))).ok().is_none()
-    assert strict_western([0x80, 0xe9])? == "€é"
+    assert strict_western([0x80, 0xe9])? == "€é" && strict_western(['a', 0x81, 'b'])? == "" && strict_western(['a', 0, 0x81])? == "a"
     assert cad_long("12x").is_none() && cad_long("+12") == .Some(12) && cad_long("-").is_none()
     let why_eol = ""
     let _ = read_lists(bytes_of("(CADSTARPCB\n(HEADER \"unterminated\n))\n"), "eol.cpa") catch { Broken { what } => { why_eol = what.clone(); Cadstar { nodes: [] } } }
@@ -368,12 +536,12 @@ test "CADSTAR's lists, with quotes and comments" {
     let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21) (TIMESTAMP 2020 1 1 0 0)))")) catch { Broken { what } => { why_param = what.clone(); Cadstar { nodes: [] } } }
     assert why_param == "Missing Parameter '5' in 'TIMESTAMP'"
     let why_parse = ""
-    let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21)) (TEXTCODE TC0 a 1 2 x))")) catch { Broken { what } => { why_parse = what.clone(); Cadstar { nodes: [] } } }
+    let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21)) (ASSIGNMENTS (CODEDEFS (TEXTCODE TC0 a 1 2 x))))")) catch { Broken { what } => { why_parse = what.clone(); Cadstar { nodes: [] } } }
     assert why_parse == "Unable to parse '4' in 'TEXTCODE'"
     let why_node = ""
-    let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21)) (TEXTLOC A B))")) catch { Broken { what } => { why_node = what.clone(); Cadstar { nodes: [] } } }
+    let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21)) (LIBRARY (SYMDEF S \"a\" \"\" (PT 0 0) (TEXTLOC A B))))")) catch { Broken { what } => { why_node = what.clone(); Cadstar { nodes: [] } } }
     assert why_node == "Missing node 'PT' in 'TEXTLOC'"
     let why_dim = ""
-    let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21)) (DIMARROW a b c 1))")) catch { Broken { what } => { why_dim = what.clone(); Cadstar { nodes: [] } } }
+    let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21)) (LAYOUT (DIMENSIONS (LINEARDIM D L DIMENSION_LINEAR 3 (DIMREF R) (DIMARROW a b c 1)))))")) catch { Broken { what } => { why_dim = what.clone(); Cadstar { nodes: [] } } }
     assert why_dim == "Missing Parameter 'ARROWSTYLE' in 'DIMARROW'"
 }

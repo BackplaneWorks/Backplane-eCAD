@@ -3,8 +3,6 @@ namespace kicad_cli.import_job
 
 struct Asked { file: str = "", out: str = "", format: str = "auto", report: str = "none", report_file: str = "", map: str = "", pcb_id: str = "", multi_board: bool = false, pro: kicad_import.ProSettings = kicad_import.ProSettings {} }
 
-fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { _ => {} } }
-
 /// The arguments, which were found to be good before.
 fn read_args(args: [str]) -> Asked {
     let out = Asked {}
@@ -147,35 +145,35 @@ pub fn run_pcb_with_pro(args: [str], pcb_id: str, multi_board: bool) -> (u8, kic
     a.pcb_id = pcb_id.clone()
     a.multi_board = multi_board
     if a.file.is_empty() { return (254, empty) }
-    if !FORMATS.any({ f => f == a.format }) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return (1, empty) }
-    if a.report != "none" && a.report != "json" && a.report != "text" { std.sys.Stdio.eprintln("Invalid report format: ${a.report}"); return (1, empty) }
+    if !FORMATS.any({ f => f == a.format }) { kicad_cli.paths.console_error("Invalid format: ${a.format}"); return (1, empty) }
+    if a.report != "none" && a.report != "json" && a.report != "text" { kicad_cli.paths.console_error("Invalid report format: ${a.report}"); return (1, empty) }
     let map: Vec<(str, str)> = []
     if a.map != "" {
         let text = std.sys.Fs.read_text(kicad_cli.paths.portable(a.map)) catch { std.Malformed { .. } => return (254, empty), _ => {
-            std.sys.Stdio.eprintln("${kicad_cli.drill.creation_date()[11..19]}: Error: ${if is_folder(kicad_cli.paths.portable(a.map)) { "Read error on file '${a.map}' (error 14: Bad address)" } else { "can't open file '${a.map}' (error 2: No such file or directory)" }}")
+            kicad_cli.paths.console_error("${kicad_cli.drill.creation_date()[11..19]}: Error: ${if is_folder(kicad_cli.paths.portable(a.map)) { "Read error on file '${a.map}' (error 14: Bad address)" } else { "can't open file '${a.map}' (error 2: No such file or directory)" }}")
             return (1, empty)
         } }
         let v = std.json.Value.parse(text) catch { _ => {
-            std.sys.Stdio.eprintln("Layer map file '${a.map}' is not valid JSON")
+            kicad_cli.paths.console_error("Layer map file '${a.map}' is not valid JSON")
             return (1, empty)
         } }
-        if read_map(v, mut map) is .Some(wrong) { std.sys.Stdio.eprintln(wrong.replace("%FILE%", a.map)); return (1, empty) }
+        if read_map(v, mut map) is .Some(wrong) { kicad_cli.paths.console_error(wrong.replace("%FILE%", a.map)); return (1, empty) }
     }
     let path = kicad_cli.paths.portable(a.file)
     let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
-    if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return (3, empty) }
+    if !there { kicad_cli.paths.console_error("Input file not found: '${a.file}'"); return (3, empty) }
     let code = run_kind(mut a, path, map)
     if code != 254 { return (code, a.pro) }
     let data = std.sys.Fs.read(path) catch { _ => return (254, empty) }
     if a.format == "auto" {
         let own = lower(a.file).ends_with(".kicad_pcb") && !kicad_cli.usage.begins_as(path, "kicad_pcb")
         if !own && may_be_board(a.file, data) { return (254, empty) }
-        say("No PCB importer recognizes the file format of '${a.file}'\n")
+        kicad_cli.paths.console("No PCB importer recognizes the file format of '${a.file}'\n")
         return (3, empty)
     }
     let (kind, wrong) = refusal(a.format, a.file, data) ?? return (254, empty)
-    say("Importing '${a.file}' using $kind format...\n")
-    std.sys.Stdio.eprintln("Failed to load board: $wrong")
+    kicad_cli.paths.console("Importing '${a.file}' using $kind format...\n")
+    kicad_cli.paths.console_error("Failed to load board: $wrong")
     (3, empty)
 }
 
@@ -191,7 +189,7 @@ fn may_be_board(name: str, d: [u8]) -> bool {
         return kicad_import.is_allegro(d) || kicad_import.is_legacy(d) || kicad_import.is_binary_eagle(d) || std.text.from_utf8_lossy(d).contains("<eagle")
     }
     if ends_in(low, [".pcb", ".asc"]) {
-        return kicad_import.is_compound(d) || kicad_import.is_geda(d) || kicad_import.is_autotrax(d) || kicad_import.is_binary_pads(d) || std.text.from_utf8_lossy(d).split("\n")[0].contains("!PADS-")
+        return kicad_import.is_geda(d) || kicad_import.is_autotrax(d) || kicad_import.is_binary_pads(d) || std.text.from_utf8_lossy(d).split("\n")[0].contains("!PADS-")
     }
     if ends_in(low, [".txt", ".fab"]) { return kicad_import.is_fabmaster(d) }
     if low.ends_with(".dip") { return kicad_import.is_diptrace(d) }
@@ -205,7 +203,6 @@ fn may_be_board(name: str, d: [u8]) -> bool {
 fn refusal(format: str, name: str, d: [u8]) -> Option<(str, str)> {
     let boxed = kicad_import.is_compound(d)
     match format {
-        // KiCad falls over an empty file in Altium and Solidworks.
         "altium" => if d.is_empty() || boxed { .None } else { .Some(("Altium Designer", "Wrong file format")) },
         "solidworks" => if d.is_empty() || boxed { .None } else { .Some(("Solidworks PCB", "Wrong file format")) },
         "easypc" => if boxed { .None } else { .Some(("Easy-PC", "Not an Easy-PC / DesignSpark file: no compound file signature.")) },
@@ -298,7 +295,7 @@ fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
     }
     if a.format == "easypc" {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
-        return if kicad_import.is_easypc_pcb(data) { run_easypc(mut a, move data, map) } else { 254 }
+        return run_easypc(mut a, move data, map)
     }
     if a.format != "auto" && a.format != "altium" && a.format != "solidworks" { return 254 }
     let maker: u64 = 0
@@ -311,25 +308,33 @@ fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
     else if low.ends_with(".cmpcbdoc") { maker = 2; kind = "Altium Circuit Maker" }
     else if !low.ends_with(".pcbdoc") { return 254 }
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
+    if data.is_empty() && a.format != "auto" {
+        // KiCad falls over a file without a byte.
+        kicad_cli.paths.console("Importing '${a.file}' using $kind format...\n")
+        kicad_cli.paths.console_error("Error: Unhandled exception class: ${if std.os.windows() { "class std::invalid_argument" } else { "St16invalid_argument" }}  what: ")
+        return 255
+    }
     if !kicad_import.is_compound(data) {
         if !kicad_import.is_compound_head(data) { return 254 }
         // KiCad selects the importer from the signature before loading the header.
-        say("Importing '${a.file}' using $kind format...\n")
-        std.sys.Stdio.eprintln("Failed to load board: Wrong file format")
+        kicad_cli.paths.console("Importing '${a.file}' using $kind format...\n")
+        kicad_cli.paths.console_error("Failed to load board: Wrong file format")
         return 3
     }
     let file = kicad_import.open_compound(move data) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return 254 }
-        say("Importing '${a.file}' using $kind format...\n")
-        std.sys.Stdio.eprintln("Failed to load board: $what")
+        if only_kicad(what) { return 254 }
+        let what = what.replace("\0", "")
+        kicad_cli.paths.console("Importing '${a.file}' using $kind format...\n")
+        kicad_cli.paths.console_error("Failed to load board: $what")
         return 3
     } }
-    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here(), file: kicad_cli.paths.leaf(a.file) }
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here(), file: kicad_cli.paths.leaf(a.file), path: a.file.clone() }
     let start = "Importing '${a.file}' using $kind format...\n"
     let b = kicad_import.read_altium(file, maker, mut pens, map) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return 254 }
-        say(start)
-        std.sys.Stdio.eprintln("Failed to load board: $what")
+        if only_kicad(what) { return 254 }
+        let what = what.replace("\0", "")
+        kicad_cli.paths.console(start)
+        kicad_cli.paths.console_error("Failed to load board: $what")
         return 3
     } }
     let kept = models_of(b, file) ?? return 254
@@ -342,12 +347,14 @@ fn run_cadstar(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 nee
     let start = "Importing '${a.file}' using $kind format...\n"
     let (told, said): (Vec<str>, Vec<str>) = ([], [])
     let places = kicad_cli.plot.places_here()
-    let b = kicad_import.read_cadstar(data, map, mut told, mut said, a.file, places) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return 254 }
-        say(start)
-        for t in told { say("$t\n") }
-        for t in said { std.sys.Stdio.eprintln(t) }
-        std.sys.Stdio.eprintln("Failed to load board: $what")
+    // KiCad names the layers it had to choose only where nobody asked for a report or gave a map.
+    let b = kicad_import.read_cadstar(data, map, mut told, mut said, a.file, places, a.report == "none" && map.is_empty()) catch { kicad_import.Broken { what } => {
+        if only_kicad(what) { return 254 }
+        let what = what.replace("\0", "")
+        kicad_cli.paths.console(start)
+        for t in told { kicad_cli.paths.console("$t\n") }
+        for t in said { kicad_cli.paths.console_error(t) }
+        kicad_cli.paths.console_error("Failed to load board: $what")
         return 3
     } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places }
@@ -358,10 +365,13 @@ fn run_cadstar(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 nee
 fn run_easypc(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let kind = "Easy-PC"
     let start = "Importing '${a.file}' using $kind format...\n"
-    let b = kicad_import.read_easypc_pcb(move data, map, a.report != "none" || !map.is_empty()) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return 254 }
-        say(start)
-        std.sys.Stdio.eprintln("Failed to load board: $what")
+    let said: Vec<kicad_import.Note> = []
+    let b = kicad_import.read_easypc_pcb(move data, a.file, map, a.report != "none" || !map.is_empty(), mut said) catch { kicad_import.Broken { what } => {
+        if only_kicad(what) { return 254 }
+        let what = what.replace("\0", "")
+        kicad_cli.paths.console(start)
+        for n in said { if n.weight == 2 { kicad_cli.paths.console_error(trimmed(n.text)) } else { kicad_cli.paths.console("${trimmed(n.text)}\n") } }
+        kicad_cli.paths.console_error("Failed to load board: $what")
         return 3
     } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
@@ -372,20 +382,22 @@ fn run_easypc(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 need
 fn run_allegro(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let start = "Importing '${a.file}' using Allegro format...\n"
     let b = kicad_import.read_allegro(move data, map) catch { kicad_import.Broken { what } => {
-        say(start)
+        kicad_cli.paths.console(start)
         let detail = if what.is_empty() { "Invalid or incomplete Allegro board." } else { what }
-        std.sys.Stdio.eprintln("Failed to load board: $detail")
+        kicad_cli.paths.console_error("Failed to load board: $detail")
         return 3
     } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
     finish(mut a, move b, [], "Allegro", start, mut pens)
 }
 
+/// Whether what stopped an import leaves it to KiCad: it did not say why, or KiCad may still read the file and is at hand.
+pub fn only_kicad(what: str) -> bool needs { std.sys.Env } { what.is_empty() || (what.contains("\0") && kicad_cli.plot.bridge_enabled()) }
+
 fn eagle_board(move data: Vec<u8>, map: Vec<(str, str)>, explicit: bool) -> kicad_import.Board fails { kicad_import.Broken } {
     if kicad_import.is_binary_eagle(data) { return kicad_import.read_eagle(kicad_import.read_binary_eagle(move data)?, map)? }
-    let text = std.text.from_utf8_slice(data[0..data.len()]) ?? fail kicad_import.Broken { what: "" }
-    if !explicit && !kicad_import.is_eagle(text) { fail kicad_import.Broken { what: "" } }
-    let doc = kicad_import.read_markup(text)?
+    if !explicit && !kicad_import.is_eagle(std.text.from_utf8_lossy(data[0..data.len()])) { fail kicad_import.Broken { what: "" } }
+    let doc = kicad_import.read_markup_bytes(move data)?
     kicad_import.read_eagle(doc, map)?
 }
 
@@ -397,29 +409,30 @@ fn run_eagle(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sy
     if explicit && !kicad_import.is_binary_eagle(data) {
         if xml_prolog_error(data) is .Some((msg, line)) {
             let now = kicad_cli.date_words.iso_now()
-            say(start)
-            std.sys.Stdio.eprintln("${now[11..19]}: Error: XML parsing error: '$msg' at line $line")
-            std.sys.Stdio.eprintln("Failed to load board: Unable to read file '${a.file}'")
+            kicad_cli.paths.console(start)
+            kicad_cli.paths.console_error("${now[11..19]}: Error: XML parsing error: '$msg' at line $line")
+            kicad_cli.paths.console_error("Failed to load board: Unable to read file '${a.file}'")
             return 3
         }
     }
     let b = eagle_board(move data, map, explicit) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return 254 }
+        if only_kicad(what) { return 254 }
+        let what = what.replace("\0", "")
         if what.starts_with("XML:") {
             let rest = what[4..what.len()]
             if (try rest.find("|")).ok() is .Some(sep) {
                 let msg = rest[0..sep]
                 let line = rest[sep + 1..rest.len()]
                 let now = kicad_cli.date_words.iso_now()
-                say(start)
-                std.sys.Stdio.eprintln("${now[11..19]}: Error: XML parsing error: '$msg' at line $line")
-                std.sys.Stdio.eprintln("Failed to load board: Unable to read file '${a.file}'")
+                kicad_cli.paths.console(start)
+                kicad_cli.paths.console_error("${now[11..19]}: Error: XML parsing error: '$msg' at line $line")
+                kicad_cli.paths.console_error("Failed to load board: Unable to read file '${a.file}'")
                 return 3
             }
             return 254
         }
-        say(start)
-        std.sys.Stdio.eprintln("Failed to load board: $what")
+        kicad_cli.paths.console(start)
+        kicad_cli.paths.console_error("Failed to load board: $what")
         return 3
     } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
@@ -446,8 +459,8 @@ fn run_pads(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
     let kind = if binary { "PADS Binary" } else { "PADS" }
     let (start, asked) = ("Importing '${a.file}' using $kind format...\n", a.report != "none" || !map.is_empty())
     let b = pads_board(binary, data, map, asked) catch { kicad_import.Broken { what } => {
-        say(start)
-        std.sys.Stdio.eprintln("Failed to load board: $what")
+        kicad_cli.paths.console(start)
+        kicad_cli.paths.console_error("Failed to load board: $what")
         return 3
     } }
     // These rules stand beside the file that was read, and never in place of others.
@@ -471,11 +484,12 @@ fn run_plain(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) 
     let start = "Importing '${a.file}' using $kind format...\n"
     let told: Vec<kicad_import.Note> = []
     let b = plain_board(move data, a.file, of, mut told) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return 254 }
-        say(start)
-        if of == Plain.Fab || of == Plain.Legacy { std.sys.Stdio.eprintln("Failed to load board: $what") }
-        for n in told { if n.weight == 2 { std.sys.Stdio.eprintln(n.text) } else if n.weight == 1 { say("${n.text}\n") } }
-        if of != Plain.Fab && of != Plain.Legacy { std.sys.Stdio.eprintln("Failed to load board: $what") }
+        if only_kicad(what) { return 254 }
+        let what = what.replace("\0", "")
+        kicad_cli.paths.console(start)
+        if of == Plain.Fab || of == Plain.Legacy { kicad_cli.paths.console_error("Failed to load board: $what") }
+        for n in told { if n.weight == 2 { kicad_cli.paths.console_error(n.text) } else if n.weight == 1 { kicad_cli.paths.console("${n.text}\n") } }
+        if of != Plain.Fab && of != Plain.Legacy { kicad_cli.paths.console_error("Failed to load board: $what") }
         return 3
     } }
     if of == Plain.Dip && !b.dru.is_empty() {
@@ -489,73 +503,68 @@ fn run_plain(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) 
     finish(mut a, move b, [], kind, start, mut pens, of == Plain.Target, of == Plain.Target)
 }
 
-fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_import.Note>) -> kicad_import.Board needs { std.sys.Fs, std.sys.Env } fails { kicad_import.Broken } {
-    match of { .Geda => kicad_import.read_geda(move data, name)?, .Trax => kicad_import.read_autotrax(data)?, .Sprint => kicad_import.read_sprint(move data)?, .Pcad => kicad_import.read_pcad(data, name, mut told)?, .Fab => kicad_import.read_fabmaster(data, name, mut told)?, .Dip => kicad_import.read_diptrace(move data)?, .Legacy => kicad_import.read_legacy_told(move data, name, mut told)?, .Target => kicad_import.read_target3001_pcb(move data, name, kicad_cli.plot.places_here())? }
+fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_import.Note>) -> kicad_import.Board needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_import.Broken } {
+    match of { .Geda => kicad_import.read_geda(move data, name)?, .Trax => kicad_import.read_autotrax(data)?, .Sprint => kicad_import.read_sprint(move data, kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_plot.FontPlaces {}, world: kicad_cli.plot.world_here(), file: kicad_cli.paths.leaf(name), path: name.clone() })?, .Pcad => kicad_import.read_pcad(data, name, mut told)?, .Fab => kicad_import.read_fabmaster(data, name, mut told)?, .Dip => kicad_import.read_diptrace(move data)?, .Legacy => kicad_import.read_legacy_told(move data, name, mut told)?, .Target => kicad_import.read_target3001_pcb(move data, name, kicad_cli.plot.places_here())? }
 }
 
 const UNMAPPED: str = "A layer map was provided, but this importer does not support layer remapping; it will be ignored"
 
-fn easy_board(version: u64, name: str, data: Vec<u8>, pcb_id: str, mut reached: kicad_import.Board, mut pens: kicad_import.Pens) -> kicad_import.Board needs { std.sys.Fs } fails { kicad_import.Broken } {
-    if version == 2 { return kicad_import.read_easyeda_pro_id(name, data, pcb_id, mut reached)? }
-    if version == 3 { return kicad_import.read_easyeda_pro3_id(name, data, pcb_id)? }
-    kicad_import.read_easyeda_with_fonts(name, data, mut pens, mut reached)?
+fn easy_board(version: u64, name: str, data: Vec<u8>, pcb_id: str, mut reached: kicad_import.Board, mut pens: kicad_import.Pens, mut zip: kicad_import.Zip) -> kicad_import.Board needs { std.sys.Fs } fails { kicad_import.Broken } {
+    if version == 2 { return kicad_import.read_easyeda_pro_id(name, data, pcb_id, mut reached, mut zip)? }
+    if version == 3 { return kicad_import.read_easyeda_pro3_id(name, data, pcb_id, mut pens, mut zip)? }
+    kicad_import.read_easyeda_with_fonts(name, data, mut pens, mut reached, mut zip)?
 }
 
-// A seekable ZIP must have an end-of-central-directory record, even
-// when empty. A record we cannot decode may still be readable by KiCad.
-fn missing_zip_directory(data: [u8]) -> bool {
-    if data.len() < 22 { return true }
-    let i = data.len() - 22
-    loop {
-        if data[i] == 'P' && data[i+1] == 'K' && data[i+2] == 5 && data[i+3] == 6 { return false }
-        if i == 0 || data.len() - i >= 65535 + 22 { return true }
-        i -= 1
-    }
+/// What KiCad's program says at an error of its JSON reader that it catches nowhere. It ends with 255 then.
+fn say_uncaught(what: str) needs { std.sys.Stdio } {
+    let of = if what.contains(".type_error.") { "type_error" } else { "out_of_range" }
+    kicad_cli.paths.console_error("Error: Unhandled exception class: ${if std.os.windows() { "class nlohmann::json_abi_v3_11_3::detail::$of" } else { "N8nlohmann16json_abi_v3_11_36detail${of.len()}${of}E" }}  what: $what")
 }
 
 /// A board of EasyEDA's. 254 for what is another program's, or only KiCad reads.
 fn run_easyeda(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
-    let version = kicad_import.pro_version(a.file, data)
+    let zip = kicad_import.Zip.new(a.file)
+    let version = kicad_import.easy_version(a.file, data, true, mut zip) catch { _ => return 254 }
     let kind = match version { 2 => "EasyEDA / JLCEDA Pro", 3 => "EasyEDA / JLCEDA Pro v3", _ => "EasyEDA / JLCEDA Std" }
     let start = "Importing '${a.file}' using $kind format...\n"
-    // Pro v2 claims .epro by extension. For .zip, all three readers
-    // inspect the archive before the CLI reports an unknown format.
-    let empty_zip = data.len() == 22 && data[0] == 'P' && data[1] == 'K' && data[2] == 5 && data[3] == 6
-    if !lower(a.file).ends_with(".json") && (empty_zip || missing_zip_directory(data)) {
-        if kicad_import.is_pcad(data) { return 254 }
-        let why = if empty_zip { "Seek error on file '${a.file}' (error 22: Invalid argument)" }
-                  else if data.len() < 22 { "error reading zip local header" } else { "invalid zip file" }
-        if version == 2 { say(start) }
-        let probes:u64 = if lower(a.file).ends_with(".zip") { 3 } else { 1 }
-        for _ in 0..probes {
-            let now = kicad_cli.date_words.iso_now()
-            std.sys.Stdio.eprintln("${now[11..19]}: Error: $why")
-        }
-        if version == 2 {
-            std.sys.Stdio.eprintln("Failed to load board: '${a.file}' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json.")
-        } else {
-            say("No PCB importer recognizes the file format of '${a.file}'\n")
-        }
+    say_zip(zip, 0)
+    if version == 0 && (!lower(a.file).ends_with(".json") || !kicad_import.may_be_easy_board(a.file, data)) {
+        // P-CAD's boards are known by what they hold, whatever their name.
+        if kicad_import.is_pcad(data) { return run_plain(mut a, move data, map, Plain.Pcad) }
+        kicad_cli.paths.console("No PCB importer recognizes the file format of '${a.file}'\n")
         return 3
     }
-    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
+    let heard = zip.said.len()
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here() }
     let reached = kicad_import.Board.new()
-    let b = easy_board(version, a.file, data, a.pcb_id, mut reached, mut pens) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return 254 }
-        say(start)
+    let b = easy_board(version, a.file, data, a.pcb_id, mut reached, mut pens, mut zip) catch { kicad_import.Broken { what } => {
+        if only_kicad(what) { return 254 }
+        let what = what.replace("\0", "")
+        kicad_cli.paths.console(start)
+        say_zip(zip, heard)
+        // What is wrong with the index itself, and anywhere in the third version, KiCad catches nowhere.
+        if version > 1 && what.starts_with("[json.exception.") {
+            say_uncaught(what)
+            return 255
+        }
         reached.meet_fonts(mut pens)
-        for n in pens.font.missed { std.sys.Stdio.eprintln(n) }
-        std.sys.Stdio.eprintln("Failed to load board: $what")
+        for n in pens.font.missed { kicad_cli.paths.console_error(n) }
+        kicad_cli.paths.console_error("Failed to load board: $what")
         return 3
     } }
     if !map.is_empty() { b.late.push(UNMAPPED.clone()) }
-    if version != 0 { b.meet_fonts(mut pens) }
-    finish(mut a, move b, [], kind, start, mut pens)
+    if version > 1 { b.meet_fonts(mut pens) }
+    finish(mut a, move b, [], kind, start, mut pens, true, false, .Some((zip, heard)))
+}
+
+/// What is wrong with an archive, from the message number `from`.
+fn say_zip(zip: kicad_import.Zip, from: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    for i in from..zip.said.len() { kicad_cli.paths.console_error("${kicad_cli.date_words.iso_now()[11..19]}: ${zip.said[i]}") }
 }
 
 /// Writes the board with its library and tells of it, as `a` asks.
-fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, kind: str, start: str, mut pens: kicad_import.Pens, shelf: bool = true, quiet_fonts: bool = false) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, kind: str, start: str, mut pens: kicad_import.Pens, shelf: bool = true, quiet_fonts: bool = false, zip: Option<(kicad_import.Zip, u64)> = .None) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     a.pro = b.pro.clone()
     let shown = if a.out.is_empty() { with_ending(a.file, "kicad_pcb") } else { a.out.clone() }
     let out = kicad_cli.paths.portable(shown)
@@ -563,6 +572,7 @@ fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>
     let made = if shelf { library(mut b, out, lib_source, kept, mut pens) } else { [] }
     let raw = kicad_sexpr.tree(b.text(kicad_cli.upgrade.plot_settings(), kept)) catch { _ => return 254 }
     let board = kicad_cli.upgrade.saved_board(raw, b.nets, "import ${stem_of(a.file)}", b.wide_zones()).pretty()
+    board = kicad_sexpr.cut_at_zeros(board)
     let beside = std.sys.Fs.read_text(with_ending(out, "kicad_pro")) ?? ""
     let whole = out.clone()
     if !kicad_cli.paths.absolute(whole) { if (try std.sys.Fs.resolve(".")).ok() is .Some(here) { whole = kicad_cli.paths.join(here, whole) } }
@@ -574,26 +584,32 @@ fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>
     let called = whole.clone()
     if !pens.file.is_empty() {
         called = a.file.clone()
-        if !kicad_cli.paths.absolute(called) { if (try std.sys.Fs.resolve(".")).ok() is .Some(here) { called = kicad_cli.paths.join(here, called) } }
+    }
+    // KiCad asks version control only for a project that was there before.
+    if board.contains("$${VCS") {
+        let w = kicad_cli.plot.world_here()
+        if !beside.is_empty() { w.learn("$${VCSHASH}", whole) }
+        for k in ["VCSHASH", "VCSSHORTHASH"] { named.push((k.clone(), if beside.is_empty() { "no hash" } else { w.word(k) ?? "no hash" })) }
     }
     if kicad_plot.letters_by(mut pens.font, board, "", beside, pens.places, called, .Some(kicad_cli.drc.world_here()), named, true, false, whole) is .Some(t) { board = t }
-    say(start)
-    for n in made { if n.weight == 2 { std.sys.Stdio.eprintln(n.text) } else { say("${n.text}\n") } }
+    kicad_cli.paths.console(start)
+    if zip is .Some((z, from)) { say_zip(z, from) }
+    for n in made { if n.weight == 2 { kicad_cli.paths.console_error(n.text) } else { kicad_cli.paths.console("${n.text}\n") } }
     if !saved(out, shown, board) { return 2 }
     if !b.dru.is_empty() {
         let rules = with_ending(out, "kicad_dru")
-        kicad_cli.paths.put_bytes(rules, std.bytes.of_str(b.dru)) catch { _ => say("Could not write imported design rules to '$rules'\n") }
+        kicad_cli.paths.put_bytes(rules, std.bytes.of_str(b.dru)) catch { _ => kicad_cli.paths.console("Could not write imported design rules to '$rules'\n") }
     }
-    say("Successfully saved imported board to '$shown'\n")
-    for n in b.said { std.sys.Stdio.eprintln(n) }
-    if !quiet_fonts { for n in pens.font.missed { std.sys.Stdio.eprintln(n) } }
+    kicad_cli.paths.console("Successfully saved imported board to '$shown'\n")
+    for n in b.said { kicad_cli.paths.console_error(n) }
+    if !quiet_fonts { for n in pens.font.missed { kicad_cli.paths.console_error(n) } }
     let warnings: Vec<str> = []
     let errors: Vec<str> = []
     for n in b.notes { if n.weight == 1 { warnings.push(trimmed(n.text)) }; if n.weight == 2 { errors.push(trimmed(n.text)) } }
     for w in b.late { warnings.push(w.clone()) }
     if a.report == "none" {
-        for w in warnings { say("$w\n") }
-        for e in errors { std.sys.Stdio.eprintln(e) }
+        for w in warnings { kicad_cli.paths.console("$w\n") }
+        for e in errors { kicad_cli.paths.console_error(e) }
         return 0
     }
     let layers: Vec<(str, str)> = []
@@ -607,11 +623,11 @@ fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>
 /// The report where it was asked for, and the code to end with.
 fn told(a: Asked, facts: Facts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let report = if a.report == "json" { report_json(facts) } else { report_text(facts) }
-    if a.report_file.is_empty() { say("$report\n"); return 0 }
+    if a.report_file.is_empty() { kicad_cli.paths.console("$report\n"); return 0 }
     kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report_file), std.bytes.of_str(report)) catch { _ => {
         let why = if is_folder(kicad_cli.paths.portable(a.report_file)) { "error 21: Is a directory" } else { "error 2: No such file or directory" }
-        std.sys.Stdio.eprintln("${kicad_cli.drill.creation_date()[11..19]}: Error: can't open file '${a.report_file}' ($why)")
-        std.sys.Stdio.eprintln("Failed to write import report to '${a.report_file}'")
+        kicad_cli.paths.console_error("${kicad_cli.drill.creation_date()[11..19]}: Error: can't open file '${a.report_file}' ($why)")
+        kicad_cli.paths.console_error("Failed to write import report to '${a.report_file}'")
         return 4
     } }
     0
@@ -625,7 +641,7 @@ fn saved(out: str, shown: str, board: str) -> bool needs { std.sys.Fs, std.sys.S
     if is_folder(out) {
         why = "Cannot rename temp file over '$shown': ${if shown == "." || shown == ".." { "Device or resource busy" } else if shown.ends_with("/") { "Directory not empty" } else { "Is a directory" }}"
     } else {
-        kicad_cli.paths.save_bytes(out, std.bytes.of_str(board)) catch { _ => {
+        kicad_cli.paths.save_bytes(out, std.bytes.of_str(kicad_cli.paths.text_mode(board))) catch { _ => {
             let near = kicad_cli.paths.parent(out)
             let there = near.is_empty() || (std.sys.Fs.exists(near) ?? false)
             // The number in the name is that of the process, which nobody can look for: the file is not there.
@@ -633,7 +649,7 @@ fn saved(out: str, shown: str, board: str) -> bool needs { std.sys.Fs, std.sys.S
         } }
     }
     if why.is_empty() { return true }
-    std.sys.Stdio.eprintln("Error during import: $why")
+    kicad_cli.paths.console_error("Error during import: $why")
     false
 }
 
@@ -642,8 +658,8 @@ fn run_own(mut a: Asked, path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
     let src = std.sys.Fs.read_text(path) catch { _ => return 254 }
     let start = "Importing '${a.file}' using KiCad format...\n"
     if newer(src) is .Some(why) {
-        say(start)
-        std.sys.Stdio.eprintln("Failed to load board: $why")
+        kicad_cli.paths.console(start)
+        kicad_cli.paths.console_error("Failed to load board: $why")
         return 3
     }
     let shown = if a.out.is_empty() { with_ending(a.file, "kicad_pcb") } else { a.out.clone() }
@@ -651,12 +667,12 @@ fn run_own(mut a: Asked, path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
     a.pro = own_settings(kicad_sexpr.tree(src) catch { _ => return 254 })
     // The project is the one beside the new file.
     let board = kicad_cli.upgrade.upgrade_empty_board(src) ?? kicad_cli.upgrade.saved_board_at(src, out, true) catch { kicad_cli.upgrade.NoUpgrade { .. } => return 254 }
-    say(start)
+    kicad_cli.paths.console(start)
     let named: Set<str> = Set.new()
     kicad_cli.missing_fonts.say(["pcb", "upgrade", a.file.clone()], mut named)
     kicad_cli.upgrade.say_fills(kicad_cli.upgrade.read_warning(src, a.file), 1)
     if !saved(out, shown, board) { return 2 }
-    say("Successfully saved imported board to '$shown'\n")
+    kicad_cli.paths.console("Successfully saved imported board to '$shown'\n")
     if a.report == "none" { return 0 }
     let t = kicad_sexpr.tree(board) catch { _ => return 254 }
     let (foots, tracks, vias, zones) = (0u64, 0u64, 0u64, 0u64)
@@ -822,8 +838,6 @@ test "a file that is no board is refused in KiCad's words" {
     assert may_be_board("a.PcbDoc", truncated) && !may_be_board("a.pcb", truncated)
     assert !may_be_board("a.json", std.bytes.of_str(r#"{"a":1}"#))
     assert may_be_board("a.json", std.bytes.of_str(r#"{"dataStr":{"head":{"docType":3}}}"#))
-    assert missing_zip_directory(text) && missing_zip_directory([])
-    assert !missing_zip_directory(std.bytes.of_str("PK\u{5}\u{6}000000000000000000"))
     assert !may_be_board("a.json", text) && may_be_board("a.foo", std.bytes.of_str("ACCEL_ASCII\n(pcbDesign"))
     assert may_be_board("a.asc", std.bytes.of_str("!PADS-POWERPCB")) && !may_be_board("a.asc", std.bytes.of_str("x\n!PADS-POWERPCB"))
     assert refusal("altium", "a.txt", text) == .Some(("Altium Designer", "Wrong file format"))

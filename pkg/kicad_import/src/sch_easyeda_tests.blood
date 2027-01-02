@@ -41,7 +41,7 @@ test "EasyEDA Standard ignores boards and declines incomplete pin data" {
     let reason = "-"
     let heard = EsHeard {}
     let _ = read_sch_easyeda("bad.json", std.bytes.of_str(json), "bad", mut heard) catch { Broken { what } => { reason = what; SchDesign.new() } }
-    assert reason.is_empty()
+    assert reason.contains("\0") && reason.contains("an item in it is not complete")
 }
 
 /// A sheet of `shapes`, with a symbol first that puts its corner at zero.
@@ -71,7 +71,7 @@ test "EasyEDA Standard pictures are drawn and changed from the last step on" {
     assert alike(es_stepped(pt(25400, 25400), steps), pt(152400, -127000))
     let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\" viewBox=\"0 0 100 50\"><path d=\"M50 10 L80 40\" stroke=\"#00f\" fill=\"none\"/><path d=\"M0 0 C 10 20 30 20 40 0\" stroke=\"#00f\" fill=\"none\"/></svg>"
     let fonts = SvgFonts {}
-    let (shapes, _) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 0.0, 0.0, 25.4, 12.7, false)
+    let (shapes, _) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 0.0, 0.0, 25.4, 12.7, false)?
     assert shapes.len() == 2 && shapes[0].is("polyline") && shapes[1].is("bezier")
 }
 
@@ -89,7 +89,7 @@ test "gradients fill a shape and texts ask for their font" {
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs><rect width="9" height="9" fill="url(#g)"/><text x="5" y="20" font-family="Arial, serif" font-weight="bold">A&#66;</text><text x="5" y="20" font-family="Arial, serif" font-weight="bold">C</text></svg>"##
     let fonts = SvgFonts {}
     let doc = svg_drawing(svg, mut fonts)?
-    let (shapes, _) = svg_to_lib_symbol_shapes(doc, 0.0, 0.0, 25.4, 12.7, false)
+    let (shapes, _) = svg_to_lib_symbol_shapes(doc, 0.0, 0.0, 25.4, 12.7, false)?
     assert shapes.len() == 1
     assert fonts.asked.len() == 1 && fonts.asked[0].0 == "Arial, serif" && fonts.asked[0].1 == 200 && !fonts.asked[0].2
     assert svg_letters("A&#x42;&amp;&x;", false) == [65u64, 66, 38, 38, 120, 59]
@@ -98,8 +98,42 @@ test "gradients fill a shape and texts ask for their font" {
 test "a picture's lines come before the area they go with" {
     let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\"><rect width=\"9\" height=\"9\"/><path d=\"M10 10 L30 10 L30 30\" fill=\"#00f\" stroke=\"#f00\" stroke-width=\"1\"/><path d=\"M50 10 L60 10\" fill=\"none\" stroke=\"#0f0\"/><rect x=\"70\" width=\"9\" height=\"9\"/></svg>"
     let fonts = SvgFonts {}
-    let (shapes, _) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 0.0, 0.0, 25.4, 12.7, false)
+    let (shapes, _) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 0.0, 0.0, 25.4, 12.7, false)?
     let sizes = shapes.map({ s => (s.find("pts") ?? .List([])).items().len() })
     assert sizes[0] > 3 && sizes[1..4].all({ n => n == 3 })
     assert sizes.len() == 6 && sizes[4] > 3 && sizes[5] > 3
+}
+
+test "EasyEDA numbers that do not fit in KiCad's are cut as its processor does" {
+    if !std.os.macos() { assert mils_of(easy_real("nan")?) == -2147483648 && mils_of(1e9) == -2147483648 && mils_of(-1e300) == -2147483648 }
+    assert mils_of(845000.0) == 2146300000 && mils_of(-0.19) == -254 && mils_of(0.05) == 0
+    assert kept_32(2147483648) == -2147483648 && kept_32(-2147483649) == 2147483647 && kept_32(-5) == -5
+    assert es_lib_axes(es_tree("(a (xy 1 -214748.3648) (xy 2 3.5))")?).items()[1].arg(1) == "-214748.3648"
+    // A text is between 0.001 and 250 mm high.
+    assert es_size("0pt", "x")? == 10 && es_size("-3pt", "x")? == 10 && es_size("100000pt", "x")? == 2500000
+    assert es_radius(0) == 1 && es_radius(2147407448) == 1073741824
+    assert es_turned(easy_real("nan")?) == 0.0 && es_turned(easy_real("-inf")?) == 0.0
+    assert es_quarters(-5.0)? == 0 && es_quarters(91.0)? == 2 && es_quarters(easy_real("nan")?)? == 0
+    let why = ""
+    let _ = es_quarters(1e300) catch { Broken { what } => { why = what; 0i64 } }
+    assert why.contains("an angle in it is too large")
+}
+
+test "EasyEDA's power symbols of one name are for the library in the order KiCad comes to them" {
+    let heard = EsHeard {}
+    let d = es_try(r#""F~part_netLabel_GnD~300~10~0~a~~0^^300~10^^GND~#0~300~10~0~start~1~Arial~9pt","F~part_netLabel_GNd~10~10~0~b~~0^^10~10^^GND~#0~10~10~0~start~1~Arial~9pt""#, mut heard)?
+    assert heard.measured && d.sheets[0].library_order.len() == 2
+    let heard = EsHeard {}
+    let d = es_try(r#""F~part_netLabel_GnD~300~10~0~a~~0^^300~10^^GND~#0~300~10~0~start~1~Arial~9pt","F~part_netLabel_GnD~10~10~0~b~~0^^10~10^^GND~#0~10~10~0~start~1~Arial~9pt""#, mut heard)?
+    assert !heard.measured && d.sheets[0].library_order.is_empty()
+}
+
+test "EasyEDA goes by the kind in the head where the document's own is null" {
+    assert es_kind(std.json.Value.parse("{\"docType\":null,\"head\":{\"docType\":\"2\"}}")?) == 2
+    assert es_kind(std.json.Value.parse("{\"docType\":5,\"head\":{\"docType\":\"2\"}}")?) == 5 && es_kind(std.json.Value.parse("{\"head\":null}")?) == 0
+}
+
+test "an arc of EasyEDA at the end of KiCad's numbers is a line" {
+    let far = Zero { x: easy_real("nan")?, y: 0.0, mils: true }
+    for r in far.outlines("M 564.999 -270 A 3.9 4 0 1 1 565.004 -277.965", false, 2540)? { for n in r.nodes { assert !n.round && n.p.x == if std.os.macos() { 0 } else { -2147483648 } } }
 }

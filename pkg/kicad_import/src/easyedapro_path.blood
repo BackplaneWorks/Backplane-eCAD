@@ -2,11 +2,17 @@ namespace kicad_import
 
 // The numbers and outlines of EasyEDA's professional edition.
 
-/// A list of numbers with words between them. `words` is empty where a number stands, and a tab for what is neither.
+/// A list of numbers with words between them. `words` is empty where a number stands, and a tab with the kind of thing for what is neither.
 struct Way { words: Vec<str>, values: Vec<f64> }
 
 /// The unit is a mil, y runs up, and KiCad keeps steps of 500 nm.
-fn pro_size(v: f64) -> i64 { nearest(v * 25400.0 / 500.0) * 500 }
+fn pro_size(v: f64) -> i64 {
+    // What is too far for 32 bits comes back from the other side, and what is no number is nothing.
+    let n = v * 25400.0 / 500.0
+    if n != n { return 0 }
+    let whole = (if n > 2147483647.0 { 2147483647 } else if n < -2147483648.0 { -2147483648 } else { nearest(n) }) * 500
+    whole - ((whole + 2147483648) >> 32) * 4294967296
+}
 fn pro_at(x: f64, y: f64) -> kicad_plot.P { pt(pro_size(x), -pro_size(y)) }
 
 fn is_row(v: std.json.Value) -> bool { match v { .List { .. } => true, _ => false } }
@@ -17,14 +23,13 @@ fn way_of(v: std.json.Value) -> Way fails { Broken } {
         .List { items } => {
             for i in 0..items.len() {
                 match items[i] {
-                    .Number { .. } => { out.words.push(""); out.values.push(items[i].as_f64() ?? fail broken("")) }
-                    .Str { value } => { out.words.push(value.clone()); out.values.push(0.0) }
-                    _ => { out.words.push("\t"); out.values.push(0.0) }
+                    .Number { .. } => { out.words.push(""); out.values.push(items[i].as_f64() ?? 0.0) }
+                    .Str { value } => { out.words.push(if value.is_empty() || value.starts_with("\t") { "\tstring" } else { value.clone() }); out.values.push(0.0) }
+                    _ => { out.words.push("\t${json_kind(items[i])}"); out.values.push(0.0) }
                 }
             }
         }
-        .Null => {},
-        _ => fail broken(""),
+        _ => if cells(v) > 0 { fail pro_bad_at(v) },
     }
     out
 }
@@ -32,21 +37,26 @@ fn way_of(v: std.json.Value) -> Way fails { Broken } {
 /// A list of outlines, or with `alone` also one that is not in a list.
 fn ways_of(v: std.json.Value, alone: bool) -> Vec<Way> fails { Broken } {
     let out: Vec<Way> = []
+    if alone && cells(v) > 0 && !is_row(cell(v, 0)?) { out.push(way_of(v)?); return out }
     match v {
         .List { items } => {
-            if alone && items.len() > 0 && !is_row(items[0]) { out.push(way_of(v)?); return out }
-            for i in 0..items.len() { if !is_row(items[i]) { fail broken("") }; out.push(way_of(items[i])?) }
+            for i in 0..items.len() { out.push(way_of(items[i])?) }
         }
+        .Object { .. } => for k in sorted_keys(v) { out.push(way_of(inner(v, k)?)?) },
         .Null => {},
-        _ => fail broken(""),
+        _ => out.push(way_of(v)?),
     }
     out
 }
 
 fn Way.value(w: Way, i: u64) -> f64 fails { Broken } {
-    if i >= w.words.len() || !w.words[i].is_empty() { fail broken("") }
+    if i >= w.words.len() { fail broken("[json.exception.out_of_range.401] array index $i is out of range") }
+    if !w.words[i].is_empty() { fail broken("[json.exception.type_error.302] type must be number, but is ${if w.words[i].starts_with("\t") { w.words[i][1..w.words[i].len()].clone() } else { "string" }}") }
     w.values[i]
 }
+
+/// The `n` numbers after a word.
+fn Way.after(w: Way, i: u64, n: u64) -> Vec<f64> fails { Broken } { let out: Vec<f64> = []; for k in 1..n + 1 { out.push(w.value(i + k)?) }; out }
 
 /// Whether two more numbers follow, after a letter `L`.
 fn Way.more(w: Way, i: u64) -> bool { i + 2 < w.words.len() && w.words[i + 1].is_empty() }
@@ -132,7 +142,8 @@ fn Way.contour(w: Way, tenth: bool = false, error: i64 = 5000) -> Ring fails { B
                 i += 3
             }
             "R" => {
-                let (at, size, angle) = (pro_at(w.value(i + 1)?, w.value(i + 2)?), pt(pro_size(w.value(i + 3)?), pro_size(w.value(i + 4)?)), w.value(i + 5)?)
+                let v5 = w.after(i, 5)?
+                let (at, size, angle) = (pro_at(v5[0], v5[1]), pt(pro_size(v5[2]), pro_size(v5[3])), v5[4])
                 i += 5
                 let round = 0.0
                 if i + 1 < w.words.len() { i += 1; round = w.value(i)? }
@@ -140,7 +151,7 @@ fn Way.contour(w: Way, tenth: bool = false, error: i64 = 5000) -> Ring fails { B
                 let middle = pt((at.x.to_f64() + v.x).to_i64(), (at.y.to_f64() + v.y).to_i64())
                 let radius = std.num.min(pro_size(round).to_f64(), std.num.min(size_of(size.x), size_of(size.y)).to_f64() / 2.0).to_i64()
                 let s = kicad_plot.PolySet.new()
-                s.soft(middle, size, angle, radius, 0.0, [false, false, false, false], 0, error)
+                s.soft(middle, size, angle, radius, 0.0, [false, false, false, false], 0, error, false, true)
                 for path in s.polys { for p in path[0] { ring.point(p) } }
             }
             "ARC" | "CARC" => {
@@ -152,9 +163,10 @@ fn Way.contour(w: Way, tenth: bool = false, error: i64 = 5000) -> Ring fails { B
                 last = end
             }
             "C" => {
-                let to = real(w.value(i + 5)?, w.value(i + 6)?)
+                let v6 = w.after(i, 6)?
+                let to = real(v6[4], v6[5])
                 let first = true
-                for q in kicad_plot.curve_points(pro_at(last.x, last.y), pro_at(w.value(i + 1)?, w.value(i + 2)?), pro_at(w.value(i + 3)?, w.value(i + 4)?), pro_at(to.x, to.y), error) {
+                for q in kicad_plot.curve_points(pro_at(last.x, last.y), pro_at(v6[0], v6[1]), pro_at(v6[2], v6[3]), pro_at(to.x, to.y), error) {
                     let at = pt(nearest(q.x), nearest(q.y))
                     if first { ring.point(at) } else { ring.nodes.push(dot(at)) }
                     first = false
@@ -197,8 +209,9 @@ fn Way.shapes(w: Way, closed: bool) -> Vec<Drawn> fails { Broken } {
                 i += 3
             }
             "R" => {
-                let (x, y, angle) = (w.value(i + 1)?, w.value(i + 2)?, w.value(i + 5)?)
-                let (to_x, to_y) = (x + w.value(i + 3)?, y - w.value(i + 4)?)
+                let v5 = w.after(i, 5)?
+                let (x, y, angle) = (v5[0], v5[1], v5[4])
+                let (to_x, to_y) = (x + v5[2], y - v5[3])
                 i += 5
                 let r = 0.0
                 if i + 1 < w.words.len() { i += 1; r = w.value(i)? }
@@ -247,7 +260,7 @@ fn Way.shapes(w: Way, closed: bool) -> Vec<Drawn> fails { Broken } {
     out
 }
 
-fn way_text(s: str) -> Way fails { Broken } { way_of(std.json.Value.parse(s) catch { _ => fail broken("") })? }
+fn way_text(s: str) -> Way fails { Broken } { way_of(std.json.Value.parse(s) catch { _ => fail unread("data in it is no JSON") })? }
 
 test "outlines and shapes of the professional edition" {
     let w = way_text("[0,0,\"L\",100,0,100,100,\"ARC\",90,0,100,\"L\",0,0]")?

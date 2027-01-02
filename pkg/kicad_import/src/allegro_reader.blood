@@ -46,7 +46,7 @@ fn alg_age(magic: u64) -> Option<u64> fails { Broken } {
     }
     let (family, top) = (magic >> 16, magic >> 24)
     if family <= 0x12 || (top >= 0x0f && top <= 0x12 && family & 0xff == 0) { return .None }
-    fail broken("")
+    fail unread("this version of Allegro is not known")
 }
 
 /// The number at place `i` of a block; 0 is the one with its kind.
@@ -118,7 +118,7 @@ fn Alg.walk(g: Alg, head: u64, tail: u64, by: u64 = 0) -> Vec<AlgBlock> fails { 
         key = if by > 0 { g.w(k, by) } else { g.next(k) }
         if key == tail { break }
         steps += 1
-        if steps > g.blocks.len() { fail broken("") }
+        if steps > g.blocks.len() { fail unread("its items form a ring") }
     }
     out
 }
@@ -225,7 +225,7 @@ fn Alg.fixed_parts(g: Alg) -> u64 { if g.age < 4 { 10 } else if g.age < 6 { 11 }
 
 /// Read the header, strings and blocks in file order, including unkeyed records.
 fn read_alg(move d: Vec<u8>) -> Alg fails { Broken } {
-    if d.len() < 0x508 { fail broken("") }
+    if d.len() < 0x508 { fail unread("the file is cut off") }
     let g = Alg { d: move d, age: 0, a: 0, b: 0, blocks: Map.new(), words: Map.new(), lists: [], layer_lists: [] }
     let magic = le32(g.d, 0)
     let age = alg_age(magic)?
@@ -241,7 +241,7 @@ fn read_alg(move d: Vec<u8>) -> Alg fails { Broken } {
     let name = at
     at += 68 + 4 * (if late { 9 } else { 17 })
     g.unit = g.d[at].to_u64()
-    if g.unit < 1 || g.unit > 5 { fail broken("") }
+    if g.unit < 1 || g.unit > 5 { fail unread("its unit of length is not known") }
     at += 8
     if !late { end = le32(g.d, at + 4); count = le32(g.d, at + 12); at += 16 } else { at += 4 }
     at += 4 * 53
@@ -254,11 +254,11 @@ fn read_alg(move d: Vec<u8>) -> Alg fails { Broken } {
         fail broken("This file was created with $v, which uses a binary format that predates Allegro 16.0 and is not supported by this importer.\n\nTo import this design, open it in Cadence Allegro PCB Editor version 16.0 or later and re-save, then import the resulting file.")
     }
     at = 0x1200
-    if g.d.len() < at { fail broken("") }
+    if g.d.len() < at { fail unread("the file is cut off") }
     for _ in 0..count {
-        if at + 4 >= g.d.len() { fail broken("") }
+        if at + 4 >= g.d.len() { fail unread("the file is cut off") }
         let stop = std.bytes.find_byte(g.d, at + 4, g.d.len(), 0)
-        if stop == g.d.len() { fail broken("") }
+        if stop == g.d.len() { fail unread("the file is cut off") }
         g.words.insert(le32(g.d, at), (at + 4, stop))
         at = (stop + 4) / 4 * 4
     }
@@ -268,7 +268,7 @@ fn read_alg(move d: Vec<u8>) -> Alg fails { Broken } {
         let k = AlgBlock { kind: g.d[at], at }
         if k.kind == 0x27 {
             if end == 0 { return g }
-            if end <= at + 1 || end - 1 > g.d.len() { fail broken("") }
+            if end <= at + 1 || end - 1 > g.d.len() { fail unread("the file is cut off") }
             at = end - 1
             continue
         }

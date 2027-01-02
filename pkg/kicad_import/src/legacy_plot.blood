@@ -1,0 +1,259 @@
+namespace kicad_import
+
+// The settings for plotting in KiCad's boards from before version 4: one line that KiCad reads word by word.
+
+@derive(Eq, Copy)
+enum PlotWord { End, Open, Shut, Number, Quoted, Known, Plain }
+
+const PLOT_FLAGS: [str; 25] = ["disableapertmacros", "usegerberextensions", "usegerberattributes", "usegerberadvancedattributes", "creategerberjobfile", "pngantialias", "plotframeref", "useauxorigin", "pdf_front_fp_property_popups", "pdf_back_fp_property_popups", "pdf_metadata", "pdf_single_document", "dxfpolygonmode", "dxfimperialunits", "dxfusepcbnewfont", "psnegative", "psa4output", "plot_black_and_white", "sketchpadsonfab", "plotpadnumbers", "hidednponfab", "sketchdnponfab", "crossoutdnponfab", "subtractmaskfromsilk", "mirror"]
+/// The other words KiCad knows here.
+const PLOT_KNOWN: [str; 32] = ["dashed_line_dash_ratio", "dashed_line_gap_ratio", "drillshape", "excludeedgelayer", "false", "gerberprecision", "hpglpendiameter", "hpglpennumber", "hpglpenoverlay", "hpglpenspeed", "layerselection", "plot_on_all_layers_selection", "linewidth", "mode", "no", "outputdirectory", "outputformat", "pcbplotparams", "plotfptext", "plotinvisibletext", "plotreference", "plotvalue", "pngdpi", "pscolor", "scaleselection", "svgprecision", "svguseinch", "true", "viasonmask", "yes", "yes", "yes"]
+
+struct PlotLine {
+    d: Vec<u8>, name: str
+    /// Where the next word is looked for, where the last one began and the line KiCad counts.
+    next: u64 = 0, at: u64 = 0, row: u64 = 1
+    kind: PlotWord = PlotWord.Shut, text: Vec<u8> = [], begun: bool = false
+}
+
+fn plot_gap(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0 }
+
+fn PlotLine.wrong(p: PlotLine, what: str, at: u64) -> Broken { broken("$what in '${p.name}', line ${p.row}, offset $at.") }
+fn PlotLine.lacks(p: PlotLine, what: str) -> Broken { p.wrong("Expecting $what", p.at + 1) }
+/// The same with what was there.
+fn PlotLine.got(p: PlotLine, what: str) -> Broken {
+    let it = match p.kind { .End => "end of input", .Open => "(", .Shut => ")", .Number => "number", .Quoted => "quoted string", .Known => leg_text(p.text), .Plain => "symbol" }
+    p.lacks("$what. Got ''$it''")
+}
+
+/// The next word.
+fn PlotLine.step(mut p: PlotLine) fails { Broken } {
+    if p.kind == PlotWord.End { p.at = p.next; return }
+    let i = p.next
+    while i < p.d.len() && plot_gap(p.d[i]) { i += 1 }
+    // A line that begins with this sign says nothing.
+    let silent = !p.begun && i < p.d.len() && p.d[i] == '#'
+    if i >= p.d.len() || silent {
+        // KiCad looks for another line, and stays where it was in this one.
+        if !p.d.is_empty() { p.row = 2 }
+        p.at = 0
+        if silent || !p.begun { p.next = 0 }
+        p.kind = PlotWord.End
+        return
+    }
+    p.begun = true
+    p.text = []
+    p.at = i
+    if p.d[i] == '(' { p.kind = PlotWord.Open; p.next = i + 1; return }
+    if p.d[i] == ')' { p.kind = PlotWord.Shut; p.next = i + 1; return }
+    if p.d[i] == '"' { p.quoted(i + 1)?; return }
+    let end = i
+    while end < p.d.len() && !plot_gap(p.d[end]) && p.d[end] != '(' && p.d[end] != ')' { p.text.push(p.d[end]); end += 1 }
+    p.next = end
+    let word = leg_letters(p.text)
+    p.kind = if plot_number(p.text) { PlotWord.Number } else if PLOT_FLAGS.any({ f => f == word }) || PLOT_KNOWN.any({ f => f == word }) { PlotWord.Known } else { PlotWord.Plain }
+}
+
+/// A word between quotes, which begins at `from`.
+fn PlotLine.quoted(mut p: PlotLine, from: u64) fails { Broken } {
+    let i = from
+    p.at = from
+    while i < p.d.len() {
+        let c = p.d[i]
+        i += 1
+        if c == '"' { p.kind = PlotWord.Quoted; p.next = i; return }
+        if c != '\\' { p.text.push(c); continue }
+        if i >= p.d.len() { break }
+        let k = p.d[i]
+        i += 1
+        match k {
+            '"' | '\\' => p.text.push(k), 'a' => p.text.push(7), 'b' => p.text.push(8), 'f' => p.text.push(12), 'n' => p.text.push(10), 'r' => p.text.push(13), 't' => p.text.push(9), 'v' => p.text.push(11)
+            'x' => {
+                let (v, n): (u64, u64) = (0, 0)
+                while n < 2 && i < p.d.len() && hex_digit(p.d[i]) { v = v * 16 + leg_hex(p.d[i]); i += 1; n += 1 }
+                p.text.push(if n == 0 { 'x' } else { (v & 255).to_u8() })
+            }
+            _ => {
+                i -= 1
+                let (v, n): (u64, u64) = (0, 0)
+                while n < 3 && i < p.d.len() && p.d[i] >= '0' && p.d[i] <= '7' { v = v * 8 + (p.d[i] - '0').to_u64(); i += 1; n += 1 }
+                p.text.push(if n == 0 { '\\' } else { (v & 255).to_u8() })
+            }
+        }
+    }
+    fail p.wrong("Unterminated delimited string", from + p.text.len())
+}
+
+/// Whether a word is a number for KiCad.
+fn plot_number(d: [u8]) -> bool {
+    let (i, some): (u64, bool) = (0, false)
+    if i < d.len() && (d[i] == '-' || d[i] == '+') { i += 1 }
+    while i < d.len() && is_digit(d[i]) { i += 1; some = true }
+    if i < d.len() && d[i] == '.' { i += 1; while i < d.len() && is_digit(d[i]) { i += 1; some = true } }
+    if some && i < d.len() && (d[i] == 'e' || d[i] == 'E') {
+        i += 1
+        some = false
+        if i < d.len() && (d[i] == '-' || d[i] == '+') { i += 1 }
+        while i < d.len() && is_digit(d[i]) { i += 1; some = true }
+    }
+    some && i == d.len()
+}
+
+fn PlotLine.symbol(p: PlotLine) -> bool { p.kind == PlotWord.Quoted || p.kind == PlotWord.Known || p.kind == PlotWord.Plain }
+
+fn PlotLine.flag(mut p: PlotLine) -> bool fails { Broken } {
+    p.step()?
+    if !p.symbol() { fail p.lacks("''symbol''") }
+    let word = leg_letters(p.text)
+    if p.kind == PlotWord.Known && (word == "true" || word == "yes") { return true }
+    if p.kind == PlotWord.Known && (word == "false" || word == "no") { return false }
+    fail p.got("true, false, yes, or no")
+}
+
+/// A whole number, cut to 32 bits before it is held between two others.
+fn PlotLine.whole(mut p: PlotLine, low: i64, high: i64) -> i64 fails { Broken } {
+    p.step()?
+    if p.kind != PlotWord.Number { fail p.lacks("''number''") }
+    let (v, i): (i64, u64) = (0, 0)
+    let below = p.text[0] == '-'
+    if below || p.text[0] == '+' { i = 1 }
+    let much = false
+    while i < p.text.len() && is_digit(p.text[i]) {
+        if v > 900000000000000000 { much = true } else { v = v * 10 + (p.text[i] - '0').to_i64() }
+        i += 1
+    }
+    if much { v = if below { 0 } else { -1 } } else {
+        v = v % 4294967296
+        if below { v = -v }
+        v = wrap_number(v)
+    }
+    held(low, v, high)
+}
+
+fn PlotLine.real(mut p: PlotLine) -> f64 fails { Broken } {
+    p.step()?
+    if p.kind != PlotWord.Number { fail p.lacks("''number''") }
+    let bad = p.wrong("Invalid floating point number", p.at + 1)
+    if p.text[0] == '+' { fail bad }
+    let v = std.num.parse_f64(leg_letters(p.text)) catch { _ => fail bad }
+    if !std.f64.is_finite(v) { fail bad }
+    v
+}
+
+/// The layers of a hexadecimal number, in the numbers KiCad gives them today: the lower and the upper 64.
+fn plot_layers(d: [u8]) -> (u64, u64) {
+    let (bits, n, i): (u64, u64, u64) = (0, 0, d.len())
+    while i > 2 && n < 15 {
+        i -= 1
+        if d[i] == '_' { continue }
+        if !hex_digit(d[i]) { break }
+        bits |= leg_hex(d[i]) << (4 * n)
+        n += 1
+    }
+    let (low, high): (u64, u64) = (0, 0)
+    for k in 0..60u64 {
+        if (bits >> k) & 1 == 0 { continue }
+        let to: u64 = if k == 0 { 0 } else if k < 31 { 2 * k + 2 } else if k == 31 { 2 } else if k == 59 { 37 } else { LEG_LATER[k - 32].to_u64() }
+        if to < 64 { low |= 1u64 << to } else { high |= 1u64 << (to - 64) }
+    }
+    (low, high)
+}
+
+fn plot_hex(v: (u64, u64)) -> str {
+    let out = "0x"
+    let all: str = "0123456789abcdef"
+    let parts: [u64; 4] = [v.1 >> 32, v.1 & 0xffffffff, v.0 >> 32, v.0 & 0xffffffff]
+    for i in 0..4u64 {
+        let part = parts[i]
+        if i > 0 { out.push("_") }
+        for k in 0..8u64 { let c = (part >> (28 - 4 * k)) & 15; out.push(all[c..c + 1]) }
+    }
+    out
+}
+
+fn PlotLine.hex_named(p: PlotLine) -> bool { !p.text.is_empty() && (p.text[0] == '0' || p.text[0] == 'x') }
+
+/// The settings for plotting, all on one line.
+fn Leg.plotting(mut g: Leg) fails { Broken } {
+    let p = PlotLine { d: g.t.rest(13), name: g.t.name.clone() }
+    let out: Map<str, str> = Map.new()
+    // The layers that are plotted on all others.
+    let every: (u64, u64) = (0, 0)
+    while true {
+        p.step()?
+        if p.kind == PlotWord.Shut { break }
+        if p.kind == PlotWord.End { fail p.wrong("Unexpected ''end of input''", p.at + 1) }
+        if p.kind == PlotWord.Open { p.step()? }
+        let key = if p.kind == PlotWord.Known { leg_letters(p.text) } else { "" }
+        if key == "pcbplotparams" { continue }
+        if PLOT_FLAGS.any({ f => f == key }) { out.insert(key, if p.flag()? { "yes" } else { "no" }) }
+        else if key == "layerselection" {
+            p.step()?
+            if p.kind == PlotWord.Number { out.insert(key, "0x00000000_00000000_55555555_555555f5") }
+            else if !p.symbol() { fail p.got("a symbol or number") }
+            else if p.hex_named() { out.insert(key, plot_hex(plot_layers(p.text))) }
+            else { fail p.got("integer or hex layerSelection") }
+        } else if key == "plot_on_all_layers_selection" {
+            p.step()?
+            if p.kind != PlotWord.Number && !p.symbol() { fail p.got("a symbol or number") }
+            if !p.hex_named() { fail p.got("hex plot_on_all_layers_selection") }
+            every = plot_layers(p.text)
+            // One layer that only a rescue uses has no place among them.
+            every.0 &= ~(1u64 << 37)
+        } else if key == "excludeedgelayer" { if !p.flag()? { every.0 |= 1u64 << 25 } }
+        else if key == "gerberprecision" { let v = p.whole(5, 6)?; if v == 5 { out.insert(key, "5") } else { let _ = out.remove(key) } }
+        else if key == "dashed_line_dash_ratio" || key == "dashed_line_gap_ratio" { out.insert(key, real_text(p.real()?)) }
+        else if key == "svgprecision" { out.insert(key, "${p.whole(3, 6)?}") }
+        else if key == "pngdpi" { out.insert(key, "${p.whole(72, 2400)?}") }
+        else if key == "outputformat" { out.insert(key, "${p.whole(0, 6)?}") }
+        else if key == "drillshape" { out.insert(key, "${p.whole(0, 2)?}") }
+        else if key == "scaleselection" { out.insert(key, "${p.whole(0, 4)?}") }
+        else if key == "viasonmask" { g.b.tents = p.flag()? }
+        else if key == "svguseinch" || key == "plotinvisibletext" { let _ = p.flag()? }
+        else if key == "mode" || key == "hpglpennumber" || key == "hpglpenspeed" || key == "hpglpenoverlay" { let _ = p.whole(0, 0)? }
+        else if key == "pscolor" { p.step()?; if !p.symbol() { fail p.lacks("''symbol''") } }
+        else if key == "outputdirectory" {
+            p.step()?
+            if p.kind != PlotWord.Number && !p.symbol() { fail p.got("a symbol or number") }
+            out.insert(key, quoted(leg_text(p.text)))
+        } else {
+            // What KiCad does not know goes up to where it is shut.
+            let depth: i64 = 0
+            p.step()?
+            while p.kind != PlotWord.End {
+                if p.kind == PlotWord.Open { depth -= 1 }
+                if p.kind == PlotWord.Shut { depth += 1; if depth > 0 { break } }
+                p.step()?
+            }
+            continue
+        }
+        p.step()?
+        if p.kind != PlotWord.Shut { fail p.lacks("'')''") }
+    }
+    out.insert("plot_on_all_layers_selection", plot_hex(every))
+    g.b.plot = []
+    let names = out.keys_view().to_vec()
+    names.sort()
+    for n in names { g.b.plot.push((n.clone(), out.lookup(n) ?? "")) }
+}
+
+fn plot_said(line: str) -> Result<Board, Broken> { try read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$SETUP\nPcbPlotParams $line\n$$EndSETUP\n$$EndBOARD\n"), "p.brd") }
+
+fn plot_fails(line: str) -> str { match plot_said(line) { .Ok(_) => "read", .Err(e) => e.what.clone() } }
+
+test "old plot settings: what KiCad says of words that do not fit" {
+    assert plot_fails("(pcbplotparams (mirror true) (mirror)") == "Expecting ''symbol'' in 'p.brd', line 1, offset 38."
+    assert plot_fails("(mirror true) (mirror") == "Expecting ''symbol'' in 'p.brd', line 2, offset 1."
+    assert plot_fails("(mirror \"true\")") == "Expecting true, false, yes, or no. Got ''quoted string'' in 'p.brd', line 1, offset 11."
+    assert plot_fails("(mirror true false)") == "Expecting '')'' in 'p.brd', line 1, offset 15."
+    assert plot_fails("(mirror true) # x") == "Unexpected ''end of input'' in 'p.brd', line 2, offset 19."
+    assert plot_fails("(outputdirectory \"a)") == "Unterminated delimited string in 'p.brd', line 1, offset 22."
+    assert plot_fails("(plot_on_all_layers_selection 5)") == "Expecting hex plot_on_all_layers_selection. Got ''number'' in 'p.brd', line 1, offset 32."
+    assert plot_fails("(pcbplotparams (mode 1.5) (nothing 1 2 (a b) 3) (pscolor 5))") == "Expecting ''symbol'' in 'p.brd', line 1, offset 59."
+}
+
+test "old plot settings: layers in KiCad's numbers of today" {
+    assert plot_hex(plot_layers(std.bytes.of_str("0x00000000_00000001"))) == "0x00000000_00000000_00000000_00000001"
+    assert plot_hex(plot_layers(std.bytes.of_str("0x0000030_80000001"))) == "0x00000000_00000000_00000000_000000a5"
+    assert plot_hex(plot_layers(std.bytes.of_str("x"))) == "0x00000000_00000000_00000000_00000000"
+}

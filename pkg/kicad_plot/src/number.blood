@@ -8,6 +8,7 @@ pub fn push_fixed(mut out: std.bytes.Bytes, v: f64, digits: u64) {
         out.push_byte('-')
         a = -v
     }
+    if digits > 17 { kicad_sexpr.push_long(mut out, a, digits); return }
     let whole = std.f64.floor(a)
     let frac = a - whole
     let scale: f64 = 1.0
@@ -48,4 +49,6 @@ test "decimals round like printf" {
     assert fixed_text(1.00005, 4) == "1.0001" && fixed_text(2.675, 2) == "2.67"
     assert fixed_text(-0.00001, 4) == "-0.0000" && fixed_text(9.99996, 4) == "10.0000"
     assert fixed_text(0.03125, 4) == "0.0312" && fixed_text(297.0, 4) == "297.0000"
+    assert fixed_text(10000000.0 / 25400000.0, 60) == "0.393700787401574825441485927512985654175281524658203125000000"
+    assert fixed_text(9.999999999999999999999, 18) == "10.000000000000000000" && fixed_text(0.5, 20) == "0.50000000000000000000"
 }

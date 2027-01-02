@@ -58,7 +58,7 @@ fn PbFile.read_picture(mut p: PbFile, i: u64) fails { Broken } {
     let size = pt(size_of(right - left), size_of(top - bottom))
     let pic = PbPicture { src: src.clone(), sheet: item.sheet, kind: "", data: [], at: pt(left + (right - left) / 2, top + (bottom - top) / 2), size, extent: item.extent, flip_x: right < left, flip_y: bottom < top }
     // An object that does not open is KiCad's to describe.
-    let c = open_compound(p.d[item.at..item.at + item.len].to_vec()) catch { _ => fail broken("") }
+    let c = open_compound(p.d[item.at..item.at + item.len].to_vec()) catch { _ => fail unread("an object placed in it cannot be read") }
     if pb_picture_in(c) is .Some((kind, data)) { pic.kind = kind; pic.data = data } else { p.note(src, "embedded OLE object has no supported BMP, DIB, or WMF stream") }
     if size.x == 0 || size.y == 0 {
         pic.kind = ""
@@ -101,18 +101,18 @@ fn PbBuild.picture(mut b: PbBuild, q: PbPicture) -> str fails { Broken } {
         return ""
     }
     let box = pt(pb_unit(q.size.x), pb_unit(q.size.y))
-    if box.x <= 0 || box.y <= 0 { fail broken("") }
+    if box.x <= 0 || box.y <= 0 { fail unread("a picture in it cannot be read") }
     let (w, dpi) = (0i64, 300i64)
     if drawn is .Some(p) { w = p.k.w.to_i64() } else {
-        let f = facts ?? fail broken("")
+        let f = facts ?? fail unread("a picture in it cannot be read")
         w = f.0
         dpi = f.2
         // KiCad stretches the picture to the shape of its box, but only one that is turned over is written anew.
-        if q.flip_x || q.flip_y { drawn = .Some(kicad_plot.read_loose(data) ?? fail broken("")) }
+        if q.flip_x || q.flip_y { drawn = .Some(kicad_plot.read_loose(data) ?? fail unread("a picture in it cannot be read")) }
     }
     if drawn is .Some(p) {
         let lines = pb_lines(w, box)
-        if lines > 32767 { fail broken("") }
+        if lines > 32767 { fail unread("a picture in it cannot be read") }
         data = kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.resized(p, w.to_u64(), lines.to_u64()), q.flip_x, q.flip_y))
     }
     let wide = box.x

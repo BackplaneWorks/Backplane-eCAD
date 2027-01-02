@@ -15,6 +15,13 @@ fn Reach4.meet(mut r: Reach4, x: i64, y: i64) {
     r.x0 = std.num.min(r.x0, x); r.x1 = std.num.max(r.x1, x); r.y0 = std.num.min(r.y0, y); r.y1 = std.num.max(r.y1, y)
 }
 fn Reach4.around(mut r: Reach4, a: kicad_plot.P, b: kicad_plot.P, room: i64) {
+    // A box cannot shrink to less than its middle.
+    if room < 0 && (-2 * room > size_of(a.x - b.x) || -2 * room > size_of(a.y - b.y)) {
+        let x = std.num.max(0i64, size_of(a.x - b.x) / 2 + room)
+        let y = std.num.max(0i64, size_of(a.y - b.y) / 2 + room)
+        r.meet((a.x + b.x) / 2 - x, (a.y + b.y) / 2 - y); r.meet((a.x + b.x) / 2 + x, (a.y + b.y) / 2 + y)
+        return
+    }
     r.meet(std.num.min(a.x, b.x) - room, std.num.min(a.y, b.y) - room)
     r.meet(std.num.max(a.x, b.x) + room, std.num.max(a.y, b.y) + room)
 }
@@ -37,7 +44,7 @@ fn Layers.over(s: Layers, copper: i64) -> Layers {
 fn Layers.over_on(s: Layers, copper: i64) -> Layers { s.less(s.on(copper)).either(s.on(copper).over(copper)) }
 
 /// The layers a board with that much copper has.
-fn Layers.on(s: Layers, copper: i64) -> Layers { s.less(ALL_COPPER).either(s.both(layers_of(copper_of(copper)))) }
+fn Layers.on(s: Layers, copper: i64) -> Layers { s.less(ANY_COPPER).either(s.both(layers_of(copper_of(copper)))) }
 
 fn sided(k: i64) -> bool { is_copper(k) || (k >= 1 && k <= 15) || (k >= B_YARD && k <= F_FAB) }
 
@@ -74,6 +81,7 @@ fn Drawn.laid(d: Drawn, f: Foot, copper: i64) -> Drawn {
         if d.form == Form.Arc { let first = out.a; out.a = out.b; out.b = first }
     }
     for i in 0..d.rings.len() { out.rings[i] = d.rings[i].laid(f) }
+    for i in 0..d.others.len() { out.others[i] = d.others[i].laid(f) }
     out
 }
 
@@ -165,26 +173,31 @@ fn Foot.laid(f: Foot, copper: i64) -> Foot {
     out
 }
 
-fn Reach4.drawing(mut r: Reach4, d: Drawn) {
+/// A radius as KiCad has it: never nothing, nor more than half its whole numbers.
+fn reach_of(v: f64) -> i64 { std.num.max(1, nearest(std.f64.min(v, 1073741823.5))) }
+
+/// The room a drawing takes. `kept` when an arc still has the centre it was given.
+fn Reach4.drawing(mut r: Reach4, d: Drawn, kept: bool = false) {
     let own = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
     match d.form {
         .Line | .Box => { own.meet(d.a.x, d.a.y); own.meet(d.b.x, d.b.y) }
-        .Circle => { let s = nearest(length(minus(d.b, d.a))); own.meet(d.a.x - s, d.a.y - s); own.meet(d.a.x + s, d.a.y + s) }
-        .Poly => { for ring in d.rings { for p in ring.points() { own.meet(p.x, p.y) } } }
+        .Circle => { let s = reach_of(length(minus(d.b, d.a))); own.meet(d.a.x - s, d.a.y - s); own.meet(d.a.x + s, d.a.y + s) }
+        .Poly => { for some in [d.rings.clone(), d.others.clone()] { for ring in some { for p in ring.points() { own.meet(p.x, p.y) } } } }
         .Curve => { for q in kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, 5000) { own.meet(nearest(q.x), nearest(q.y)) } }
         .Arc => {
             own.meet(d.a.x, d.a.y); own.meet(d.b.x, d.b.y)
             let at = kicad_plot.whole_center(d.a, d.m, d.b)
             let c = pt(nearest(at.x), nearest(at.y))
+            if kept { c = d.c ?? c }
             let (from, to) = (turned(bearing_of(minus(d.a, c))), turned(bearing_of(minus(d.b, c))))
             // Which way round it goes shows in the point between.
             let half = turned(bearing_of(minus(d.m, c)))
             let straight = if to > from { half > from && half < to } else { half > from || half < to }
             if !straight { let t = from; from = to; to = t }
             // KiCad has the arcs run one way round, and takes the radius where they start.
-            let s = nearest(length(minus(if straight { d.a } else { d.b }, c)))
+            let s = reach_of(length(minus(if straight { d.a } else { d.b }, c)))
             let ways: [(f64, i64, i64); 4] = [(0.0, s, 0), (90.0, 0, s), (180.0, -s, 0), (270.0, 0, -s)]
-            for w in ways { if (if to > from { from < w.0 && to > w.0 } else { from < w.0 || to > w.0 }) { own.meet(c.x + w.1, c.y + w.2) } }
+            for w in ways { if (if to > from { from < w.0 && to > w.0 } else { from < w.0 || to > w.0 }) { own.meet(low_32(c.x + w.1), low_32(c.y + w.2)) } }
         }
     }
     if own.any { let room = std.num.max(0, d.width) / 2; r.around(pt(own.x0, own.y0), pt(own.x1, own.y1), room) }
@@ -212,11 +225,15 @@ fn Reach4.pad(mut r: Reach4, p: Pad) {
             else { for c in [pt(-half.x, half.y), pt(half.x, half.y), pt(half.x, -half.y), pt(-half.x, -half.y)] { let q = plus(at, turned_by(c, p.angle)); r.around(q, q, round) } }
         }
         for d in l.parts {
-            for ring in d.rings { for c in ring.points() { let q = plus(at, turned_by(c, p.angle)); r.around(q, q, d.width / 2) } }
+            let some = false
+            for ring in d.rings { for c in ring.points() { some = true; let q = plus(at, turned_by(c, p.angle)); r.around(q, q, d.width / 2) } }
+            // To KiCad a shape without a point is a point at the very zero of the board.
+            if d.form == Form.Poly && !some { r.meet(0, 0) }
             if d.form != Form.Poly { let q = d.clone(); q.turn(pt(0, 0), p.angle); q.shift(at); r.drawing(q) }
         }
     }
-    if p.drill.x > 0 {
+    // A hole of no size is there all the same, and a slot can have length alone.
+    if p.drill.x >= 0 && p.drill.y >= 0 {
         let half = pt(p.drill.x / 2, p.drill.y / 2)
         let w = if p.slot { std.num.min(half.x, half.y) } else { half.x }
         let way = if p.slot { turned_by(pt(half.x - w, half.y - w), p.angle) } else { pt(0, 0) }
@@ -405,9 +422,19 @@ fn same_settings(a: Pad, b: Pad, copper: i64) -> bool {
     true
 }
 
-fn same_zone(a: Zone, b: Zone) -> bool {
+/// Whether a zone of a part lies on the layers of the one in the library, of which only those count that the board has.
+/// Layers between are free to be more when the library's has the first of them.
+fn same_zone_layers(library: Layers, placed: Layers, copper: i64) -> bool {
+    let on = library.on(copper)
+    if !library.has(IN1_CU) { return on.same(placed) }
+    if !on.less(ANY_COPPER).same(placed.less(ANY_COPPER)) || on.has(F_CU) != placed.has(F_CU) || on.has(B_CU) != placed.has(B_CU) { return false }
+    !on.less(placed).list().any({ k => is_inner(k) })
+}
+
+/// `a` is the library's, `b` that of a part on a board with so much copper.
+fn same_zone(a: Zone, b: Zone, copper: i64) -> bool {
     if a.priority != b.priority || a.rule != b.rule || a.no_vias != b.no_vias || a.no_tracks != b.no_tracks || a.no_pour != b.no_pour || a.no_pads != b.no_pads || a.no_parts != b.no_parts { return false }
-    if !a.layers.same(b.layers) || a.join != b.join || a.clear != b.clear || a.gap != b.gap || a.spoke != b.spoke || a.thin != b.thin { return false }
+    if !same_zone_layers(a.layers, b.layers, copper) || a.join != b.join || a.clear != b.clear || a.gap != b.gap || a.spoke != b.spoke || a.thin != b.thin { return false }
     if a.name != b.name || a.islands != b.islands || a.least != b.least || a.hatch_least != b.hatch_least || a.ease != b.ease || a.ease_by != b.ease_by { return false }
     if a.hatched != b.hatched || a.hatch != b.hatch || a.hatch_gap != b.hatch_gap || a.hatch_turn != b.hatch_turn || a.rings.len() != b.rings.len() { return false }
     for i in 0..a.rings.len() { if a.rings[i].marked().len() != b.rings[i].marked().len() || !same_ring(a.rings[i], b.rings[i]) { return false } }
@@ -478,17 +505,17 @@ fn Flat.same(a: Flat, b: Flat, copper: i64) -> bool {
     // The settings a library replaces are compared with the library's footprint as it was turned before.
     let was = a.pads_in_turn(b.back, a.at, if a.back != b.back { -a.angle } else { a.angle })
     for i in 0..f.pads.len() { if was[i] != x[i] && !same_settings(f.pads[was[i]], g.pads[y[i]], copper) { return false } }
-    same_zones(f.zones, g.zones)
+    same_zones(f.zones, g.zones, copper)
 }
 
 /// Coincident keepouts can have different restrictions and arrive in any order.
 /// Find a one-to-one match. Rounding tolerance can give a zone several candidates,
 /// so a previously paired zone may need to move to another compatible slot.
-fn same_zones(left: [Zone], right: [Zone]) -> bool {
+fn same_zones(left: [Zone], right: [Zone], copper: i64) -> bool {
     let n = left.len()
     if n != right.len() { return false }
     let ordered = true
-    for i in 0..n { if !same_zone(left[i], right[i]) { ordered = false; break } }
+    for i in 0..n { if !same_zone(left[i], right[i], copper) { ordered = false; break } }
     if ordered { return true }
     let owner: Vec<u64> = []
     let slot: Vec<u64> = []
@@ -503,7 +530,7 @@ fn same_zones(left: [Zone], right: [Zone]) -> bool {
             let i = queue[next]
             next += 1
             for j in 0..n {
-                if parent[j] != n || !same_zone(left[i], right[j]) { continue }
+                if parent[j] != n || !same_zone(left[i], right[j], copper) { continue }
                 parent[j] = i
                 if owner[j] == n { free = j; break }
                 queue.push(owner[j])
@@ -526,13 +553,15 @@ test "Imported zones pair once each despite order and overlapping tolerances" {
     let b = a.clone()
     b.no_tracks = false
     b.no_vias = true
-    assert same_zones([a.clone(), b.clone()], [b.clone(), a.clone()])
-    assert !same_zones([a.clone(), a.clone()], [a.clone(), b.clone()])
+    assert same_zones([a.clone(), b.clone()], [b.clone(), a.clone()], 2)
+    assert !same_zones([a.clone(), a.clone()], [a.clone(), b.clone()], 2)
+    // On a board without copper none is the same, not even as itself.
+    assert !same_zones([a.clone()], [a.clone()], 0)
     let c = a.clone()
     c.rings[0].shift(pt(10, 0))
     let d = a.clone()
     d.rings[0].shift(pt(-10, 0))
-    assert same_zones([a.clone(), c.clone()], [a.clone(), d.clone()])
+    assert same_zones([a.clone(), c.clone()], [a.clone(), d.clone()], 2)
 }
 
 /// A name a file can have, and that no other has, however the letters are cased.
@@ -551,13 +580,19 @@ fn free_name(name: str, mut taken: Set<str>) -> str {
 /// One footprint of the library: its name there, and what its file says. Its letters are those of the place in `text`.
 pub struct Item { name: str, text: str }
 
+/// What copying a pad changes in KiCad: a round one gets as high as it is wide, round corners of no size go.
+fn Land.copied(mut l: Land) {
+    if l.look == Look.Circle { l.size.y = l.size.x }
+    if l.look == Look.Soft && l.ratio == 0.0 { l.look = Look.Box }
+}
+
 /// A footprint as its file in a library has it, `at` being the place its texts are drawn for.
-fn Board.library_item(b: Board, f: Foot, name: str, at: kicad_plot.P, kept: [Kept]) -> Item {
+fn Board.library_item(b: Board, f: Foot, name: str, at: kicad_plot.P, kept: [Kept], own_reference: bool = false) -> Item {
     let s = Sheet { out: std.bytes.Bytes.new() }
     let own = f.clone()
     own.lib = ""
     own.name = name.clone()
-    own.reference.text = "REF**"
+    if !own_reference { own.reference.text = "REF**" }
     own.locked = false
     own.at = at
     for t in 0..own.drawn.len() { own.drawn[t].settle_corners(); own.drawn[t].shift(own.at) }
@@ -567,7 +602,7 @@ fn Board.library_item(b: Board, f: Foot, name: str, at: kicad_plot.P, kept: [Kep
         // What a copy of a pad loses in KiCad, and what it says of its layers.
         for l in 0..own.pads[t].lands.len() { if own.pads[t].lands[l].join.is_none() { own.pads[t].lands[l].join = .Some(-1) } }
         if own.pads[t].mount == Mount.Smd { own.pads[t].drill = pt(0, 0); own.pads[t].slot = false }
-        for l in 0..own.pads[t].lands.len() { if own.pads[t].lands[l].look == Look.Circle { own.pads[t].lands[l].size.y = own.pads[t].lands[l].size.x } }
+        for l in 0..own.pads[t].lands.len() { own.pads[t].lands[l].copied() }
     }
     for t in 0..own.zones.len() {
         // Flipping a placed zone maps only the copper layers present on its board.

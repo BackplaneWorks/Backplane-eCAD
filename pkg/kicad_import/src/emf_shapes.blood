@@ -632,7 +632,8 @@ fn NanoReader.letters(mut r: NanoReader, v: [u8], mut fonts: EmfFonts) fails { E
         r.y += at[3]
         let higher: f32 = g.tall.to_f64().to_f32() / all
         let o = (try fonts.files[i].outline(g.g)).ok() ?? fail .Beyond
-        r.outline(o, r.x, r.y - higher)
+        let over: f32 = g.right.to_f64().to_f32() / all
+        r.outline(o, r.x + over, r.y - higher)
         r.shape()
         let on: f32 = g.wide.to_f64().to_f32() / all
         r.x += on

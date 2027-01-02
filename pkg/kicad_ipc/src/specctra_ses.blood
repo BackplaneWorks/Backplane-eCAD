@@ -224,12 +224,12 @@ priv fn ses_parse_and_build(
                 let updated = in_library(cur_text, d.version)
                 if side == "front" {
                     if on_back {
-                        if fp_flip_sexpr(updated, 2) is .Some(flipped) { updated = move flipped }
+                        if fp_flip_sexpr(updated, 2, d.version) is .Some(flipped) { updated = move flipped }
                     }
                     if set_fp_pose_sexpr(updated, pt.x, pt.y, norm180(rot)) is .Some(posed) { updated = move posed }
                 } else {
                     if !on_back {
-                        if fp_flip_sexpr(updated, 2) is .Some(flipped) { updated = move flipped }
+                        if fp_flip_sexpr(updated, 2, d.version) is .Some(flipped) { updated = move flipped }
                     }
                     if set_fp_pose_sexpr(updated, pt.x, pt.y, norm180(rot + 180.0)) is .Some(posed) { updated = move posed }
                 }

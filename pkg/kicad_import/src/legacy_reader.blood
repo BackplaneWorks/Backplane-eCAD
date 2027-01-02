@@ -4,10 +4,13 @@ namespace kicad_import
 // earlier lines left behind their end, which is cut into words in place and sometimes read past its end.
 
 const LEG_ROOM: u64 = 5000
-const LEG_MOST: f64 = 1000000000.0
+/// The longest line KiCad takes.
+const LEG_LONGEST: u64 = 16000000
 
 struct LegText {
-    d: Vec<u8>, at: u64 = 0, line: Vec<u8>, known: u64 = 0, n: i64 = 0, name: str
+    d: Vec<u8>, at: u64 = 0, line: Vec<u8>, n: i64 = 0, name: str
+    /// The ids that the file has in full, for `stamp`.
+    ids: Vec<str> = []
     /// Nanometres to a unit of the file.
     unit: f64 = 2540.0
 }
@@ -23,20 +26,23 @@ fn LegText.next(mut t: LegText) -> bool fails { Broken } {
     let from = t.at
     while t.at < t.d.len() {
         let c = t.d[t.at]
-        if t.at - from >= LEG_ROOM - 1 { fail broken("") }
+        if t.at - from + 1 >= t.line.len() { t.line.push(0) }
         t.line[t.at - from] = c
         t.at += 1
         if c == '\n' { break }
+        if t.at - from >= LEG_LONGEST { fail broken("Maximum line length exceeded") }
     }
     let n = t.at - from
     t.line[n] = 0
-    t.known = std.num.max(t.known, n + 1)
     t.n += 1
     n > 0
 }
 
-/// A byte of the line. What was never read is left to KiCad.
-fn LegText.byte(t: LegText, i: u64) -> u8 fails { Broken } { if i >= t.known { fail broken("") }; t.line[i] }
+/// A byte of the line, 0 past all that was ever read.
+fn LegText.byte(t: LegText, i: u64) -> u8 { if i >= t.line.len() { 0 } else { t.line[i] } }
+
+/// What is said of a word that is not there, where KiCad stops short.
+fn LegText.lacks(t: LegText, what: str) -> Broken { broken("Missing $what in file: '${t.name}'\nline: ${t.n}") }
 
 fn leg_gap(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
 fn leg_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
@@ -51,32 +57,32 @@ fn LegText.starts(t: LegText, word: str) -> bool {
 fn LegText.is(t: LegText, word: str) -> bool { t.starts(word) && (t.line[word.len()] == 0 || leg_gap(t.line[word.len()])) }
 
 /// The next word from `at` on, which ends there from now on. `save` is where the one after it starts.
-fn LegText.token(mut t: LegText, at: u64, mut save: u64) -> Option<u64> fails { Broken } {
+fn LegText.token(mut t: LegText, at: u64, mut save: u64) -> Option<u64> {
     let i = at
-    while leg_gap(t.byte(i)?) { i += 1 }
-    if t.byte(i)? == 0 { save = i; return .None }
+    while leg_gap(t.byte(i)) { i += 1 }
+    if t.byte(i) == 0 { save = i; return .None }
     let from = i
-    while t.byte(i)? != 0 && !leg_gap(t.byte(i)?) { i += 1 }
-    if t.byte(i)? == 0 { save = i } else { t.line[i] = 0; save = i + 1 }
+    while t.byte(i) != 0 && !leg_gap(t.byte(i)) { i += 1 }
+    if t.byte(i) == 0 { save = i } else { t.line[i] = 0; save = i + 1 }
     .Some(from)
 }
 
 /// What stands from `at` to the end.
-fn LegText.rest(t: LegText, at: u64) -> Vec<u8> fails { Broken } {
+fn LegText.rest(t: LegText, at: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     let i = at
-    while t.byte(i)? != 0 { out.push(t.byte(i)?); i += 1 }
+    while t.byte(i) != 0 { out.push(t.byte(i)); i += 1 }
     out
 }
 
 /// The same without spaces around it, which are gone from the line too.
-fn LegText.purged(mut t: LegText, at: u64) -> Vec<u8> fails { Broken } {
+fn LegText.purged(mut t: LegText, at: u64) -> Vec<u8> {
     let from = at
-    while leg_space(t.byte(from)?) { from += 1 }
+    while leg_space(t.byte(from)) { from += 1 }
     let end = from
-    while t.byte(end)? != 0 { end += 1 }
-    while end > from && leg_space(t.byte(end - 1)?) { end -= 1; t.line[end] = 0 }
-    t.rest(from)?
+    while t.byte(end) != 0 { end += 1 }
+    while end > from && leg_space(t.byte(end - 1)) { end -= 1; t.line[end] = 0 }
+    t.rest(from)
 }
 
 /// Bytes as a text: UTF-8, or else a letter each.
@@ -92,11 +98,11 @@ fn leg_letters(d: [u8]) -> str {
 }
 
 /// The text between quotes after `at`, and where KiCad is after it. `room` is that of the buffer KiCad copies it to, 0 for any.
-fn LegText.quoted(t: LegText, at: u64, room: u64) -> (Vec<u8>, u64) fails { Broken } {
+fn LegText.quoted(t: LegText, at: u64, room: u64) -> (Vec<u8>, u64) {
     let out: Vec<u8> = []
     let (i, inside) = (at, false)
     while true {
-        let c = t.byte(i)?
+        let c = t.byte(i)
         i += 1
         if c == 0 || (room > 0 && out.len() + 1 >= room) { break }
         if c == '"' {
@@ -104,7 +110,7 @@ fn LegText.quoted(t: LegText, at: u64, room: u64) -> (Vec<u8>, u64) fails { Brok
             inside = true
         } else if inside {
             if c == '\\' {
-                c = t.byte(i)?
+                c = t.byte(i)
                 i += 1
                 if c == 0 { break }
                 if c != '"' && c != '\\' { out.push('\\') }
@@ -116,73 +122,107 @@ fn LegText.quoted(t: LegText, at: u64, room: u64) -> (Vec<u8>, u64) fails { Brok
     (out, i)
 }
 
-fn LegText.words(t: LegText, at: u64, room: u64) -> str fails { Broken } { leg_text(t.quoted(at, room)?.0) }
+fn LegText.words(t: LegText, at: u64, room: u64) -> str { leg_text(t.quoted(at, room).0) }
 
-/// A whole number and where it ends, 0 when there is none.
-fn LegText.int(t: LegText, at: u64) -> (i64, u64) fails { Broken } {
+/// A whole number and where it ends, 0 when there is none. Of a large one KiCad keeps the lower half.
+fn LegText.int(t: LegText, at: u64) -> (i64, u64) {
     let i = at
-    while leg_space(t.byte(i)?) { i += 1 }
-    let below = t.byte(i)? == '-'
-    if below || t.byte(i)? == '+' { i += 1 }
-    if !is_digit(t.byte(i)?) { return (0, at) }
-    let v: i64 = 0
-    while is_digit(t.byte(i)?) {
-        v = v * 10 + (t.byte(i)? - '0').to_i64()
-        if v > 2147483647 { fail broken("") }
+    while leg_space(t.byte(i)) { i += 1 }
+    let below = t.byte(i) == '-'
+    if below || t.byte(i) == '+' { i += 1 }
+    if !is_digit(t.byte(i)) { return (0, at) }
+    let (v, over): (u64, bool) = (0, false)
+    while is_digit(t.byte(i)) {
+        let d = (t.byte(i) - '0').to_u64()
+        if v > (0x7fffffffffffffff - d) / 10 { over = true } else { v = v * 10 + d }
         i += 1
     }
-    (if below { -v } else { v }, i)
+    // The largest and the smallest number of 64 bits.
+    if over { return (if below { 0 } else { -1 }, i) }
+    let low = (v & 0xffffffff).to_i64()
+    if below { low = -low }
+    if low > 2147483647 { low -= 4294967296 } else if low < -2147483648 { low += 4294967296 }
+    (low, i)
 }
 
-/// The lower half of a number in hexadecimal digits, of up to sixteen.
-fn LegText.hex(t: LegText, at: u64) -> u64 fails { Broken } {
+/// The lower half of a number in hexadecimal digits, and where it ends.
+fn LegText.hex_on(t: LegText, at: u64) -> (u64, u64) {
     let i = at
-    while leg_space(t.byte(i)?) { i += 1 }
-    if t.byte(i)? == '-' || t.byte(i)? == '+' { fail broken("") }
-    if t.byte(i)? == '0' && small(t.byte(i + 1)?) == 'x' && hex_digit(t.byte(i + 2)?) { i += 2 }
-    let v: u64 = 0
-    while hex_digit(t.byte(i)?) {
-        if v >> 60 != 0 { fail broken("") }
-        v = v << 4 | leg_hex(t.byte(i)?)
+    while leg_space(t.byte(i)) { i += 1 }
+    let below = t.byte(i) == '-'
+    if below || t.byte(i) == '+' { i += 1 }
+    if t.byte(i) == '0' && small(t.byte(i + 1)) == 'x' && hex_digit(t.byte(i + 2)) { i += 2 }
+    if !hex_digit(t.byte(i)) { return (0, at) }
+    let (v, over): (u64, bool) = (0, false)
+    while hex_digit(t.byte(i)) {
+        if v >> 60 != 0 { over = true } else { v = v << 4 | leg_hex(t.byte(i)) }
         i += 1
     }
-    v & 0xffffffff
+    if over { return (0xffffffff, i) }
+    let low = v & 0xffffffff
+    (if below && low != 0 { 4294967296 - low } else { low }, i)
 }
+
+fn LegText.hex(t: LegText, at: u64) -> u64 { t.hex_on(at).0 }
 
 fn leg_hex(c: u8) -> u64 { (if is_digit(c) { c - '0' } else { small(c) - 'a' + 10 }).to_u64() }
 
-/// A number without an exponent and where it ends.
+/// Whether these letters, small or not, stand from `i` on.
+fn LegText.spells(t: LegText, i: u64, word: str) -> bool {
+    for k in 0..word.len() { if small(t.byte(i + k)) != word.byte(k) { return false } }
+    true
+}
+
+/// A number without an exponent and where it ends. It may be without end or none at all.
 fn LegText.real(t: LegText, at: u64) -> (f64, u64) fails { Broken } {
     let i = at
-    while leg_space(t.byte(i)?) { i += 1 }
+    while leg_space(t.byte(i)) { i += 1 }
     let out = std.bytes.Bytes.new()
-    if t.byte(i)? == '-' { out.push_byte('-'); i += 1 }
-    let first = small(t.byte(i)?)
-    // KiCad knows words for numbers without end.
-    if first == 'n' && small(t.byte(i + 1)?) == 'a' && small(t.byte(i + 2)?) == 'n' {
-        let after = t.byte(i + 3)?
-        if after == 0 || leg_space(after) { return (0.0, i + 3) }
-    }
-    if first == 'i' || first == 'n' { fail broken("") }
-    let digits: u64 = 0
+    let below = t.byte(i) == '-'
+    if below { i += 1 }
+    let from = i
     out.push_byte('0')
-    while is_digit(t.byte(i)?) { out.push_byte(t.byte(i)?); i += 1; digits += 1 }
-    if t.byte(i)? == '.' {
+    let (digits, some): (u64, bool) = (0, false)
+    while is_digit(t.byte(i)) { if t.byte(i) != '0' { some = true }; if some { out.push_byte(t.byte(i)) }; i += 1; digits += 1 }
+    if t.byte(i) == '.' {
         i += 1
-        if is_digit(t.byte(i)?) { out.push_byte('.') }
-        while is_digit(t.byte(i)?) { out.push_byte(t.byte(i)?); i += 1; digits += 1 }
+        if is_digit(t.byte(i)) { out.push_byte('.') }
+        while is_digit(t.byte(i)) { if t.byte(i) != '0' { some = true }; out.push_byte(t.byte(i)); i += 1; digits += 1 }
     }
-    if digits == 0 { fail broken("Invalid floating point number in file: '${t.name}'\nline: ${t.n}, offset: ${at + 1}") }
-    if digits > 300 { fail broken("") }
-    (std.num.parse_f64((move out).into_str_lossy()) catch { _ => fail broken("") }, i)
+    let endless: f64 = 1e308 * 10.0
+    if digits == 0 {
+        if t.spells(from, "nan") {
+            let end = from + 3
+            if t.byte(end) == '(' {
+                let k = end + 1
+                while hex_digit(t.byte(k)) || (small(t.byte(k)) >= 'a' && small(t.byte(k)) <= 'z') || t.byte(k) == '_' { k += 1 }
+                if t.byte(k) == ')' { end = k + 1 }
+            }
+            return (no_number(below), end)
+        }
+        if t.spells(from, "inf") { return (if below { 0.0 - endless } else { endless }, from + (if t.spells(from, "infinity") { 8 } else { 3 })) }
+        fail t.no_number(at)
+    }
+    let v = std.num.parse_f64((move out).into_str_lossy()) catch { _ => fail t.no_number(at) }
+    // One too large or too small for its digits is none either.
+    if !std.f64.is_finite(v) || (some && v == 0.0) { fail t.no_number(at) }
+    (if below { -v } else { v }, i)
+}
+
+fn LegText.no_number(t: LegText, at: u64) -> Broken { broken("Invalid floating point number in file: '${t.name}'\nline: ${t.n}, offset: ${at + 1}") }
+
+/// A length in nanometres, as far as KiCad's numbers go.
+fn LegText.length(t: LegText, v: f64) -> i64 {
+    let n = v * t.unit
+    // What is no number is 0.
+    if n != n { return 0 }
+    nearest(std.f64.max(-2147483648.0, std.f64.min(n, 2147483647.0)))
 }
 
 /// A length in nanometres and where it ends.
 fn LegText.size(t: LegText, at: u64) -> (i64, u64) fails { Broken } {
     let (v, end) = t.real(at)?
-    v *= t.unit
-    if std.f64.abs(v) > LEG_MOST { fail broken("") }
-    (nearest(v), end)
+    (t.length(v), end)
 }
 
 /// `n` raw numbers in a row and where they end (validating syntax before range checks).
@@ -202,65 +242,85 @@ fn LegText.sizes(t: LegText, at: u64, n: u64) -> (Vec<i64>, u64) fails { Broken 
 /// An angle, which is in tenths of a degree, and where it ends.
 fn LegText.angle(t: LegText, at: u64) -> (f64, u64) fails { Broken } {
     let (v, end) = t.real(at)?
-    if std.f64.abs(v) > 1000000.0 { fail broken("") }
     (v / 10.0, end)
 }
 
 /// The number a text starts with as C reads it, 0 for none.
-fn LegText.lead_real(t: LegText, at: u64) -> f64 fails { Broken } {
-    let i = at
-    while leg_space(t.byte(i)?) { i += 1 }
-    let out = std.bytes.Bytes.new()
-    while true {
-        let c = t.byte(i)?
-        if c == 0 || leg_gap(c) { break }
-        if !is_digit(c) && c != '.' && c != '-' { fail broken("") }
-        out.push_byte(c)
-        i += 1
-    }
-    let s = (move out).into_str_lossy()
-    if s.is_empty() { return 0.0 }
-    std.num.parse_f64(s) catch { _ => fail broken("") }
+fn LegText.lead_real(t: LegText, at: u64) -> f64 {
+    let word = leg_letters(t.rest(at))
+    if c_real(word) is .Some(v) { return v }
+    // One with too many digits has no end.
+    let (v, n) = number_up_to(trimmed(word), std.f64.from_bits(0x7ff0000000000000u64))
+    if n == 0 { 0.0 } else { v }
 }
 
-/// Three numbers and nothing else before them; none when that is not what stands there.
-fn LegText.three(t: LegText, at: u64) -> Option<P3> fails { Broken } {
-    let (all, word): (Vec<f64>, std.bytes.Bytes) = ([], std.bytes.Bytes.new())
-    let d = t.rest(at)?
-    // The rest of the line has its end taken off first.
-    while !d.is_empty() && leg_space(d[d.len() - 1]) { let _ = d.pop() catch { _ => 0u8 } }
-    d.push(' ')
-    let held = false
-    for c in d {
-        if c >= 0x80 || c == '\r' || c == '\n' || c == 11 || c == 12 { fail broken("") }
-        if c != ' ' && c != '\t' {
-            let l = small(c)
-            if l == 'x' || l == 'i' || l == 'n' { fail broken("") }
-            word.push_byte(c); held = true
-            continue
-        }
-        if !held { continue }
-        held = false
-        let s = (move word).into_str_lossy()
-        word = std.bytes.Bytes.new()
-        all.push(std.num.parse_f64(s) catch { _ => return .None })
-        if all.len() == 3 { return .Some(P3 { x: all[0], y: all[1], z: all[2] }) }
-    }
-    .None
+/// The number a word is as C reads it, when nothing else is in it.
+fn whole_real(word: str) -> Option<f64> {
+    let from: u64 = 0
+    while from < word.len() && leg_space(word.byte(from)) { from += 1 }
+    let sign = if from < word.len() && (word.byte(from) == '-' || word.byte(from) == '+') { from + 1 } else { from }
+    let low = all_small(word[sign..word.len()].clone())
+    let whole = if low == "inf" || low == "infinity" || low == "nan" || (low.starts_with("nan(") && low.ends_with(")")) { true }
+        else if low.starts_with("0x") { easy_hex(low, 2).is_some() }
+        else { let n = number_at(word[from..word.len()].clone()).1; n > 0 && n == word.len() - from }
+    if whole { c_real(word) } else { .None }
 }
 
-/// What KiCad makes the id of a thing from: a time in up to eight digits. Marked for `stamp_id`; 0 for a new id.
-fn LegText.stamp(t: LegText, word: Option<u64>) -> u64 fails { Broken } {
-    let s = t.rest(word ?? fail broken(""))?
-    if s.len() >= 32 && s.len() <= 38 { fail broken("") }
-    if s.len() > 8 { return 0 }
+/// Three numbers and whatever comes after them; none when that is not what stands there.
+fn LegText.three(t: LegText, at: u64) -> Option<P3> {
+    let d = t.rest(at)
+    let s = std.text.from_utf8_slice(d) catch { _ => return .None }
+    let (from, end): (u64, u64) = (0, s.len())
+    while end > 0 && leg_space(s.byte(end - 1)) { end -= 1 }
+    while from < end && leg_space(s.byte(from)) { from += 1 }
+    let all: Vec<f64> = []
+    let held = s[from..end].clone().replace("\t", " ")
+    for word in held.split(" ") {
+        if word.is_empty() || all.len() == 3 { continue }
+        let .Some(v) = whole_real(word) else { return .None }
+        all.push(v)
+    }
+    if all.len() < 3 { return .None }
+    .Some(P3 { x: all[0], y: all[1], z: all[2] })
+}
+
+/// What KiCad makes the id of a thing from: a time in up to eight digits, or an id in full. Marked for `stamp_id`; 0 for a new id.
+fn LegText.stamp(mut t: LegText, word: Option<u64>) -> u64 fails { Broken } {
+    let s = t.rest(word ?? fail t.lacks("id"))
+    if s.len() > 8 {
+        let .Some(id) = whole_id(s) else { return 0 }
+        t.ids.push(id)
+        return LEG_ID | (t.ids.len() - 1)
+    }
+    if s.is_empty() { return 0 }
     let v: u64 = 0
     for c in s { if !hex_digit(c) { return 0 }; v = v << 4 | leg_hex(c) }
     LEG_STAMP | v
 }
 
+/// An id of 32 digits, with all its dashes or none, in curly brackets or not.
+fn whole_id(s: [u8]) -> Option<str> {
+    let (from, end): (u64, u64) = (0, s.len())
+    if end > 0 && s[0] == '{' { if s[end - 1] != '}' { return .None }; from = 1; end -= 1 }
+    if end - from != 32 && end - from != 36 { return .None }
+    let dashes = end - from == 36
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for i in from..end {
+        let at = i - from
+        if dashes && (at == 8 || at == 13 || at == 18 || at == 23) { if s[i] != '-' { return .None }; continue }
+        if !hex_digit(s[i]) { return .None }
+        if n == 8 || n == 12 || n == 16 || n == 20 { out.push_byte('-') }
+        out.push_byte(small(s[i]))
+        n += 1
+    }
+    .Some(out.into_str_lossy())
+}
+
 /// The stamps with this upper half are such times.
 const LEG_STAMP: u64 = 0xffffffff00000000
+/// Those with this one are places in the list of ids.
+const LEG_ID: u64 = 0xfffffffe00000000
 
 test "words are cut out of the line, and what was there before is behind its end" {
     let d: Vec<u8> = []
@@ -273,17 +333,17 @@ test "words are cut out of the line, and what was there before is behind its end
     let (a, on) = (try t.angle(end)).ok() ?? (0.0, 0)
     assert a == -90.0
     let save: u64 = 0
-    let id = (try t.token(on, mut save)).ok() ?? .None
+    let id = t.token(on, mut save)
     assert (try t.stamp(id)).ok() == .Some(LEG_STAMP | 0xab12)
     // One letter too far, as KiCad does.
-    let flags = ((try t.token(save + 1, mut save)).ok() ?? .None) ?? 0
-    assert leg_text((try t.rest(flags)).ok() ?? []) == "~"
+    let flags = (t.token(save + 1, mut save)) ?? 0
+    assert leg_text(t.rest(flags)) == "~"
     assert (try t.next()).ok() == .Some(true)
-    let x = ((try t.token(2, mut save)).ok() ?? .None) ?? 0
-    assert save == 5 && leg_text((try t.rest(x)).ok() ?? []) == "X" && t.line[6] == ' '
+    let x = (t.token(2, mut save)) ?? 0
+    assert save == 5 && leg_text(t.rest(x)) == "X" && t.line[6] == ' '
     assert (try t.next()).ok() == .Some(true)
-    let (q, after) = (try t.quoted(0, 50)).ok() ?? ([], 0)
-    assert leg_text(q) == "a\"b\\c" && ((try t.int(after)).ok() ?? (0, 0)).0 == 7
+    let (q, after) = t.quoted(0, 50)
+    assert leg_text(q) == "a\"b\\c" && (t.int(after)).0 == 7
     assert (try t.next()).ok() == .Some(false)
 }
 
@@ -295,4 +355,25 @@ test "numbers as KiCad reads them" {
     assert (try t.real(0)).ok() == .Some((1.0, 1)) && (try t.real(3)).ok() == .Some((0.5, 6)) && (try t.real(6)).ok() == .Some((5.0, 9)) && (try t.real(9)).ok() == .Some((-0.25, 14))
     assert (try t.real(14)).err() is .Some(Broken { what }) && what == "Invalid floating point number in file: 'f'\nline: 1, offset: 15"
     assert leg_text([0x47, 0xfc]) == "Gü"
+}
+
+test "numbers that are not usual" {
+    let d: Vec<u8> = []
+    for c in std.bytes.of_str("4294967297 -99999999999999999999 nan(1)x -inf 1e5 -8000 99999999 0.5\n") { d.push(c) }
+    let t = LegText.new(move d, "f")
+    assert (try t.next()).ok() == .Some(true)
+    assert t.int(0) == (1, 10) && t.int(10) == (0, 32) && t.hex(49) == 0xffff8000
+    assert ((try t.size(32)).ok() ?? (1, 0)) == (0, 39) && ((try t.size(40)).ok() ?? (1, 0)) == (-2147483648, 45) && ((try t.size(55)).ok() ?? (1, 0)).0 == 2147483647
+    assert whole_real("1e1") == .Some(10.0) && whole_real("0x10") == .Some(16.0) && whole_real("1x").is_none() && whole_real("").is_none() && whole_real("1e999").is_none()
+    let long: Vec<u8> = []
+    for c in std.bytes.of_str("Ratio 1e999\n") { long.push(c) }
+    let one = LegText.new(move long, "f")
+    assert (try one.next()).ok() == .Some(true)
+    assert one.lead_real(5) > 1e308
+}
+
+test "ids in full" {
+    let u = "68183921-93a5-49ac-91b0-49d05a0e1647"
+    assert (whole_id(std.bytes.of_str(u)) ?? "") == u && (whole_id(std.bytes.of_str("{6818392193A549AC91B049D05A0E1647}")) ?? "") == u
+    assert whole_id(std.bytes.of_str("{$u")).is_none() && whole_id(std.bytes.of_str("68183921_93a5_49ac_91b0_49d05a0e1647")).is_none() && whole_id(std.bytes.of_str("123456789")).is_none()
 }

@@ -67,7 +67,7 @@ test "PlaceFootprintFromLibrary resolves fp-lib-table, sets lib_full, and flips 
             assert text(any, 1).ends_with("FootprintInstance")
         }
         let after = kicad_doc.render(s.docs[0].src) ?? ""
-        assert after.contains("(footprint \"Local:R_0603\"") && after.contains("(at 15 25 0)")
+        assert after.contains("(footprint \"Local:R_0603\"") && after.contains("(transform (translate 15 25) (rotate 0) (scale 1 1))")
 
         // 2. Place on B.Cu at 90 deg — flips layers, mirrors child Y, rotates pad/fp angles via fp_flip_sexpr(1)
         let req_b = std.bytes.Bytes.new()
@@ -334,4 +334,42 @@ test "disabled legacy teardrops do not trigger redraw until a pad or via enables
         assert redraw_commit(mut s.docs[0], call, mut pending).is_none()
         assert s.docs[0].may_have_drops
     }
+}
+
+test "a footprint whose place stands behind its pads is put right on opening" {
+    let wrong = "(kicad_pcb (version 20260206)\n\t(footprint \"L:A\" (layer \"F.Cu\") (uuid \"u\") (attr smd) (pad \"1\" smd rect (at 1 0 90)) (at 5 6 90))\n\t(footprint \"L:B\" (layer \"F.Cu\") (at 1 2) (pad \"1\" smd rect (at 1 0)))\n)"
+    let nodes = kicad_sexpr.parse(wrong) ?? []
+    let made = with_places_first(wrong, nodes) ?? ""
+    assert made.contains("(uuid \"u\") (at 5 6 90)\n\t\t(attr smd) (pad \"1\" smd rect (at 1 0 90)) )")
+    assert made.contains("(footprint \"L:B\" (layer \"F.Cu\") (at 1 2) (pad")
+    assert with_places_first(made, kicad_sexpr.parse(made) ?? []).is_none()
+}
+
+test "an editor gets its footprints put right as on opening" {
+    let wrong = "(kicad_pcb (version 20241229)\n\t(footprint \"L:A\" (layer \"F.Cu\") (uuid \"u\") (units (unit (name \"A\") (pins \"1\"))) (attr smd) (pad \"1\" smd rect (at 1 0 90)) (at 5 6 90))\n)"
+    let made = put_right("{\"board\":${std.json.encode(wrong)}}")
+    assert made.contains("(uuid \\\"u\\\") (at 5 6 90) (attr smd) (pad") && !made.contains("units")
+    assert put_right("{\"board\":\"(kicad_pcb (version 20241229))\"}") == "{\"board\":\"\"}"
+    assert put_right("{\"board\":\"(kicad_pcb\"}").contains("error")
+}
+
+test "drawings in front of a footprint's place come onto it, and those behind it stay" {
+    let bar = "(barcode (at 1 2 0) (layer \"F.SilkS\") (text \"one\"))"
+    let late = bar.replace("one", "two")
+    let wrong = "(kicad_pcb (version 20260206)\n\t(footprint \"L:A\" (layer \"F.Cu\") (uuid \"u\") $bar (at 50 50 90) $late)\n)"
+    let made = with_places_first(wrong, kicad_sexpr.parse(wrong) ?? []) ?? ""
+    // This one has no pad.
+    assert (made.find("(at 50 50 90)") ?? 0) < (made.find("(barcode") ?? 0)
+    assert made.contains("(at 52 49 90)") && made.contains(late)
+    assert with_places_first(made, kicad_sexpr.parse(made) ?? []).is_none()
+    // On the back it had the layer, but was not turned over.
+    let back = wrong.replace("F.", "B.")
+    made = with_places_first(back, kicad_sexpr.parse(back) ?? []) ?? ""
+    assert made.contains("(at 48 49 270)") && made.contains("(layer \"B.SilkS\") (text \"two\")")
+    // A picture that nobody can read comes along, too, and a scaled footprint stays as it is.
+    let picture = back.replace(bar.replace("F.", "B."), "(image (at 1 2) (layer \"B.Fab\") (data \"AAAA\"))")
+    made = with_places_first(picture, kicad_sexpr.parse(picture) ?? []) ?? ""
+    assert made.contains("(at 48 49)") && made.contains("AAAA") && !made.contains("(at 1 2)")
+    let big = picture.replace("20260206", "20261031").replace("(at 50 50 90)", "(transform (translate 50 50) (rotate 90) (scale 2 2))")
+    assert with_places_first(big, kicad_sexpr.parse(big) ?? []).is_none()
 }

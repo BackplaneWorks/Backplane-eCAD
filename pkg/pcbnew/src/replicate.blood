@@ -370,6 +370,14 @@ priv fn Sheet.shape_box(s: Sheet, i: u64) -> pcbnew.geom.Box2 {
     it.bb
 }
 
+/// Around the cells of a table, which stands in a frame that is turned and moved by `m`.
+priv fn table_box(t: kicad_sexpr.Tree, m: pcbnew.turn.Motion) -> pcbnew.geom.Box2 {
+    let q = pcbnew.geom.box_empty()
+    if t.find("cells") is .Some(cs) { for c in cs.items() { if c is .List(_) { for p in cell_ring(c, true) { q = pcbnew.geom.box_add(q, pcbnew.turn.spot(m, p), 0) } } } }
+    if t.find("border") is .Some(y) { if y.value("external", 0) == "yes" { q = pcbnew.geom.box_grow(q, stroke(y, "stroke") / 2) } }
+    q
+}
+
 /// `texts` takes the footprint's texts into the box as well.
 priv fn Sheet.fp_box(s: Sheet, f: u64, texts: bool) -> pcbnew.geom.Box2 {
     let fp = s.b.fps[f]
@@ -378,6 +386,22 @@ priv fn Sheet.fp_box(s: Sheet, f: u64, texts: bool) -> pcbnew.geom.Box2 {
     let bare = true
     let notes: u64 = 0
     for l in ["Cmts.User", "Dwgs.User", "Eco1.User", "Eco2.User"] { notes |= pcbnew.board.bit(pcbnew.board.layer_id(l)) }
+    let private: u64 = 0
+    let node = s.nodes[s.entries[s.of_fp[f]].node]
+    let src: view str = s.src[node.start..node.end]
+    if src.contains("(table") || src.contains("(image") || src.contains("(dimension") || src.contains("(private_layers") {
+        let t = s.tree(s.of_fp[f])
+        if t.find("private_layers") is .Some(l) { for x in l.items() { if x.text() != "private_layers" { private |= pcbnew.board.bit(pcbnew.board.layer_id(x.text())) } } }
+        for x in t.items() {
+            // KiCad draws nothing around pictures, and around dimensions only together with the texts.
+            if x.head() == "image" || x.head() == "dimension" { bare = false }
+            if x.head() != "table" { continue }
+            bare = false
+            let on = pcbnew.board.bit(pcbnew.board.layer_id(x.value("layer", 0)))
+            if on & private != 0 || (!texts && on & notes != 0) { continue }
+            q = pcbnew.geom.box_union(q, table_box(x, pcbnew.turn.Motion { deg: pcbnew.footprint_library.spot_of(t).angle.to_f64() / 1000000.0, by: at }))
+        }
+    }
     for i in fp.first..fp.first + fp.count {
         let it = s.b.items[i]
         if it.kind is .Text | .Field {
@@ -385,7 +409,9 @@ priv fn Sheet.fp_box(s: Sheet, f: u64, texts: bool) -> pcbnew.geom.Box2 {
             continue
         }
         bare = false
-        if !texts && (it.kind is .Shape | .TextBox) && it.layers != 0 && it.layers & ~notes == 0 { continue }
+        let drawn = it.kind is .Shape | .TextBox || pcbnew.board.is_barcode(s.b, i)
+        if drawn && it.layers != 0 && it.layers & ~private == 0 { continue }
+        if !texts && drawn && it.layers != 0 && it.layers & ~notes == 0 { continue }
         q = pcbnew.geom.box_union(q, match it.kind {
             .Shape => s.shape_box(i)
             .Zone => if s.b.zones[it.sub].outline.is_empty() { it.bb } else { ring_box(s.b.zones[it.sub].outline[0]) }
@@ -468,10 +494,7 @@ priv fn Sheet.box_of(s: Sheet, e: u64) -> pcbnew.geom.Box2 {
         _ => {
             let t = s.tree(e)
             if t.head() != "table" { return it.bb }
-            let q = pcbnew.geom.box_empty()
-            if t.find("cells") is .Some(cs) { for c in cs.items() { if c is .List(_) { q = pcbnew.geom.box_union(q, ring_box(cell_ring(c, true))) } } }
-            if t.find("border") is .Some(y) { if y.value("external", 0) == "yes" { q = pcbnew.geom.box_grow(q, stroke(y, "stroke") / 2) } }
-            q
+            table_box(t, pcbnew.turn.Motion { deg: 0.0, by: pcbnew.geom.pt(0, 0) })
         }
     }
 }
@@ -1289,6 +1312,10 @@ priv struct Work {
     zone_names: Set<str>
     count: u64 = 0
     salt: u64
+    /// The format of the board.
+    version: i64
+    /// The pictures on its footprints, turned over.
+    pictures: Map<str, pcbnew.footprint_library.Over>
 }
 
 priv fn mix(v: u64) -> u64 {
@@ -1625,7 +1652,7 @@ priv fn Work.repeat_on(mut w: Work, a: Area, t: Area, pairs: Vec<pcbnew.topo_mat
             if !db_mode && w.s.linked(a) == NONE && !w.s.reaches(p.a, ref_ring) { continue }
             if w.s.locked(f) && !o.locked { continue }
             let was = w.changed.lookup(f) ?? w.s.tree(f)
-            w.changed.insert(f, pcbnew.turn.placed(w.s.tree(e), was, m, w.s.b.copper))
+            w.changed.insert(f, pcbnew.turn.placed(w.s.tree(e), was, m, w.s.b.copper, w.version, w.pictures))
             let id = w.s.entries[f].uuid.clone()
             d.affected.push(f)
             d.affected_ids.push(id.clone())
@@ -1725,6 +1752,31 @@ priv fn Sheet.meets(s: Sheet, k: u64, a: Area) -> bool {
 }
 
 priv fn yes(v: bool) -> str { if v { "yes" } else { "no" } }
+
+/// The format the board is written in.
+priv fn Sheet.format(s: Sheet) -> i64 {
+    if kicad_sexpr.child(s.src, s.nodes, 0, "version") is .Some(v) { std.num.parse_i64(kicad_sexpr.build(s.src, s.nodes, v).arg(0)) ?? 0 } else { 0 }
+}
+
+/// Rule areas that take the parts of a sheet or class came with KiCad 9, those of a group with KiCad 10, links between them later.
+priv const PLACING_AREAS: i64 = 20241229
+priv const GROUP_AREAS: i64 = 20250401
+priv const LINKED_AREAS: i64 = 20261018
+
+/// What the rule areas to be made or linked need that the format does not have, "" when it has all of it. KiCad would not open
+/// such a board any more, or the areas would lose their channel without a word.
+priv fn areas_too_new(version: i64, areas: [Area], linked: bool) -> str {
+    let made = false
+    let group = false
+    for a in areas { if a.zone == NONE {
+        made = true
+        if a.from == GROUP { group = true }
+    } }
+    if made && version < PLACING_AREAS { return "rule areas for the parts of a channel" }
+    if group && version < GROUP_AREAS { return "rule areas for the parts of a group" }
+    if linked && version < LINKED_AREAS { return "links between rule areas" }
+    ""
+}
 
 /// A placement rule area on every layer, as KiCad makes one for a repeated channel.
 priv fn rule_area(a: Area, ring: [pcbnew.geom.P], id: str, layers: [str]) -> kicad_sexpr.Tree {
@@ -1841,7 +1893,10 @@ priv fn sorted(v: Vec<str>) -> Vec<str> {
 }
 
 /// Does what the request asks.
-pub fn replicate(move r: Request) -> Reply fails { Refused } {
+pub fn replicate(move r: Request) -> Reply fails { Refused } { replicate_with(move r, |_: str| .None)? }
+
+/// The same; `over` turns a picture over, which a footprint that changes sides needs.
+pub fn replicate_with(move r: Request, over: (str) -> Option<pcbnew.footprint_library.Over>) -> Reply fails { Refused } {
     if !r.design_block_mode && r.source == "" { fail Refused { why: "ReplicateLayout needs a non-empty `source` channel" } }
     let o = Options {
         placement: r.copy_placement ?? true, tracks: r.copy_tracks ?? true, zones: r.copy_zones ?? true
@@ -1932,6 +1987,11 @@ pub fn replicate(move r: Request) -> Reply fails { Refused } {
     }
     let reply = Reply { source: r.source.clone(), resolved_source_kind: a.kind, dry_run: r.dry_run }
     if wants.is_empty() { return move reply }
+    if !r.design_block_mode && (r.link_areas || r.create_rule_areas) {
+        let version = s.format()
+        let what = areas_too_new(version, areas, r.link_areas)
+        if !what.is_empty() { fail Refused { why: "the board has format $version, which cannot hold $what. Save it in a newer format first, or repeat the layout without them" } }
+    }
     let names: Vec<str> = []
     for n in s.b.nets { names.push(n.name.clone()) }
     let rails = s.rails(areas)
@@ -1986,7 +2046,18 @@ pub fn replicate(move r: Request) -> Reply fails { Refused } {
     }
     let zone_names: Set<str> = Set.new()
     for z in s.b.zones { zone_names.insert(z.name.clone()) }
-    let w = Work { s: move s, r: move r, changed: Map.new(), gone: std.BTreeSet.new(), made: [], sets: [], home: Map.new(), temp_nets: move temp_nets, zone_names: move zone_names, salt }
+    let version = s.format()
+    let pictures: Map<str, pcbnew.footprint_library.Over> = Map.new()
+    for x in s.entries {
+        if x.sort != .Footprint || !s.src[s.nodes[x.node].start..s.nodes[x.node].end].contains("(image") { continue }
+        for c in kicad_sexpr.build(s.src, s.nodes, x.node).items() {
+            if c.head() != "image" { continue }
+            let packed = pcbnew.footprint_library.packed_picture(c)
+            if pictures.contains(packed) { continue }
+            if over(packed) is .Some(o) { pictures.insert(packed, move o) }
+        }
+    }
+    let w = Work { s: move s, r: move r, changed: Map.new(), gone: std.BTreeSet.new(), made: [], sets: [], home: Map.new(), temp_nets: move temp_nets, zone_names: move zone_names, salt, version, pictures: move pictures }
     for k in 0..w.s.sets.len() {
         let ids: Vec<str> = []
         for e in w.s.sets[k].members {
@@ -2176,9 +2247,9 @@ priv fn link_of(t: kicad_sexpr.Tree) -> Option<str> {
 }
 
 /// `board.replicate_layout`
-pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+pub fn dispatch(op: str, input: str, over: (str) -> Option<pcbnew.footprint_library.Over>) -> Option<str> fails { std.json.Bad } {
     if op != "board.replicate_layout" { return .None }
     let r = std.json.decode<Request>(input)?
-    let reply = try { replicate(move r)? } catch { Refused { why } => Reply { error: why.clone() } }
+    let reply = try { replicate_with(move r, over)? } catch { Refused { why } => Reply { error: why.clone() } }
     .Some(std.json.encode(reply))
 }

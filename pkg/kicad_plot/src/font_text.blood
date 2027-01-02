@@ -296,7 +296,11 @@ fn filled(outer: Vec<Vec<P>>, holes: Vec<Vec<P>>) -> Vec<Vec<P>> {
 // Letters without tabs from `at` on; `lift` is 1 for raised ones, -1 for lowered ones.
 fn TextFont.letters(mut t: TextFont, text: str, at: P, l: FontLabel, lift: i64, mut out: FontRun) -> P fails { Unsupported } {
     let small = lift != 0
-    if small && t.small.is_empty() { t.small.push(size_font(t.face.f.d.clone(), SMALL_SIZE, t.number)?) }
+    if small && t.small.is_empty() {
+        let s = size_font(t.face.f.d.clone(), SMALL_SIZE, t.number)?
+        s.f.speak(t.face.f.language)
+        t.small.push(move s)
+    }
     let sx = l.w.to_f64() / FACE_SIZE.to_f64() * TALLER
     let sy = -l.h.to_f64() / FACE_SIZE.to_f64() * TALLER
     let o = real(l.at)

@@ -15,7 +15,7 @@ struct Source { path: str, data: Vec<u8>, stem: str, fonts: kicad_plot.FontPlace
 fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kicad_import.Broken } {
     match kind {
         "Altium" => kicad_import.read_altium_roots(s.data, s.path, s.stem, s.others.view_of())?,
-        "CADSTAR Schematic Archive" => kicad_import.read_cadstar_sch(s.data, s.path, s.stem)?,
+        "CADSTAR Schematic Archive" => kicad_import.read_cadstar_sch(s.data, s.path, s.stem, mut told)?,
         "DipTrace" => kicad_import.read_diptrace_sch(s.data, s.path, s.stem)?,
         "LTspice" => kicad_import.read_ltspice(s.data, kicad_cli.paths.parent(s.path), kicad_cli.import_job.stem_of(s.path), s.stem)?,
         "EasyEDA (JLCEDA) Std" => easyeda_sheets(s, mut told, 1)?,
@@ -28,7 +28,7 @@ fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.Sc
         "PADS Logic" if s.data.len() > 1 && s.data[0] == 0 && s.data[1] == 0xfe => kicad_import.read_sch_pads_binary(s.data, s.path, s.stem, s.fonts)?,
         "PADS Logic" => kicad_import.read_sch_pads(s.data, s.path, kicad_cli.import_job.stem_of(s.path), s.stem)?,
         "TARGET 3001!" => kicad_import.read_sch_target3001_with_fonts(s.path, s.data, s.stem, kicad_cli.plot.places_here())?,
-        "Easy-PC" => kicad_import.read_easypc_sch(move s.data, s.path)?,
+        "Easy-PC" => kicad_import.read_easypc_sch(move s.data, s.path, mut told)?,
         _ => fail kicad_import.Broken { what: "" },
     }
 }
@@ -43,19 +43,22 @@ fn easyeda_design(s: Source, kind: i64, mut heard: kicad_import.EsHeard) -> Resu
 
 /// KiCad names a missing font as it comes to it, on stderr with the time, also when it cannot read the file.
 fn easyeda_sheets(move s: Source, mut told: Vec<str>, kind: i64) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kicad_import.Broken } {
-    let heard = kicad_import.EsHeard {}
+    let heard = kicad_import.EsHeard { zip: kicad_import.Zip.new(s.path) }
     let read = easyeda_design(s, kind, mut heard)
-    // The Pro readers fit the page to its texts, for which their fonts have to be open, as for texts in vector pictures.
+    // The Pro readers fit the page to its texts, and the other may have to know their room, for which their fonts have to be open, as for texts in vector pictures.
     let more = heard.letters.open(mut heard.open, s.fonts)
-    if more || kind > 1 && !heard.fonts.is_empty() {
-        if kind > 1 { for f in heard.fonts { let _ = heard.open.face_named(f, false, false, s.fonts) } }
+    let fitted = (kind > 1 || heard.measured) && !heard.fonts.is_empty()
+    if more || fitted {
+        if fitted { for f in heard.fonts { let _ = heard.open.face_named(f, false, false, s.fonts) } }
         heard.warned = []
         heard.refused = []
+        heard.zip = kicad_import.Zip.new(s.path)
         read = easyeda_design(s, kind, mut heard)
     }
     let asked: Vec<(str, bool, bool)> = []
     for f in heard.fonts { asked.push((f.clone(), false, false)) }
     let fonts: Vec<str> = []
+    for t in heard.zip.said { fonts.push("${kicad_cli.drill.creation_date()[11..19]}: $t") }
     for words in kicad_plot.fonts_missed(asked, s.fonts, []) { fonts.push("${kicad_cli.drill.creation_date()[11..19]}: $words") }
     for t in heard.refused { fonts.push("${kicad_cli.drill.creation_date()[11..19]}: $t") }
     match read {
@@ -65,20 +68,18 @@ fn easyeda_sheets(move s: Source, mut told: Vec<str>, kind: i64) -> kicad_import
             d
         }
         .Err(e) => {
-            if e.what.is_empty() { fail e }
+            if kicad_cli.import_job.only_kicad(e.what) { fail e }
             for t in heard.warned { told.push(t.clone()) }
-            for t in fonts { std.sys.Stdio.eprintln(t) }
+            for t in fonts { kicad_cli.paths.console_error(t) }
             fail e
         }
     }
 }
 
-fn eagle_sheets(move s: Source) -> kicad_import.SchDesign fails { kicad_import.Broken } {
+fn eagle_sheets(move s: Source) -> kicad_import.SchDesign needs { std.sys.Stdio, std.sys.Clock } fails { kicad_import.Broken } {
     let source = kicad_cli.import_job.stem_of(s.path)
     if kicad_import.is_binary_eagle(s.data) { return kicad_import.read_eagle_sheets(kicad_import.read_binary_eagle_sheets(s.data.clone())?, s.stem, source, s.path)? }
-    let text = std.text.from_utf8_slice(s.data[0..s.data.len()]) ?? fail kicad_import.Broken { what: "" }
-    // What is no XML is left to KiCad.
-    let doc = kicad_import.read_markup(text) catch { _ => fail kicad_import.Broken { what: "" } }
+    let doc = kicad_cli.upgrade.eagle_symbol_document(s.data, s.path, std.os.windows() || std.os.macos())?
     kicad_import.read_eagle_sheets(doc, s.stem, source, s.path)?
 }
 
@@ -100,7 +101,7 @@ fn begins(d: [u8], word: str) -> bool {
     true
 }
 
-fn find_kind(name: str, data: [u8]) -> Found {
+fn find_kind(name: str, data: [u8], mut zip: kicad_import.Zip) -> Found {
     let low = kicad_cli.import_job.lower(kicad_cli.paths.leaf(name))
     let dot = low.len()
     while dot > 0 && low.byte(dot - 1) != '.' { dot -= 1 }
@@ -118,17 +119,17 @@ fn find_kind(name: str, data: [u8]) -> Found {
         // Standard advertises only JSON for auto-detection. Explicit --format easyeda can still read ZIPs.
         if ending == "json" && kicad_import.is_sch_easyeda(name, data) { return .Kind("EasyEDA (JLCEDA) Std") }
         if ending == "zip" {
-            match kicad_import.pro_version(name, data) {
+            match kicad_import.easy_version(name, data, false, mut zip) catch { _ => return .Unsure } {
                 2 => return .Kind("EasyEDA (JLCEDA) Pro"),
                 3 => return .Kind("EasyEDA (JLCEDA) Pro v3"),
-                _ => {},
+                // No other reader looks into archives.
+                _ => return .Nothing,
             }
-            if kicad_import.is_sch_easyeda(name, data) { return .Nothing }
         }
         return if ending == "json" && !kicad_import.may_be_easy_board(name, data) { .Nothing } else { .Unsure }
     }
     if ending == "epro" { return .Kind("EasyEDA (JLCEDA) Pro") }
-    if ending == "epro2" { return if kicad_import.pro_version(name, data) == 3 { .Kind("EasyEDA (JLCEDA) Pro v3") } else if kicad_import.is_zip(data) { .Unsure } else { .Nothing } }
+    if ending == "epro2" { return if (kicad_import.easy_version(name, data, false, mut zip) catch { _ => return .Unsure }) == 3 { .Kind("EasyEDA (JLCEDA) Pro v3") } else { .Nothing } }
     if ending == "sch" {
         let words = line.trim().split(" ")
         if line.trim_start().starts_with("v ") && words.len() > 1 && words[1].len() == 8 && (std.text.parse_u64(words[1]) ?? 0) >= 19700101 { return .Kind("gEDA / Lepton EDA") }
@@ -159,7 +160,6 @@ fn find_kind(name: str, data: [u8]) -> Found {
     }
     if ending == "sch" && boxed && kicad_import.is_easypc_sch(data) { return .Kind("Easy-PC") }
     if ending == "prj" && kicad_import.is_easypc_project(data) { return .Kind("Easy-PC") }
-    if ending == "prj" || (ending == "sch" && boxed) { return .Unsure }
     if ending == "t3001" && data.len() >= 8 {
         if (data[0] != 0 || data[1] != 0) && data[2] == 0 && data[3] == 0 && data[5] == 0 && data[6] == 0 && data[7] == 0 { return .Kind("TARGET 3001!") }
     }
@@ -454,18 +454,21 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     let empty: Vec<ProjectSheet> = []
     let a = kicad_cli.import_job.read_args(args)
     if a.file.is_empty() { return (254, empty, kicad_import.SchProject {}) }
-    if a.format != "auto" && (a.format.is_empty() || !KINDS.any({ k => k.0 == a.format })) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return (1, empty, kicad_import.SchProject {}) }
-    if a.report != "none" && a.report != "json" && a.report != "text" { std.sys.Stdio.eprintln("Invalid report format: ${a.report}"); return (1, empty, kicad_import.SchProject {}) }
+    if a.format != "auto" && (a.format.is_empty() || !KINDS.any({ k => k.0 == a.format })) { kicad_cli.paths.console_error("Invalid format: ${a.format}"); return (1, empty, kicad_import.SchProject {}) }
+    if a.report != "none" && a.report != "json" && a.report != "text" { kicad_cli.paths.console_error("Invalid report format: ${a.report}"); return (1, empty, kicad_import.SchProject {}) }
     let path = full_path(kicad_cli.paths.portable(a.file))
     let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
-    if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return (3, empty, kicad_import.SchProject {}) }
+    if !there { kicad_cli.paths.console_error("Input file not found: '${a.file}'"); return (3, empty, kicad_import.SchProject {}) }
     let data = std.sys.Fs.read(path) catch { _ => return (254, empty, kicad_import.SchProject {}) }
     let kind = ""
     if a.format == "auto" {
-        match find_kind(path, data) {
+        let zip = kicad_import.Zip.new(a.file)
+        let found = find_kind(path, data, mut zip)
+        if !(found is .Unsure) { kicad_cli.import_job.say_zip(zip, 0) }
+        match found {
             .Kind(k) => { kind = k }
             .Unsure => return (254, empty, kicad_import.SchProject {}),
-            .Nothing => { kicad_cli.import_job.say("No schematic importer recognizes the file format of '${a.file}'\n"); return (3, empty, kicad_import.SchProject {}) }
+            .Nothing => { kicad_cli.paths.console("No schematic importer recognizes the file format of '${a.file}'\n"); return (3, empty, kicad_import.SchProject {}) }
         }
     } else { for k in KINDS { if k.0 == a.format { kind = k.1.clone() } } }
     let out = full_path(kicad_cli.paths.portable(if a.out.is_empty() { kicad_cli.import_job.with_ending(a.file, "kicad_sch") } else { a.out.clone() }))
@@ -475,13 +478,20 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     let start = "Importing '$shown_path' using $kind format...\n"
     let told: Vec<str> = []
     let d = read_design(kind, Source { path: path.clone(), data, stem: stem.clone(), fonts: kicad_cli.plot.places_here(), others: others.to_vec() }, mut told) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return (254, empty, kicad_import.SchProject {}) }
-        kicad_cli.import_job.say(start)
-        for t in told { kicad_cli.import_job.say("$t\n") }
-        std.sys.Stdio.eprintln("Error during import: $what")
+        if kicad_cli.import_job.only_kicad(what) { return (254, empty, kicad_import.SchProject {}) }
+        let what = what.replace("\0", "")
+        kicad_cli.paths.console(start)
+        for t in told { kicad_cli.paths.console("$t\n") }
+        if kind == "EasyEDA (JLCEDA) Pro" && what.starts_with("[json.exception.") { kicad_cli.import_job.say_uncaught(what); return (255, empty, kicad_import.SchProject {}) }
+        kicad_cli.paths.console_error("Error during import: $what")
+        // A sheet that a project names and that is not there: wxWidgets says so as well.
+        if kind == "Easy-PC" && what.starts_with("Cannot read file '") && what.ends_with("'.") {
+            let gone = what[18..what.len() - 2].clone()
+            if (try std.sys.Fs.stat(gone)).ok() is .None { kicad_cli.paths.console_error("${kicad_cli.drill.creation_date()[11..19]}: Error: can't open file '$gone' (error 2: No such file or directory)") }
+        }
         return (3, empty, kicad_import.SchProject {})
     } }
-    if d.sheets.is_empty() { kicad_cli.import_job.say(start); std.sys.Stdio.eprintln("Failed to load schematic"); return (3, empty, kicad_import.SchProject {}) }
+    if d.sheets.is_empty() { kicad_cli.paths.console(start); for t in d.said { kicad_cli.paths.console_error(t) }; kicad_cli.paths.console_error("Failed to load schematic"); return (3, empty, kicad_import.SchProject {}) }
     let seed = "import ${kicad_cli.import_job.stem_of(path)}"
     settle(mut d, kicad_cli.paths.leaf(out), stem, seed)
     let shelves = shelve(mut d, folder, path, kicad_cli.erc.packaged_home()) catch { _ => return (254, empty, kicad_import.SchProject {}) }
@@ -490,18 +500,18 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
         texts = (written(d, stem, seed) catch { _ => return (254, empty, kicad_import.SchProject {}) }).0
     }
 
-    kicad_cli.import_job.say(start)
+    kicad_cli.paths.console(start)
     if kind == "LTspice" && d.errors.is_empty() { lt_models(kicad_cli.paths.parent(path),folder) }
-    for t in d.said { std.sys.Stdio.eprintln(t) }
-    for (name, text) in shelves.files { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, name), std.bytes.of_str(text)) catch { _ => {
-        std.sys.Stdio.eprintln("Error saving imported schematic: Cannot create file '${kicad_cli.paths.join(folder, name)}'.")
+    for t in d.said { kicad_cli.paths.console_error(t) }
+    for (name, text) in shelves.files { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, name), std.bytes.of_str(kicad_cli.paths.text_mode(kicad_sexpr.cut_at_zeros(text)))) catch { _ => {
+        kicad_cli.paths.console_error("Error saving imported schematic: Cannot create file '${kicad_cli.paths.join(folder, name)}'.")
         return (1, empty, kicad_import.SchProject {})
     } } }
-    if !shelves.table.is_empty() { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, "sym-lib-table"), std.bytes.of_str(shelves.table)) catch { _ => {
-        std.sys.Stdio.eprintln("Error saving project symbol library table; imported symbols left unresolved.")
+    if !shelves.table.is_empty() { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, "sym-lib-table"), std.bytes.of_str(kicad_cli.paths.text_mode(kicad_sexpr.cut_at_zeros(shelves.table)))) catch { _ => {
+        kicad_cli.paths.console_error("Error saving project symbol library table; imported symbols left unresolved.")
         return (1, empty, kicad_import.SchProject {})
     } } }
-    for (weight, text) in shelves.notes { if weight == 2 { std.sys.Stdio.eprintln(text) } else { kicad_cli.import_job.say("$text\n") } }
+    for (weight, text) in shelves.notes { if weight == 2 { kicad_cli.paths.console_error(text) } else { kicad_cli.paths.console("$text\n") } }
     let tops: u64 = 0
     for s in 0..texts.len() { if s == 0 || d.sheets[s].top { tops += 1 } }
     let child_names: Map<str, str> = Map.new()
@@ -522,8 +532,8 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
         let is_top = s == 0 || d.sheets[s].top
         let fname = if s == 0 { kicad_cli.paths.leaf(out) } else { d.sheets[s].file.clone() }
         let to = if s == 0 { out.clone() } else { kicad_cli.paths.join(folder, d.sheets[s].file) }
-        kicad_cli.paths.save_bytes(to, std.bytes.of_str(texts[s])) catch { _ => {
-            std.sys.Stdio.eprintln("Error saving imported schematic: Cannot create file '$to'.")
+        kicad_cli.paths.save_bytes(to, std.bytes.of_str(kicad_cli.paths.text_mode(kicad_sexpr.cut_at_zeros(texts[s])))) catch { _ => {
+            kicad_cli.paths.console_error("Error saving imported schematic: Cannot create file '$to'.")
             return (1, empty, kicad_import.SchProject {})
         } }
         if for_project {
@@ -544,13 +554,13 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
         for m in 0..meta.len() { if d.sheets[m].top || m == 0 { d.project.frame = if m == 0 && texts[0].contains("(name \"pads_import.kicad_wks\")") { "kicad-embed://pads_import.kicad_wks" } else { d.project.frame.clone() } } }
         d.project.places = places_of(texts.view_of(), meta.view_of())
     }
-    for t in d.noted { kicad_cli.import_job.say("$t\n") }
+    for t in d.noted { kicad_cli.paths.console("$t\n") }
     let shown_out = if std.os.windows() { out.replace("/", "\\") } else { out.clone() }
-    kicad_cli.import_job.say("Successfully saved imported schematic to '$shown_out'\n")
-    if !for_project && tops > 1 { kicad_cli.import_job.say("${sheet_count(d)} sheets were written, but only '${kicad_cli.paths.leaf(out)}' is reachable: top-level sheets are recorded in a project file. Use 'kicad-cli import' to create one.\n") }
+    kicad_cli.paths.console("Successfully saved imported schematic to '$shown_out'\n")
+    if !for_project && tops > 1 { kicad_cli.paths.console("${sheet_count(d)} sheets were written, but only '${kicad_cli.paths.leaf(out)}' is reachable: top-level sheets are recorded in a project file. Use 'kicad-cli import' to create one.\n") }
     if a.report == "none" {
-        for w in d.warnings { kicad_cli.import_job.say("${kicad_cli.import_job.trimmed(w)}\n") }
-        for e in d.errors { std.sys.Stdio.eprintln(kicad_cli.import_job.trimmed(e)) }
+        for w in d.warnings { kicad_cli.paths.console("${kicad_cli.import_job.trimmed(w)}\n") }
+        for e in d.errors { kicad_cli.paths.console_error(kicad_cli.import_job.trimmed(e)) }
         return (0, meta, d.project.clone())
     }
     let warnings: Vec<str> = []
@@ -558,15 +568,15 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     for w in d.warnings { warnings.push(kicad_cli.import_job.trimmed(w)) }
     for e in d.errors { errors.push(kicad_cli.import_job.trimmed(e)) }
     let report = sch_report(a.report == "json", kicad_cli.paths.leaf(path), kind, kicad_cli.paths.leaf(out), [symbols, sheet_count(d), d.renamed], warnings, errors)
-    if a.report_file.is_empty() { kicad_cli.import_job.say("$report\n"); return (0, meta, d.project.clone()) }
+    if a.report_file.is_empty() { kicad_cli.paths.console("$report\n"); return (0, meta, d.project.clone()) }
     kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report_file), std.bytes.of_str(report)) catch { _ => {
-        std.sys.Stdio.eprintln("Failed to write import report to '${a.report_file}'")
+        kicad_cli.paths.console_error("Failed to write import report to '${a.report_file}'")
         return (4, empty, kicad_import.SchProject {})
     } }
     (0, meta, d.project.clone())
 }
 
-fn found(name: str, text: str) -> str { match find_kind(name, std.bytes.of_str(text)) { .Kind(k) => k, .Nothing => "-", .Unsure => "?" } }
+fn found(name: str, text: str) -> str { let zip = kicad_import.Zip.new(name); match find_kind(name, std.bytes.of_str(text), mut zip) { .Kind(k) => k, .Nothing => "-", .Unsure => "?" } }
 
 test "formats by name and by what is in the file" {
     assert found("sheet.json", r#"{"head":{"docType":"1"},"shape":[]}"#) == "EasyEDA (JLCEDA) Std"

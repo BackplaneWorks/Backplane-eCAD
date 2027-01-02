@@ -1,0 +1,112 @@
+/// What shaping needs to know of a character, from the tables of HarfBuzz 12.3.2 (Old MIT license).
+namespace kicad_plot
+
+fn hex_six(d: str, at: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + 6 { let c = d.byte(i).to_u64(); v = v * 16 + (if c >= 97 { c - 87 } else { c - 48 }) }
+    v
+}
+
+fn shape_hex(d: str, at: u64) -> u64 { let (a, b) = (d.byte(at).to_u64(), d.byte(at + 1).to_u64()); (if a >= 97 { a - 87 } else { a - 48 }) * 16 + (if b >= 97 { b - 87 } else { b - 48 }) }
+
+fn shape_digit(d: str, at: u64) -> u64 { let c = d.byte(at).to_u64(); if c >= 97 { c - 87 } else { c - 48 } }
+
+/// Where the record that holds `c` starts, of those of `wide` letters that start with a first and a last character.
+fn run_with(d: str, wide: u64, c: u64) -> Option<u64> {
+    let (lo, hi) = (0u64, d.len() / wide)
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let at = m * wide
+        if c < hex_six(d, at) { hi = m } else if c > hex_six(d, at + 6) { lo = m + 1 } else { return .Some(at) }
+    }
+    .None
+}
+
+/// General categories by their numbers in HarfBuzz.
+const KIND_FORMAT: u64 = 1
+const KIND_NONE: u64 = 2
+const KIND_LETTER: u64 = 7
+const KIND_SPACING_MARK: u64 = 10
+const KIND_ENCLOSING_MARK: u64 = 11
+const KIND_MARK: u64 = 12
+const KIND_DIGIT: u64 = 13
+const KIND_SPACE: u64 = 29
+
+fn char_kind(c: u64) -> u64 { if run_with(KIND_RUNS, 14, c) is .Some(at) { shape_hex(KIND_RUNS, at + 12) } else { KIND_NONE } }
+
+/// The combining class as shaping orders marks (hb_unicode_funcs_t::modified_combining_class).
+fn char_class(c: u64) -> u64 {
+    if c == 0x1A60 || c == 0x0FC6 { return 254 }
+    if c == 0x0F39 { return 127 }
+    let .Some(at) = run_with(CLASS_RUNS, 14, c) else { return 0 }
+    let v = shape_hex(CLASS_RUNS, at + 12)
+    if v >= 10 && v <= 36 { return [22u64, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26, 28, 29, 30, 31, 32, 33, 27, 34, 35, 36][v - 10] }
+    match v { 84 => 4, 91 => 5, 103 => 3, 130 => 132, 132 => 131, _ => v }
+}
+
+/// The place of a character's script in SCRIPT_NAMES; none for the signs that all scripts share.
+fn char_script(c: u64) -> Option<u64> {
+    let .Some(at) = run_with(SCRIPT_RUNS, 14, c) else { return .None }
+    let k = shape_hex(SCRIPT_RUNS, at + 12)
+    let name = script_name(k)
+    if name == "Zyyy" || name == "Zinh" || name == "Zzzz" { .None } else { .Some(k) }
+}
+
+fn script_name(k: u64) -> str { SCRIPT_NAMES[k * 17..k * 17 + 4].clone() }
+fn script_leftward(k: u64) -> bool { SCRIPT_NAMES.byte(k * 17 + 4) == 'R' }
+fn script_tags(k: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..3u64 {
+        let at = k * 17 + 5 + 4 * i
+        if SCRIPT_NAMES.byte(at) != '.' { out.push(tag_of(SCRIPT_NAMES[at..at + 4])) }
+    }
+    out
+}
+
+fn facing_char(c: u64) -> u64 { if run_with(MIRROR_RUNS, 18, c) is .Some(at) { hex_six(MIRROR_RUNS, at + 12) } else { c } }
+
+/// The two characters that one can be written as; the second is 0 when it is another character alone.
+fn char_split(c: u64) -> Option<(u64, u64)> {
+    if c >= 0xAC00 && c < 0xD7A4 {
+        let s = c - 0xAC00
+        return .Some(if s % 28 != 0 { (0xAC00 + s / 28 * 28, 0x11A7 + s % 28) } else { (0x1100 + s / 588, 0x1161 + s % 588 / 28) })
+    }
+    let at = run_with(SPLIT_RUNS, 25, c)?
+    .Some((hex_six(SPLIT_RUNS, at + 12), hex_six(SPLIT_RUNS, at + 18)))
+}
+
+fn char_join(a: u64, b: u64) -> Option<u64> {
+    if a >= 0xAC00 && a < 0xD7A4 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 { return .Some(a + b - 0x11A7) }
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 { return .Some(0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28) }
+    let (lo, hi) = (0u64, JOIN_RUNS.len() / 18)
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let (p, q) = (hex_six(JOIN_RUNS, m * 18), hex_six(JOIN_RUNS, m * 18 + 6))
+        if p == a && q == b { return .Some(hex_six(JOIN_RUNS, m * 18 + 12)) }
+        if p < a || p == a && q < b { lo = m + 1 } else { hi = m }
+    }
+    .None
+}
+
+fn is_ignorable(c: u64) -> bool {
+    c == 0xAD || c == 0x34F || c == 0x61C || c == 0x17B4 || c == 0x17B5 || c >= 0x180B && c <= 0x180E || c >= 0x200B && c <= 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2060 && c <= 0x206F
+        || c >= 0xFE00 && c <= 0xFE0F || c == 0xFEFF || c >= 0xFFF0 && c <= 0xFFF8 || c >= 0x1D173 && c <= 0x1D17A || c >= 0xE0000 && c <= 0xE0FFF
+}
+
+fn is_selector(c: u64) -> bool { c >= 0x180B && c <= 0x180D || c == 0x180F || c >= 0xFE00 && c <= 0xFE0F || c >= 0xE0100 && c <= 0xE01EF }
+
+/// What stands in for a space that a font doesn't have: a part of the letter size, or 18, 100, 101 and 102 for four eighteenths, the
+/// width of a digit, that of a point and half a space; 0 for none.
+fn space_part(c: u64) -> u64 {
+    match c {
+        0x2000 | 0x2002 => 2, 0x2001 | 0x2003 | 0x3000 => 1, 0x2004 => 3, 0x2005 => 4, 0x2006 => 6, 0x2009 => 5, 0x200A => 16,
+        0x205F => 18, 0x2007 => 100, 0x2008 => 101, 0x202F => 102, 0x20 | 0xA0 => 103, _ => 0,
+    }
+}
+
+test "characters have the facts of HarfBuzz" {
+    assert char_kind(0x41) == 9 && char_kind(0x301) == KIND_MARK && char_kind(0x378) == KIND_NONE && char_class(0x301) == 230 && char_class(0x5BC) == 12
+    assert script_name(char_script(0x627) ?? 0) == "Arab" && script_leftward(char_script(0x5D0) ?? 0) && char_script(0x20) is .None
+    assert char_split(0xE9) is .Some(p) && p.0 == 0x65 && p.1 == 0x301
+    assert char_join(0x65, 0x301) == .Some(0xE9) && char_join(0x1100, 0x1161) == .Some(0xAC00) && char_join(0x915, 0x93C) is .None && facing_char(0x28) == 0x29
+}

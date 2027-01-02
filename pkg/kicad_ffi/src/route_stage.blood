@@ -27,6 +27,12 @@ priv fn stage_route(mut s: Session, input: str, mut out: [u8], mut needed: u64) 
     let texts: Vec<str> = []
     let ids: Vec<str> = []
     let path: Vec<pcbnew.router.Segment> = []
+    // Boards of the first development versions of KiCad 10 still number their nets.
+    let net = quoted(r.net)
+    if s.scene.version < 20251028 {
+        let .Some(text) = text_of(s) else { return E_PARSE }
+        if board_net_codes(text).lookup(r.net) is .Some(number) { net = number }
+    }
     {
         let b = pcbnew.router.board_view(s.routing[0].snapshot)
         if b.version < 20250000 || !b.net_ids.contains(r.net) { return E_INVALID }
@@ -38,7 +44,6 @@ priv fn stage_route(mut s: Session, input: str, mut out: [u8], mut needed: u64) 
             for v in [l.a.x, l.a.y, l.b.x, l.b.y, l.width] { if v > 2_147_483_647 || v < -2_147_483_647 { return E_INVALID } }
             let mask = pcbnew.board.bit(from)
             let id = try { fresh_id()? } catch { Refusal { .. } => return E_IO }
-            let net = quoted(r.net)
             if via {
                 if !on_board(b, till) || from == till || l.drill <= 0 || l.drill >= l.width { return E_INVALID }
                 if !(["", "blind", "buried", "micro"]).to_vec().contains(l.kind) { return E_INVALID }
@@ -85,3 +90,28 @@ priv struct Struck { uuid: str, item: u64 }
 priv fn on_board(b: pcbnew.board.Board, layer: u64) -> bool { pcbnew.board.is_copper(layer) && pcbnew.board.has(b.enabled, layer) }
 
 priv fn pair(p: pcbnew.router.Point) -> str { "${kicad_scene.millimetres(p.x)} ${kicad_scene.millimetres(p.y)}" }
+
+test "route.stage writes the net as the board does" {
+    let pad = r#"(footprint "a:b" (layer "F.Cu") (at 5 5) (uuid "10000000-0000-4000-8000-000000000001") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 7 "GND") (uuid "10000000-0000-4000-8000-000000000002")))"#
+    let old = "(kicad_pcb (version 20250901) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (net 0 \"\") (net 7 \"GND\") $pad)"
+    let new = old.replace("20250901", "20261031").replace(" (net 0 \"\") (net 7 \"GND\")", "").replace("net 7 ", "net ")
+    for (board, net) in [(old, "(net 7)"), (new, "(net \"GND\")")] {
+        let doc: u64 = 0
+        let tx: u64 = 0
+        let size: u64 = 0
+        let buf = [0u8; 8192]
+        assert c_open_bytes(board, mut doc) == OK
+        let actor: [u8] = "person"
+        let label: [u8] = "Route"
+        let op: [u8] = "route.stage"
+        assert c_begin(doc, actor, label, mut tx) == OK
+        let request = "{\"tx\":$tx,\"net\":\"GND\",\"legs\":[{\"a\":{\"x\":5000000,\"y\":5000000},\"b\":{\"x\":9000000,\"y\":5000000},\"width\":200000,\"layer\":\"F.Cu\"},{\"a\":{\"x\":9000000,\"y\":5000000},\"b\":{\"x\":9000000,\"y\":5000000},\"width\":600000,\"drill\":300000}]}"
+        assert c_doc_engine_dispatch(doc, op, request, mut buf, mut size) == OK
+        let revision: u64 = 0
+        assert c_commit(doc, tx, mut revision) == OK
+        assert c_serialize(doc, mut buf, mut size) == OK
+        assert (utf8(buf[0..size]) ?? "").split(net).len() == (if net == "(net 7)" { 3 } else { 4 })
+        assert c_undo(doc, actor) == OK
+        assert c_close(doc) == OK
+    }
+}

@@ -1,0 +1,43 @@
+/// shape_probe LIST: each line of the file LIST is FONT<tab>1433<tab>TEXT, and may have <tab>LOCALE. Says for each the letters as number:width:right:up:character, or ? for
+/// one that is left to KiCad.
+namespace shape_probe
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let text = std.sys.Fs.read_text(args[0]) ?? ""
+        let out = ""
+        let path = ""
+        let fonts: Vec<kicad_plot.SizedFont> = []
+        for line in text.split("\n") {
+            let parts = line.split("\t")
+            if parts.len() < 3 { continue }
+            if parts[0] != path {
+                path = parts[0].clone()
+                fonts = one_font(path)
+            }
+            let said = "?"
+            if path == "language" {
+                said = ""
+                for t in kicad_plot.locale_tags(parts[2]) { said = "$said $t" }
+            } else if !fonts.is_empty() { fonts[0].speak(if parts.len() > 3 { parts[3] } else { "" }); said = said_of(mut fonts[0], parts[2]) }
+            out.push(said)
+            out.push("\n")
+        }
+        std.sys.write_text(args[1], out) catch { std.sys.IoError { .. } => { return 5 } }
+        0
+    }
+}
+
+fn one_font(path: str) -> Vec<kicad_plot.SizedFont> needs { std.sys.Fs } {
+    let d = std.sys.Fs.read(path) catch { _ => return [] }
+    [kicad_plot.size_font(d, 1433) catch { _ => return [] }]
+}
+
+fn said_of(mut f: kicad_plot.SizedFont, text: str) -> str {
+    let cells = f.line_cells(text) catch { _ => return "?" }
+    let out = ""
+    for i in 0..cells.len() { if i > 0 { out.push(" ") }; out.push(cells[i]) }
+    out
+}

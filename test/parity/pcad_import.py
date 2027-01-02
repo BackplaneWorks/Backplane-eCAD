@@ -2,7 +2,7 @@
 """pcb import of P-CAD boards against KiCad: test/parity/pcad_import.py BLOOD_CLI KICAD_CLI
 
 KiCad's own test board, made ones for the things it does not have, and copies of all of them with a word changed, a line lost or a line twice.
-KICAD_REF is KiCad's source, N the number of random and of changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once.
+KICAD_REF is KiCad's source, N the number of random and of changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once; SWEEP=1 adds a file for each single change to each kind of list.
 """
 import glob, os, random, re, shutil, subprocess, sys
 
@@ -83,6 +83,31 @@ own = {
     'comments': board(EDGE).replace('(library', '# (a "b\n   # c\n(library'), 'words': board(on(6, *[text(t) for t in ('\\x41\\x4g\\xq', '\\101\\7\\9', '\\n\\t\\\\', '#x', '\\a')]) + '  (attr 5 (a (b 2) 7) "s" "t" 9)\n'), 'offsheet': board(on(1, line('-500 -400', '-100 -100')) + multi(via('-20 -30'))),
 }
 
+# What KiCad reads past: names and numbers that are missing, cut or far too large.
+BIG = ['2147.4836mm', '2200mm', '-2200mm', '90000', '-90000', '1e9', '-1e300', '1e999', 'nan', '12x', '1,5', '.5.5', '-', '4294967297']
+PINNED = lambda inner: pattern('R', TWO, ITEMS[:2]).replace('(multiLayer', f'(attachedPattern (patternName "R") {inner})\n(multiLayer', 1)
+PIN = lambda *pairs, word='': f'(padPinMap {word} ' + ' '.join(f'(padNum {n}) (compPinRef{p})' for n, p in pairs) + ')'
+def one(what='R', lib='', netlist='', more='', **how): return board(EDGE + multi(part(what, 'U1', attrs=NAMES, **how), part(what, 'U2', '2000 2000', 90, True, NAMES)) + more, LIB + pattern('R', TWO, ITEMS) + lib, NETS + netlist)
+def wordless(s, kind): return re.sub(rf'\({kind} "[^"]*"', f'({kind}', s, count=1)
+odd = {
+    **{f'at_{i}': board(EDGE + on(1, line(f'{v} 100', f'300 {v}'), f'(arc (pt {v} 50) (radius 50) (startAngle 10.0) (sweepAngle 120.0) (width 10.0) )', poly(f'{v} 0', '50 0', f'50 {v}'), text('far', f'{v} 20')) + multi(pcad_pad(1, f'{v} 9'), via(f'9 {v}'), part('R', 'U1', f'{v} {v}', 30), part('R', 'U2', f'{v} 0', 90, True)), LIB + pattern('R', TWO, ITEMS), NETS) for i, v in enumerate(BIG)},
+    **{f'in_part_{i}': one('Q', pattern('Q', [pcad_pad(1, f'{v} 9'), pcad_pad(2, f'9 {v}', 'Oval', v)], [line(f'{v} 100', f'300 {v}'), f'(arc (pt {v} 50) (radius {v}) (startAngle {v}) (sweepAngle 120.0) (width 10.0) )', poly(f'{v} 0', '50 0', f'50 {v}'), f'(triplePointArc (pt 0 {v}) (pt 40 0) (pt {v} 40) (width 5.0) )', text('far', f'{v} 20')]), turn=33) for i, v in enumerate(BIG)},
+    **{f'turn_{i}': one(turn=v, more=on(6, text('t', '9 9', v), f'(arc (pt 0 50) (radius 50) (startAngle {v}) (sweepAngle 120.0) (width 10.0) )', f'(arc (pt 0 50) (radius 50) (startAngle 0) (sweepAngle {v}) (width 10.0) )') + multi(pcad_pad(1, '1 9', 'Oval', v))) for i, v in enumerate(BIG)},
+    **{f'size_{i}': board(EDGE + on(1, line('1 100', '300 2', v)) + multi(pcad_pad(1, '1 9', 'V'), via('9 9', 'V')) + on(6, text('big', '9 9', look='V')), LIB + PV + PV.replace('pad', 'via') + style('V', 'False', font('Stroke', f'fontHeight {v}', f'strokeWidth {v}'))) for i, v in enumerate(BIG) for PV in [f'(padStyleDef "V" (holeDiam 5) ' + shape('Oval', v, 60, 1) + ')']},
+    **{f'hole_{i}': board(EDGE + multi(pcad_pad(1, '1 9', 'V'), pcad_pad(1, '99 9', 'W'), part('R', 'U1')), LIB + f'(padStyleDef "V" (holeDiam {v}) ' + shape('Oval', 50, 60, 1) + f')(padStyleDef "W" (holeDiam {v}) (isHolePlated False) ' + shape('MtHole', 50, 60, 1) + ')' + pattern('R', [pcad_pad(1, '5 5', 'V'), pcad_pad(2, '99 9', 'W')])) for i, v in enumerate(['-5', '-90000', '1e9', 'x'])},
+    **{f'outline_{i}': board(on(3, line('0 0', f'{v} 0'), line(f'{v} 0', f'{v} {v}'), line(f'{v} {v}', '0 0'), line('0 0', '5 5')) + on(12, line('0 0', '1 1')), netlist=NETS, layers=LAYERS + PLANE) for i, v in enumerate(BIG)},
+    **{f'number_{i}': board(on(v, line('0 0', '90 90')) + on(1, line('0 0', '90 90')), layers=LAYERS + [('In1', v, 'Signal'), ('In9', 9, 'Signal')]) for i, v in enumerate(['30x', '4294967297', '4294967326', '99999999999999999999', '-0', '+31', '2147483648'])},
+    'no_style': board(EDGE + multi(wordless(pcad_pad(1, '5 5', 'Oval', net='GND', pin='7'), 'padStyleRef'))), 'no_net': board(EDGE + multi(wordless(pcad_pad(1, '5 5', ' Oval', net='GND', pin='7'), 'netNameRef'), wordless(via('7 7', ' Small', 'GND'), 'netNameRef'), wordless(pcad_pad(1, '9 9', 'Oval', pin='7'), 'defaultPinDes'), wordless(pcad_pad(1, '20 9', 'Oval', net='GND', pin='7'), 'defaultPinDes')), netlist=NETS),
+    'no_kind': one(netlist=wordless(inst('U1', 'C', ' 1k '), 'compRef'), lib=comp('R', 'R', 'A1', '2')), 'no_value': one(netlist=wordless(inst('U1', 'C', '1k'), 'compValue'), lib=comp('C', 'R', 'A1', '2')), 'no_pin': one(netlist=inst('U1', 'C') + inst('U2', 'C'), lib=wordless(comp('C', 'R', 'A1', '2'), 'compPinRef')),
+    'no_placed': one(netlist=wordless(inst('', 'D', 'first'), 'compInst') + inst('U2', 'C', 'last') + wordless(inst('', 'D', 'then'), 'compInst'), lib=comp('C', 'R', 'U1', 'U2') + comp('D', 'R', 'U2', 'U1')), 'no_placed_else': one(netlist=wordless(inst('', 'D', 'first'), 'compInst') + inst('U9', 'C', 'last'), lib=comp('C', 'R', 'U1', 'U2') + comp('D', 'R', 'U2', 'U1')),
+    'pinned': one('S', PINNED(PIN((1, ' "A1"'), (2, ' "B"'))).replace('"R"', '"S"')), 'pinned_bare': one('S', PINNED(PIN((1, ''), (2, ' "B"'))).replace('"R"', '"S"')), 'pinned_case': one('S', PINNED(PIN((1, ' "A1"')).replace('padNum', 'PadNum')).replace('"R"', '"S"')), 'pinned_and_placed': one('S', PINNED(PIN((1, ' "A1"'), (2, ' "B"'))).replace('"R"', '"S"') + comp('C', 'S', 'X'), inst('U1', 'C')),
+    'map_words': one(netlist=inst('U1', 'C') + inst('U2', 'C'), lib='(compDef "C" (attachedPattern ' + PIN((1, ' "A1"'), (2, ' "B"'), word='"q" z') + '))'), 'map_odd': one(netlist=inst('U1', 'C'), lib='(compDef "C" (attachedPattern (padPinMap (x) (padNum 1) (compPinRef "A") (padNum 2) (compPinRef "B") (padNum 1))))'), 'map_numbers': one(netlist=inst('U1', 'C'), lib='(compDef "C" (attachedPattern ' + PIN(('1x', ' "A1"'), ('4294967298', ' "B"')) + '))'),
+    'colon': one(netlist=inst('U1', 'a:b') + inst('U2', ':c')), 'colons': one(netlist=inst('U1', 'a <q>:b:c<d>') + inst('U2', 'x:')), 'colon_pattern': one('a:b', pattern('a:b', TWO)),
+    'no_pattern': one().replace('(patternRef "R")', '', 1), 'no_original': one().replace('(originalName "R")', '', 1), 'no_font': one().replace('"(Default)"\n' + STROKE, '"(Default)"\n'), 'odd_weight': board(EDGE + on(6, text('a', look='W')), LIB + style('W', 'True', font('TrueType', 'fontHeight 70.0', 'fontWeight 700x'))),
+    **{f'no_corners_{k}': board(EDGE + on(1, f'({k} (width 5) ({v}) )') + multi('(polyKeepOut (pcbPoly) )' if k == 'x' else '')) for k, v in [('pcbPoly', 'x'), ('planeObj', 'planeOutline'), ('planeObj', 'pcbPoly'), ('polyCutOut', 'pcbPoly'), ('copperPour95', 'pcbPoly'), ('copperPour95', 'pourOutline'), ('x', 'x')]},
+}
+own.update({'odd_' + k: s for k, s in odd.items()})
+
 r = random.Random(SEED)
 def near(n): return round(r.uniform(-n, n), r.choice([0, 1, 3]))
 def spot(n=3000): return f'{near(n)} {near(n)}'
@@ -106,7 +131,7 @@ def put(name, s):
 if SEED == 1:
     for k, s in {**boards, **own}.items(): put(k, s)
 for i in range(N): put(f'made-{SEED}-{i}', made())
-base = {**{k: v for k, v in own.items() if len(v) > 9000}, **boards}
+base = {**{k: v for k, v in own.items() if len(v) > 9000 and not k.startswith('odd_')}, **boards}
 WORDS = ['0', '1', '-5', '90.0', '2.5mm', 'True', 'False', '"GND"', '"x y"', '(pt 5 5)', '6', '30', 'x', '']
 for i in range(N):
     k = r.choice(sorted(base)); l = base[k].split('\n')
@@ -117,6 +142,10 @@ for i in range(N):
         else:
             w = re.split(r'(\s+|(?=\))|(?<=\())', l[n]); m = r.randrange(len(w)); w[m] = r.choice(WORDS); l[n] = ''.join(w)
     put(f'{k}-{SEED}-{i}', '\n'.join(l))
+if os.environ.get('SWEEP'):
+    # Every kind of list lost, twice, without what is in it, and each of its words another one.
+    from list_sweep import changes
+    for k, s in changes({**{k: v for k, v in own.items() if not k.startswith('odd_')}, **boards}): put('sweep-' + k, s)
 if not files: sys.exit('nothing to compare')
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if SEED == 1 and not ONLY:

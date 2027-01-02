@@ -1,0 +1,66 @@
+namespace kicad_ipc;
+
+priv const VARIANT_COMP: str = "(comp (ref \"R1\") (value \"1k\") (fields (field (name \"Tol\") \"5%\")) (property (name \"dnp\")) (variants
+ (variant (name \"b\") (property (name \"exclude_from_bom\") (value \"1\")) (fields (field (name \"Value\") \"2k\")))
+ (variant (name \"A\") (property (name \"dnp\") (value \"0\")) (fields (field (name \"Footprint\") \"L:B\") (field (name \"Tol\") \"1%\")))))"
+priv const VARIANT_FP: str = "(footprint \"L:A\" (layer \"F.Cu\") (uuid \"u\") (property \"Reference\" \"R1\" (at 0 0)) (property \"Value\" \"1k\" (at 0 1)) (attr smd) (embedded_fonts no))"
+
+priv fn variant_tree(s: str) -> kicad_sexpr.Tree { kicad_sexpr.tree(s) ?? kicad_sexpr.atom("bad") }
+priv fn variant_place(fp: kicad_sexpr.Tree) -> PartPlace { PartPlace { fp: fp.clone(), had: own_variants(fp), stand_in: false } }
+
+test "a footprint gets the marks and fields of its variants, and nothing the second time" {
+    let asked = asked_variants(variant_tree(VARIANT_COMP))
+    assert asked.len() == 2 && asked[0].name == "A" && asked[1].name == "b"
+    let rules = part_rules(std.json.Value.Null, false, true, false, 20261031)
+    let (made, said) = variants_applied(asked, [variant_place(variant_tree(VARIANT_FP))], "L:A", rules)
+    // A asks for another footprint, so there is nothing of it here.
+    assert said == ["Added R1 'exclude from BOM' attribute to variant b.", "Changed R1 field 'Value' to '2k' on variant b."]
+    let own = own_variants(made[0])
+    assert own.len() == 1 && own[0].name == "b" && (own[0].marks.lookup("exclude_from_bom") ?? false) && own[0].fields == [("Value", "2k")]
+    let (_, again) = variants_applied(asked, [variant_place(made[0])], "L:A", rules)
+    assert again.is_empty()
+    // A name in other letters is the same variant.
+    let loud = asked_variants(variant_tree(VARIANT_COMP.replace("\"b\"", "\"B\"")))
+    let (_, still) = variants_applied(loud, [variant_place(made[0])], "L:A", rules)
+    assert still.is_empty()
+    let (bare, gone) = variants_applied([], [variant_place(made[0])], "L:A", rules)
+    assert gone == ["Removed variant R1:b no longer associated with footprint L:A."] && own_variants(bare[0]).is_empty()
+}
+
+test "a footprint that only a variant asks for is placed in that variant alone" {
+    let comp = variant_tree(VARIANT_COMP)
+    let asked = asked_variants(comp)
+    assert asked_footprints(asked, "L:A") == ["L:B"]
+    let other = variant_tree(VARIANT_FP.replace("L:A", "L:B"))
+    let rules = part_rules(std.json.Value.Null, false, true, false, 20261031)
+    let (made, _) = variants_applied(asked, [variant_place(variant_tree(VARIANT_FP)), variant_place(other)], "L:A", rules)
+    assert !part_is_marked(made[0], "dnp") && part_is_marked(made[1], "dnp")
+    for v in own_variants(made[0]) { assert (v.marks.lookup("dnp") ?? false) == (v.name == "A") }
+    for v in own_variants(made[1]) { assert (v.marks.lookup("dnp") ?? false) == (v.name == "b") }
+    // The symbol as it is for that footprint.
+    let seen = as_variant(comp, asked, "L:B", "L:A")
+    assert part_says(seen, "dnp").is_none() && part_says(comp, "dnp").is_some() && part_fields(seen) == [("Tol", "1%")]
+    // One that stands for the design's own under another name is placed.
+    let (stands, lines) = variants_applied([], [PartPlace { fp: other, had: [], stand_in: true }], "L:A", rules)
+    assert lines.is_empty() && !part_is_marked(stands[0], "dnp")
+}
+
+test "a board's variants follow the netlist's list" {
+    let net = variant_tree("(export (variants (variant (name \"ONE\") (description \"d\")) (variant (name \"two\"))))")
+    let (list, lines) = listed_variants(net, [("one", ""), ("three", "x")])
+    assert list == [("one", "d"), ("two", "")]
+    assert lines == ["Updated description for variant 'one'.", "Added variant 'two'.", "Removed variant 'three'."]
+}
+
+test "parts join and leave groups, and a group of one is none" {
+    let want = NetGroup { id: "g", path: "g", name: "G", lib: "", members: [] }
+    let all: Vec<BoardGroup> = []
+    for p in ["p", "q"] { assert part_group(mut all, .Some(NetGroup { id: want.id.clone(), path: want.path.clone(), name: want.name.clone(), lib: "", members: [] }), p, "R1", false) == ["Added R1 to group 'G'."] }
+    assert all.len() == 1 && (group_text(all[0], 20261031) ?? "").contains("(members \"p\" \"q\")")
+    assert part_group(mut all, .None, "p", "R1", true) == ["Remove R1 from group 'G'."] && all[0].members.len() == 2
+    let _ = part_group(mut all, .None, "p", "R1", false)
+    assert all[0].gone && group_text(all[0], 20261031).is_none()
+    // KiCad's own numbers for a group on a sheet and in a sheet above.
+    assert group_id("/00000000-0000-4000-b000-000000000003") == "21d5e324-2a7e-53d4-a130-6e4f8ae8287a"
+    assert group_id("AB") == "ab"
+}

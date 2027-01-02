@@ -276,11 +276,11 @@ fn FontFile.takes(f: FontFile, base: u64, which: u64, mut set: Vec<bool>) {
 fn FontFile.all_chars(f: FontFile) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let m = f.map
-    if f.map_kind == 12 {
+    if f.map_kind >= 12 {
         for i in 0..low(f.u32(m + 12).to_i64(), 1000000).to_u64() {
             let r = m + 16 + 12 * i
             for c in f.u32(r)..f.u32(r + 4) + 1 {
-                let g = f.u32(r + 8) + c - f.u32(r)
+                let g = if f.map_kind == 13 { f.u32(r + 8) } else { f.u32(r + 8) + c - f.u32(r) }
                 if g != 0 && g < f.glyphs { out.push((c, g)) }
             }
         }

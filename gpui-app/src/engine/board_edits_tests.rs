@@ -44,6 +44,28 @@ fn flipping_a_footprint_twice_gives_it_back() {
     assert_eq!(once.compact(), fp.compact());
 }
 
+/// As KiCad writes them: a box's angle is that in its footprint, and a point stays on its layer.
+#[test]
+fn a_footprints_boxes_and_points_change_sides_as_in_kicad() {
+    let fp = parse(
+        r#"(footprint "L:P" (layer "F.Cu") (uuid "0") (transform (translate 10 5) (rotate 30) (scale 1 1))
+        (fp_text_box "a" (start 1 2) (end 5 4) (layer "F.SilkS") (uuid "1") (effects (font (size 1 1)) (justify left)))
+        (fp_text_box "b" (start 1 2) (end 5 4) (angle 90) (layer "F.SilkS") (uuid "2") (effects (font (size 1 1)) (justify left)))
+        (point (at 2 1) (size 1) (layer "F.SilkS") (uuid "3")))"#,
+    );
+    let angles = |fp: &Sexpr| fp.all("fp_text_box").map(|b| b.get("angle").map(Sexpr::compact).unwrap_or_default()).collect::<Vec<_>>();
+    let mut other = fp.clone();
+    flip_footprint(&mut other, 20., 2).unwrap();
+    assert_eq!(angles(&other), ["(angle 180)", "(angle 90)"]);
+    assert_eq!(other.get("fp_text_box").unwrap().get("layer").unwrap().arg(0), "B.SilkS");
+    let point = other.get("point").unwrap();
+    assert_eq!((point.xy("at"), point.get("layer").unwrap().arg(0)), (Some([2., -1.]), "F.SilkS".into()));
+    flip_footprint(&mut other, 20., 2).unwrap();
+    assert_eq!(other.compact(), fp.compact());
+    set_footprint_angle(&mut other, 75.).unwrap();
+    assert_eq!(angles(&other), ["", "(angle 90)"]);
+}
+
 #[test]
 fn a_symbol_mirrored_both_ways_is_turned_half_round() {
     let mut s = parse(r#"(symbol (lib_id "D:R") (at 10 10 90) (unit 1) (uuid "0") (property "Reference" "R1" (at 12 8 0)))"#);
@@ -567,15 +589,19 @@ fn a_new_net_comes_with_the_first_item_on_it() {
     assert!(doc.text().unwrap() == before);
     drop(doc);
 
-    // Older boards number their nets, also one with nothing but pads. They are left as they are.
+    // Older boards number their nets, also one with nothing but pads: the new net gets the next number.
     for copper in [true, false] {
         fs::write(&file, board(20241229, "1", copper)).unwrap();
         let mut doc = Document::open(&file).unwrap();
         let before = doc.text().unwrap();
         for id in ids(&mut doc) {
-            assert!(doc.apply(&set(id, NEW_NET, "NEW")).unwrap_err().contains("older format"));
+            doc.apply(&set(id, NEW_NET, "NEW")).unwrap();
+            assert_eq!(net(&mut doc, id), "NEW");
+            let text = doc.text().unwrap();
+            assert!(text.contains(r#"(net 2 "NEW")"#) && !text.contains(r#"(net "NEW")"#), "{text}");
+            doc.undo().unwrap();
+            assert!(doc.text().unwrap() == before);
         }
-        assert!(doc.text().unwrap() == before);
     }
     fs::remove_dir_all(&folder).unwrap();
 }

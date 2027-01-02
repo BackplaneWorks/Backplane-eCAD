@@ -26,14 +26,15 @@ fn sheet_facts(file: WxBytes, mut refused: Vec<str>) -> Option<(i64, i64, i64)> 
 
 fn areas_of_file(kind: str, file: Vec<u8>, at: kicad_plot.P, wide: i64, high: i64) -> Vec<kicad_sexpr.Tree> fails { Broken } {
     let out: Vec<kicad_sexpr.Tree> = []
+    // Places past 32 bits stop at their end, and sums go round there.
     // Of a picture that wxWidgets does not load, nothing is drawn.
     let k = kicad_plot.picture_named(kind, file) ?? return out
     let dots = k.w * k.h
     if dots > 30000 {
         let less = std.f64.sqrt(30000.0 / dots.to_f64())
         let (w, h) = ((k.w.to_f64() * less).to_u64(), (k.h.to_f64() * less).to_u64())
-        // Too thin for wxWidgets.
-        if w == 0 || h == 0 { fail broken("") }
+        // Too thin for wxWidgets to shrink, which leaves no picture.
+        if w == 0 || h == 0 { return out }
         k = kicad_plot.made_smaller(k, w, h)
     }
     let (over, down) = (wide.to_f64() / k.w.to_f64(), high.to_f64() / k.h.to_f64())
@@ -58,7 +59,7 @@ fn areas_of_file(kind: str, file: Vec<u8>, at: kicad_plot.P, wide: i64, high: i6
         for poly in area.clone().simplified().eased(0).fractured().polys {
             if poly.is_empty() { continue }
             let way: Vec<kicad_plot.P> = []
-            for p in poly[0] { way.push(pt(p.x + at.x, p.y + at.y)) }
+            for p in poly[0] { way.push(round_p(pt(p.x + most32(at.x), p.y + most32(at.y)))) }
             out.push(es_tree(es_poly(way, "(stroke (width -0.0001) (type default)) (fill (type color) $paint)"))?)
         }
     }
@@ -75,10 +76,10 @@ test "a bitmap in a symbol becomes one area for each color that touches" {
     let all = areas_of_file("image/png", data.clone(), pt(100, 200), 300, 50)?
     assert all.len() == 2
     assert all[0].pretty().contains("(color 224 0 0 0.8784313725)") && all[1].pretty().contains("(color 0 0 224 0.5019607843)")
-    let spots = (all[1].find("pts") ?? fail broken("")).items()
+    let spots = (all[1].find("pts") ?? fail unread("an area in it cannot be drawn")).items()
     assert spots.len() == 5
     for p in spots { if p.is("xy") { assert p.arg(0) is "0.03" | "0.04" } }
-    assert (all[0].find("stroke") ?? fail broken("")).value("width", 0) == "-0.0001"
+    assert (all[0].find("stroke") ?? fail unread("an area in it cannot be drawn")).value("width", 0) == "-0.0001"
 }
 
 test "a picture under a wrong name or of a kind that has none is not drawn" {
@@ -93,6 +94,9 @@ test "a picture under a wrong name or of a kind that has none is not drawn" {
     assert picture_areas("image/png", "iVBORw0KGgoAAAANSUhEUgAA", pt(0, 0), 10, 10, mut refused)?.is_empty() && refused == ["Warning: IHDR: CRC error"]
     let gif = "R0lGODdhAwACAIIAAPr6+gDIAGRueAkIB/8AAAAA/wAAAAAAACwAAAAAAwACAAAICQAJBCgwQACAgAA7"
     assert picture_areas("image/gif", gif, pt(0, 0), 30, 20, mut refused)?.len() == 6
+    // 2147483647 and 10 more are -2147483639 in KiCad's 32 bits.
+    let far = areas_of_file("image/png", areas_sample(1, 1, [1, 2, 3], []), pt(0, 2147483648), 10, 10)?
+    assert far.len() == 1 && far[0].pretty().contains("214748.3647") && far[0].pretty().contains("-214748.3639")
 }
 
 test "how opaque a color is has ten digits that count" {
@@ -105,6 +109,6 @@ test "a mirrored picture is written anew, a turned one keeps its file" {
     let (same, turned) = es_posed(file.clone(), [.Turn(1, pt(0, 0))])?
     assert same == file && turned == 270
     let (other, _) = es_posed(file.clone(), [.Mirror(true, false)])?
-    let k = kicad_plot.read_loose(other) ?? fail broken("")
+    let k = kicad_plot.read_loose(other) ?? fail unread("an area in it cannot be drawn")
     assert k.k.rgb == [0, 0, 255, 255, 0, 0]
 }

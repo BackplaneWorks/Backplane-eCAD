@@ -400,7 +400,7 @@ fn dch_parse_comp_text(mut r: DchReader, mut comp: DchComp, limit: u64) -> bool 
         let kind = r.int3()?
         let fn_s = r.text()?
         let tx_s = r.text()?
-        if fn_s.is_empty() || fn_s.len() > 128 || tx_s.len() > 512 { fail broken("") }
+        if fn_s.is_empty() || fn_s.len() > 128 || tx_s.len() > 512 { fail unread("a text has no font, or is too long") }
         let fs = r.int4()?
         let _ = r.int3()?
         let cx = r.int4()?
@@ -408,7 +408,7 @@ fn dch_parse_comp_text(mut r: DchReader, mut comp: DchComp, limit: u64) -> bool 
         let _ = r.int4()?; let _ = r.int4()?; let _ = r.byte()?; let _ = r.byte()?
         let _ = r.int4()?; let _ = r.int4()?; let _ = r.int3()?; let _ = r.int3()?
         r.skip(4)?; let _ = r.int3()?
-        if r.at > lim { fail broken("") }
+        if r.at > lim { fail unread("data in it is not as DipTrace writes it") }
         comp.texts.push(DchCompText { kind, font_name: fn_s, text: tx_s, font_size: fs, coord_x: cx, coord_y: cy })
         true
     } catch { _ => false }
@@ -569,7 +569,7 @@ fn dch_parse_one_comp(mut r: DchReader, comp_end: u64) -> DchComp fails { Broken
             r.skip(3)?
             let kind = r.int3()?
             let fn_s = r.text()?
-            if fn_s.is_empty() || fn_s.len() > 64 { fail broken("") }
+            if fn_s.is_empty() || fn_s.len() > 64 { fail unread("a text has no font, or is too long") }
             let tx_s = r.text()?
             let fs = r.int4()?
             let _ = r.int3()?
@@ -577,7 +577,7 @@ fn dch_parse_one_comp(mut r: DchReader, comp_end: u64) -> DchComp fails { Broken
             let cy = r.int4()?
             r.skip(2)?; let _ = r.int4()?; let _ = r.int4()?; r.skip(1)?
             let _ = r.int3()?; let _ = r.int3()?; let _ = r.int3()?
-            if r.at > ceil { fail broken("") }
+            if r.at > ceil { fail unread("data in it is not as DipTrace writes it") }
             if kind == 2 || kind == 3 {
                 comp.texts.push(DchCompText { kind, font_name: fn_s, text: tx_s, font_size: fs, coord_x: cx, coord_y: cy })
             }
@@ -612,11 +612,11 @@ fn dch_parse_one_comp(mut r: DchReader, comp_end: u64) -> DchComp fails { Broken
             let found = try {
                 r.skip(3)?
                 let kind = r.int3()?
-                if kind != 2 && kind != 3 { fail broken("") }
+                if kind != 2 && kind != 3 { fail unread("data in it is not as DipTrace writes it") }
                 let fn_s = r.text()?
-                if fn_s.is_empty() || fn_s.len() > 64 { fail broken("") }
+                if fn_s.is_empty() || fn_s.len() > 64 { fail unread("a text has no font, or is too long") }
                 let tx_s = r.text()?
-                if tx_s.is_empty() || tx_s.len() > 256 { fail broken("") }
+                if tx_s.is_empty() || tx_s.len() > 256 { fail unread("a text has no font, or is too long") }
                 let fs = r.int4()?
                 let _ = r.int3()?
                 let cx = r.int4()?
@@ -787,16 +787,16 @@ fn dch_parse_sheet_shapes(mut r: DchReader, mut f: DchFile) {
                 let lw = r.int4()?
                 let _ = r.text()?; let _ = r.text()?
                 let fdd = r.int3()?; let pc = r.int3()?
-                if fa != 1 || fb != 0 || fda != 0 || fdb != 0 || fdc != -1 || fdd != 0 { fail broken("") }
-                if kc != 1 && kc != 4 { fail broken("") }
-                if ord < 0 || ord > 1000 || si < 0 || si >= f.num_sheets { fail broken("") }
-                if lw < 0 || lw > 200000 || pc < 1 || pc > 100 { fail broken("") }
+                if fa != 1 || fb != 0 || fda != 0 || fdb != 0 || fdc != -1 || fdd != 0 { fail unread("data in it is not as DipTrace writes it") }
+                if kc != 1 && kc != 4 { fail unread("data in it is not as DipTrace writes it") }
+                if ord < 0 || ord > 1000 || si < 0 || si >= f.num_sheets { fail unread("data in it is not as DipTrace writes it") }
+                if lw < 0 || lw > 200000 || pc < 1 || pc > 100 { fail unread("data in it is not as DipTrace writes it") }
                 let pts: Vec<kicad_plot.P> = []
                 for _ in 0..pc.to_u64() { let x = r.int4()?; let y = r.int4()?; pts.push(pt(x, y)) }
                 let ta = r.int3()?; let tb = r.int3()?
                 let tfa = r.byte()?; let tfb = r.byte()?
                 let ex = r.int4()?; let ey = r.int4()?
-                if ta != -1 || tb != -1 || tfa != 0 || tfb != 1 || ex != -20000 || ey != 10000 { fail broken("") }
+                if ta != -1 || tb != -1 || tfa != 0 || tfb != 1 || ex != -20000 || ey != 10000 { fail unread("data in it is not as DipTrace writes it") }
                 shapes.push(DchSheetShape { kind_code: kc, sheet_index: si, line_width: lw, r: cr, g: cg, b: cb, points: move pts })
                 true
             } catch { _ => false }

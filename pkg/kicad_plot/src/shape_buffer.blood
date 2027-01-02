@@ -1,0 +1,170 @@
+/// The letters of a line while they are being shaped (hb_buffer_t of HarfBuzz 12.3.2, Old MIT license).
+namespace kicad_plot
+
+const IS_BASE: u64 = 2
+const IS_LIGATURE: u64 = 4
+const IS_MARK: u64 = 8
+const WAS_CHANGED: u64 = 0x10
+const WAS_JOINED: u64 = 0x20
+const WAS_SPLIT: u64 = 0x40
+
+/// One letter. `c` is its character, `g` its number in the font.
+struct Letter {
+    c: u64
+    g: u64 = 0
+    mask: u64 = 0
+    /// Which character of the line it comes from, or the first of them.
+    from: u64 = 0
+    /// The general category and the combining class of its character.
+    kind: u64 = 0
+    class: u64 = 0
+    /// Never shown; so but to be seen by lookups; going on with the letter before.
+    mute: bool = false
+    hidden: bool = false
+    goes_on: bool = false
+    space: u64 = 0
+    /// What it is to the font and what became of it: IS_MARK and so on, with the kind of mark from bit 8 up.
+    props: u64 = 0
+    /// The ligature it belongs to, which part of that, and for a ligature how many parts it has.
+    tie: u64 = 0
+    part: u64 = 0
+    parts: u64 = 0
+    act: u64 = 0
+    /// What it is to the grammar of syllables.
+    sort: u64 = 0
+    /// It was taken away by an Apple table, and is still to be left out.
+    gone: bool = false
+    syllable: u64 = 0
+    wide: i64 = 0
+    tall: i64 = 0
+    right: i64 = 0
+    up: i64 = 0
+    /// How far away the letter is that this one hangs on, and whether as a mark (1) or in a chain (2).
+    chain: i64 = 0
+    hang: u64 = 0
+}
+
+fn Letter.is_unicode_mark(g: Letter) -> bool { g.kind >= KIND_SPACING_MARK && g.kind <= KIND_MARK }
+fn Letter.is_mark(g: Letter) -> bool { g.props & IS_MARK != 0 }
+fn Letter.pieces(g: Letter) -> u64 { if g.props & IS_LIGATURE != 0 && g.parts > 0 { g.parts } else { 1 } }
+
+fn glyph_for(c: u64, from: u64) -> Letter {
+    let g = Letter { c, from, kind: char_kind(c) }
+    if c >= 0x80 && is_ignorable(c) { g.mute = true; g.hidden = is_selector(c) && c < 0x1810 || c >= 0xE0020 && c <= 0xE007F || c == 0x34F }
+    if g.is_unicode_mark() { g.goes_on = true; g.class = char_class(c) }
+    g
+}
+
+struct LetterRow {
+    at: Vec<Letter>
+    out: Vec<Letter> = []
+    i: u64 = 0
+    /// Letters go to `out` when they are done with.
+    moving: bool = false
+    leftward: bool = false
+    ties: u64 = 0
+    steps: u64 = 0
+}
+
+fn LetterRow.start(mut r: LetterRow) { r.out = []; r.i = 0; r.moving = true }
+
+fn LetterRow.finish(mut r: LetterRow) {
+    for k in r.i..r.at.len() { r.out.push(r.at[k].clone()) }
+    r.at = std.mem.take(mut r.out)
+    r.i = 0
+    r.moving = false
+}
+
+fn LetterRow.next(mut r: LetterRow) { if r.moving { r.out.push(r.at[r.i].clone()) }; r.i += 1 }
+
+/// How many letters are behind, and the k-th of them.
+fn LetterRow.behind(r: LetterRow) -> u64 { if r.moving { r.out.len() } else { r.i } }
+fn LetterRow.back(r: LetterRow, k: u64) -> Letter { if r.moving { r.out[k].clone() } else { r.at[k].clone() } }
+
+fn LetterRow.total(r: LetterRow) -> u64 { r.behind() + r.at.len() - r.i }
+
+fn LetterRow.move_to(mut r: LetterRow, k: u64) {
+    if !r.moving { r.i = k; return }
+    while r.out.len() < k && r.i < r.at.len() { r.next() }
+    while r.out.len() > k {
+        let g = r.out[r.out.len() - 1].clone()
+        r.out.truncate(r.out.len() - 1)
+        if r.i == 0 {
+            let all: Vec<Letter> = [move g]
+            for s in r.at { all.push(s.clone()) }
+            r.at = move all
+        } else { r.i -= 1; r.at[r.i] = move g }
+    }
+}
+
+/// Letters that became one come from the same character.
+fn LetterRow.merge(mut r: LetterRow, from: u64, to: u64) {
+    if to < from + 2 { return }
+    let (a, b, least) = (from, to, r.at[from].from)
+    for k in from..to { least = std.num.min(least, r.at[k].from) }
+    while b < r.at.len() && r.at[b - 1].from == r.at[b].from { b += 1 }
+    while a > r.i && r.at[a - 1].from == r.at[a].from { a -= 1 }
+    if r.i == a && r.moving {
+        let was = r.at[a].from
+        let k = r.out.len()
+        while k > 0 && r.out[k - 1].from == was { r.out[k - 1].from = least; k -= 1 }
+    }
+    for k in a..b { r.at[k].from = least }
+}
+
+/// The same among the letters that are done with.
+fn LetterRow.merge_out(mut r: LetterRow, from: u64, to: u64) {
+    if to < from + 2 { return }
+    let (a, b, least) = (from, to, r.out[from].from)
+    for k in from..to { least = std.num.min(least, r.out[k].from) }
+    while a > 0 && r.out[a - 1].from == r.out[a].from { a -= 1 }
+    while b < r.out.len() && r.out[b - 1].from == r.out[b].from { b += 1 }
+    if b == r.out.len() {
+        let was = r.out[b - 1].from
+        let k = r.i
+        while k < r.at.len() && r.at[k].from == was { r.at[k].from = least; k += 1 }
+    }
+    for k in a..b { r.out[k].from = least }
+}
+
+/// Takes the letter in hand away.
+fn LetterRow.drop_one(mut r: LetterRow) {
+    let own = r.at[r.i].from
+    if !(r.i + 1 < r.at.len() && r.at[r.i + 1].from == own || !r.out.is_empty() && r.out[r.out.len() - 1].from == own) {
+        if !r.out.is_empty() {
+            let was = r.out[r.out.len() - 1].from
+            if own < was {
+                let k = r.out.len()
+                while k > 0 && r.out[k - 1].from == was { r.out[k - 1].from = own; k -= 1 }
+            }
+        } else if r.i + 1 < r.at.len() { r.merge(r.i, r.i + 2) }
+    }
+    r.i += 1
+}
+
+/// Leaves out the letters that are gone, or else the ones that aren't to be seen.
+fn LetterRow.leave_out(mut r: LetterRow, gone: bool) {
+    let kept: Vec<Letter> = []
+    for i in 0..r.at.len() {
+        let c = r.at[i].clone()
+        if !(if gone { c.gone && c.kind == KIND_FORMAT } else { c.is_mute() }) { kept.push(move c); continue }
+        if i + 1 < r.at.len() && r.at[i + 1].from == c.from { continue }
+        if !kept.is_empty() {
+            let was = kept[kept.len() - 1].from
+            if c.from < was { let k = kept.len(); while k > 0 && kept[k - 1].from == was { kept[k - 1].from = c.from; k -= 1 } }
+        } else if i + 1 < r.at.len() { r.i = 0; r.moving = false; r.merge(i, i + 2) }
+    }
+    r.at = move kept
+}
+
+fn LetterRow.new_tie(mut r: LetterRow) -> u64 {
+    r.ties += 1
+    if r.ties & 7 == 0 { r.ties += 1 }
+    r.ties & 7
+}
+
+fn LetterRow.turn(mut r: LetterRow) {
+    let out: Vec<Letter> = []
+    for k in 0..r.at.len() { out.push(r.at[r.at.len() - 1 - k].clone()) }
+    r.at = move out
+}

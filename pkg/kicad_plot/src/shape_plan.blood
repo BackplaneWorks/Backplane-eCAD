@@ -1,0 +1,226 @@
+/// Which features of a font a line of text is shaped with, in which order (hb-ot-map.cc and hb-ot-shape.cc of HarfBuzz 12.3.2, Old
+/// MIT license).
+namespace kicad_plot
+
+/// How a feature is used: everywhere; not across a joiner or a non-joiner; known to do without; picking at random; within a syllable.
+const FOR_ALL: u64 = 1
+const NOT_ZWNJ: u64 = 2
+const NOT_ZWJ: u64 = 4
+const SPARE: u64 = 8
+const AT_RANDOM: u64 = 16
+const IN_SYLLABLE: u64 = 32
+
+/// What is done between two stages.
+const ACT_NONE: u64 = 0
+const ACT_STRETCH: u64 = 1
+const ACT_ARABIC: u64 = 2
+
+/// The ways of writing that have rules of their own.
+const WAY_PLAIN: u64 = 0
+const WAY_ARABIC: u64 = 1
+const WAY_HEBREW: u64 = 2
+const WAY_THAI: u64 = 3
+const WAY_HANGUL: u64 = 4
+const WAY_INDIC: u64 = 5
+const WAY_KHMER: u64 = 6
+const WAY_MYANMAR: u64 = 7
+const WAY_ALL_OTHER: u64 = 8
+const WAY_PLAIN_MARKS: u64 = 9
+
+struct Trait { tag: u64, most: u64, usual: u64, flags: u64, stage: u64 }
+
+struct Feature { tag: u64, in_gsub: Option<u64>, in_gpos: Option<u64>, mask: u64, one: u64, flags: u64, stage: u64 }
+
+struct ShapePlan {
+    script: str
+    leftward: bool
+    way: u64 = 0
+    /// The way before Apple's tables have their say.
+    own_way: u64 = 0
+    gsub_script: u64 = 0
+    gpos_script: u64 = 0
+    /// Whether the font has rules for just this script.
+    found: bool = false
+    asked: Vec<Trait> = []
+    acts: Vec<u64> = []
+    features: Vec<Feature> = []
+    stages: Vec<Vec<Use>> = []
+    places: Vec<Use> = []
+    /// The mask every letter starts with.
+    all: u64 = 0
+}
+
+const EVERYWHERE: u64 = 0x10000000000
+
+fn ShapePlan.add(mut p: ShapePlan, name: str, flags: u64, most: u64 = 1) {
+    let t = Trait { tag: tag_of(name), most, usual: if flags & FOR_ALL != 0 { most } else { 0 }, flags, stage: p.acts.len() }
+    for k in 0..p.asked.len() {
+        if p.asked[k].tag != t.tag { continue }
+        if flags & FOR_ALL != 0 { p.asked[k].flags |= FOR_ALL; p.asked[k].most = t.most; p.asked[k].usual = t.usual } else {
+            p.asked[k].flags = p.asked[k].flags & ~FOR_ALL
+            p.asked[k].most = std.num.max(p.asked[k].most, t.most)
+        }
+        p.asked[k].flags |= flags & SPARE
+        return
+    }
+    p.asked.push(t)
+}
+
+fn ShapePlan.pause(mut p: ShapePlan, act: u64) { p.acts.push(act) }
+
+fn ShapePlan.feature(p: ShapePlan, name: str) -> Option<Feature> {
+    let tag = tag_of(name)
+    for f in p.features { if f.tag == tag { return .Some(f.clone()) } }
+    .None
+}
+
+/// The mask that turns a feature on, 0 when it isn't used.
+fn ShapePlan.mask_of(p: ShapePlan, name: str) -> u64 { if p.feature(name) is .Some(f) { f.one } else { 0 } }
+
+/// The script of a table that is used, by its tag and place; both 0 for none.
+fn FontFile.script_at(f: FontFile, base: u64, tags: [u64]) -> (u64, u64) {
+    if base == 0 { return (0, 0) }
+    let list = base + f.u16(base + 4)
+    let wants: Vec<u64> = []
+    for t in tags { wants.push(t) }
+    for t in [0x44464C54u64, 0x64666C74, LATIN] { wants.push(t) }
+    for want in wants { for i in 0..f.u16(list) {
+        let r = list + 2 + 6 * i
+        if f.u32(r) == want { return (want, list + f.u16(r + 4)) }
+    } }
+    (0, 0)
+}
+
+/// The list of features for a script, 0 for none.
+fn FontFile.system_at(f: FontFile, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    for n in 0..f.tongues.len() + 1 {
+        let want: u64 = if n < f.tongues.len() { f.tongues[n] } else { 0x64666C74 }
+        for i in 0..f.u16(at + 2) { if f.u32(at + 4 + 6 * i) == want { return at + f.u16(at + 8 + 6 * i) } }
+    }
+    if f.u16(at) == 0 { 0 } else { at + f.u16(at) }
+}
+
+fn FontFile.feature_in(f: FontFile, base: u64, sys: u64, tag: u64) -> Option<u64> {
+    if sys == 0 { return .None }
+    let list = base + f.u16(base + 6)
+    for i in 0..f.u16(sys + 4) {
+        let k = f.u16(sys + 6 + 2 * i)
+        if k < f.u16(list) && f.u32(list + 2 + 6 * k) == tag { return .Some(k) }
+    }
+    .None
+}
+
+fn FontFile.add_uses(f: FontFile, base: u64, k: u64, u: Use, mut out: Vec<Use>) {
+    let at = f.feature_at(base, k)
+    for i in 0..f.u16(at + 2) {
+        let index = f.u16(at + 4 + 2 * i)
+        let known = false
+        for j in 0..out.len() {
+            if out[j].index != index { continue }
+            out[j].mask |= u.mask
+            out[j].zwnj = out[j].zwnj && u.zwnj
+            out[j].zwj = out[j].zwj && u.zwj
+            known = true
+        }
+        if !known { out.push(Use { index, ..u }) }
+    }
+}
+
+/// The way a script is written, given the script its font has rules for.
+fn writing_way(script: str, gsub: u64) -> u64 {
+    let plain = gsub == 0x44464C54 || gsub == LATIN
+    match script {
+        "Arab" => WAY_ARABIC
+        "Syrc" => if gsub == 0x44464C54 { WAY_PLAIN } else { WAY_ARABIC }
+        "Thai" | "Laoo" => WAY_THAI
+        "Hang" => WAY_HANGUL
+        "Hebr" => WAY_HEBREW
+        "Beng" | "Deva" | "Gujr" | "Guru" | "Knda" | "Mlym" | "Orya" | "Taml" | "Telu" => if plain { WAY_PLAIN } else if gsub & 255 == 0x33 { WAY_ALL_OTHER } else { WAY_INDIC }
+        "Khmr" => WAY_KHMER
+        "Mymr" => if plain || gsub == 0x6D796D72 { WAY_PLAIN } else { WAY_MYANMAR }
+        "Qaag" => WAY_PLAIN_MARKS
+        _ => if !plain && !script.is_empty() && OTHER_WAYS.contains(script) { WAY_ALL_OTHER } else { WAY_PLAIN }
+    }
+}
+
+priv const OTHER_WAYS: str = "Tibt Mong Sinh Buhd Hano Tglg Tagb Limb Tale Bugi Khar Sylo Tfng Bali Nkoo Phag Cham Kali Lepc Rjng Saur Sund Egyp Java Kthi Mtei Lana Tavt Batk Brah Mand Cakm Plrd Shrd Takr Dupl Gran Khoj Sind Mahj Mani Modi Hmng Phlp Sidd Tirh Ahom Mult Adlm Bhks Marc Newa Gonm Soyo Zanb Dogr Gong Rohg Maka Medf Sogo Sogd Elym Nand Hmnp Wcho Chrs Diak Kits Yezi Cpmn Ougr Tnsa Toto Vith Kawi Nagm Gara Gukh Krai Onao Sunu Todr Tutg Berf Sidt Tayo Tols"
+
+fn FontFile.plan(f: FontFile, script: Option<u64>, extra: str, apart: bool, apple: bool) -> ShapePlan {
+    let (gsub, gpos) = (f.table("GSUB").0, f.table("GPOS").0)
+    if gsub != 0 && f.u16(gsub) == 0 { gsub = 0 }
+    if gpos != 0 && f.u16(gpos) == 0 { gpos = 0 }
+    let (name, leftward, tags): (str, bool, Vec<u64>) = ("", false, [])
+    if script is .Some(k) { name = script_name(k); leftward = script_leftward(k); tags = script_tags(k) }
+    let (one, one_at) = f.script_at(gsub, tags)
+    let (two, two_at) = f.script_at(gpos, tags)
+    let (one_sys, two_sys) = (f.system_at(one_at), f.system_at(two_at))
+    let p = ShapePlan { script: name.clone(), leftward, gsub_script: one, gpos_script: two, way: writing_way(name, one), own_way: writing_way(name, one), found: one != 0 && tags.contains(one) }
+    if apple && p.way != WAY_PLAIN { p.way = WAY_PLAIN_MARKS }
+    p.add("rvrn", FOR_ALL)
+    p.pause(ACT_NONE)
+    if leftward { p.add("rtla", FOR_ALL); p.add("rtlm", 0) } else { p.add("ltra", FOR_ALL); p.add("ltrm", FOR_ALL) }
+    for n in ["frac", "numr", "dnom"] { p.add(n, 0) }
+    p.add("rand", FOR_ALL | AT_RANDOM, 255)
+    p.add("Harf", FOR_ALL)
+    p.add("HARF", FOR_ALL)
+    let has_rclt = f.feature_in(gsub, one_sys, tag_of("rclt")) is .Some(_) || f.feature_in(gpos, two_sys, tag_of("rclt")) is .Some(_)
+    p.ask_for_way(has_rclt)
+    p.add("Buzz", FOR_ALL)
+    p.add("BUZZ", FOR_ALL)
+    for n in ["abvm", "blwm", "ccmp", "locl"] { p.add(n, FOR_ALL) }
+    for n in ["mark", "mkmk"] { p.add(n, FOR_ALL | NOT_ZWNJ | NOT_ZWJ) }
+    for n in ["rlig", "calt", "clig", "curs", "dist"] { p.add(n, FOR_ALL) }
+    p.add("kern", FOR_ALL | SPARE)
+    for n in ["liga", "rclt"] { p.add(n, FOR_ALL) }
+    if apart { p.add("liga", FOR_ALL, 0); p.add("clig", FOR_ALL, 0) }
+    if !extra.is_empty() { p.add(extra, FOR_ALL) }
+    p.override_for_way()
+    p.pause(ACT_NONE)
+    p.all = EVERYWHERE
+    let bit: u64 = 1
+    let (need_one, need_two) = (if one_sys != 0 { f.u16(one_sys + 2) } else { 0xFFFF }, if two_sys != 0 { f.u16(two_sys + 2) } else { 0xFFFF })
+    let need_stage: u64 = 0
+    for t in p.asked.clone() {
+        if t.most == 0 { continue }
+        if need_one != 0xFFFF && f.u32(gsub + f.u16(gsub + 6) + 2 + 6 * need_one) == t.tag { need_stage = t.stage }
+        let (a, b) = (f.feature_in(gsub, one_sys, t.tag), f.feature_in(gpos, two_sys, t.tag))
+        if a is .None && b is .None && t.flags & SPARE == 0 { continue }
+        let (mask, lowest) = (EVERYWHERE, EVERYWHERE)
+        if t.flags & FOR_ALL == 0 || t.most != 1 {
+            lowest = bit
+            mask = 0
+            let left = t.most
+            while left > 0 { mask |= bit; bit = bit * 2; left = left / 2 }
+            p.all |= t.usual * lowest & mask
+        }
+        p.features.push(Feature { tag: t.tag, in_gsub: a, in_gpos: b, mask, one: lowest, flags: t.flags, stage: t.stage })
+    }
+    for stage in 0..p.acts.len() {
+        let uses: Vec<Use> = []
+        let need = Use { index: 0, mask: EVERYWHERE, zwnj: true, zwj: true, per_syllable: false, random: false }
+        if need_one != 0xFFFF && need_stage == stage { f.add_uses(gsub, need_one, need, mut uses) }
+        for t in p.features { if t.stage == stage { if t.in_gsub is .Some(k) { f.add_uses(gsub, k, use_of(t), mut uses) } } }
+        uses.sort_by(|a, b| a.index.cmp(b.index))
+        p.stages.push(move uses)
+    }
+    let places: Vec<Use> = []
+    if need_two != 0xFFFF { f.add_uses(gpos, need_two, Use { index: 0, mask: EVERYWHERE, zwnj: true, zwj: true, per_syllable: false, random: false }, mut places) }
+    for t in p.features { if t.in_gpos is .Some(k) { f.add_uses(gpos, k, use_of(t), mut places) } }
+    places.sort_by(|a, b| a.index.cmp(b.index))
+    p.places = move places
+    move p
+}
+
+fn use_of(t: Feature) -> Use { Use { index: 0, mask: t.mask, zwnj: t.flags & NOT_ZWNJ == 0, zwj: t.flags & NOT_ZWJ == 0, per_syllable: t.flags & IN_SYLLABLE != 0, random: t.flags & AT_RANDOM != 0 } }
+
+/// The features that a way of writing asks for.
+fn ShapePlan.ask_for_way(mut p: ShapePlan, has_rclt: bool) {
+    if p.way == WAY_ARABIC { p.ask_arabic(has_rclt) } else if p.way == WAY_HANGUL { for n in ["ljmo", "vjmo", "tjmo"] { p.add(n, 0) } } else if p.way == WAY_INDIC { p.ask_indic() } else if p.way == WAY_KHMER { p.ask_khmer() } else if p.way == WAY_MYANMAR { p.ask_myanmar() } else if p.way == WAY_ALL_OTHER { p.ask_other() }
+}
+
+fn ShapePlan.override_for_way(mut p: ShapePlan) {
+    if p.way == WAY_HANGUL { p.add("calt", FOR_ALL, 0) }
+    if p.way == WAY_KHMER { p.add("clig", FOR_ALL) }
+    if p.way == WAY_INDIC || p.way == WAY_KHMER { p.add("liga", FOR_ALL, 0) }
+}

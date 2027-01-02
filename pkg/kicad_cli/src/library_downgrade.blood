@@ -15,6 +15,7 @@ pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = 
     let bare: Vec<kicad_sexpr.Tree> = []
     for x in (kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }).parts() {
         if !x.is("symbol") { bare.push(x.clone()); continue }
+        let x = kicad_cli.upgrade.symbol_words(x, v9)?
         if newer { plans.insert(x.arg(0), plan_texts(x, "", x.arg(0), .None, v9, at)?) }
         let n: Map<str, u64> = Map.new()
         if mapped(x) { add(mut n, "Pin-to-pad maps") }
@@ -89,6 +90,129 @@ pub fn downgrade_footprint(src: str, target: Target, omit: bool, at: Reading = R
     Lowered { text: if v9 { made.pretty() } else { kicad_cli.upgrade.all_copper(made.pretty()) }, losses: done.losses.clone() }
 }
 
+/// The footprint file `src` in a form that whatever reads files of the board format `version` reads, too: that of KiCad 10, 9 or, for
+/// any older version as well, 8, which KiCad 7 cannot open. Fails
+/// with what such a file cannot say, as nothing may be lost in silence.
+pub fn footprint_like(src: str, version: i64) -> str needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let .Some(target) = find_target(if version < 20260206 { "9.0" } else { "10.0" }) else { fail refuse("a format that is not known") }
+    let done = downgrade_footprint(src, target, false)?
+    for l in done.losses { match l.fate { .Keep | .Skip => {}, _ => fail refuse(l.what) } }
+    if done.lost || done.text.is_empty() { fail refuse(if done.why.is_empty() { "something that no older KiCad has" } else { done.why }) }
+    if version >= 20241229 { return done.text.clone() }
+    let whole = kicad_sexpr.tree(done.text) catch { _ => fail refuse("a file that cannot be read") }
+    for_eight(whole.with("version", node("version", "20240108")).with("generator_version", kicad_sexpr.strings("generator_version", ["8.0"])), "")?.pretty()
+}
+
+/// What KiCad 8 reads inside each part of a footprint file, from its own reader (`pcb_io_kicad_sexpr_parser.cpp` and
+/// `stroke_params.cpp` at format 20240108). Anything else makes it refuse the file, and with it the whole library.
+priv const EIGHT_WORDS: [(str, str); 32] = [
+    ("footprint module", "attr autoplace_cost180 autoplace_cost90 clearance descr dimension fp_arc fp_circle fp_curve fp_line fp_poly fp_rect fp_text fp_text_box generator generator_version group image layer locked model net_tie_pad_groups pad path placed private_layers property sheetfile sheetname solder_mask_margin solder_paste_margin solder_paste_ratio tags tedit thermal_gap thermal_width tstamp uuid version zone zone_connect"),
+    ("fp_arc fp_circle fp_curve fp_line fp_poly fp_rect gr_arc gr_bbox gr_circle gr_curve gr_line gr_poly gr_rect gr_vector", "angle center end fill layer locked mid net pts start status stroke tstamp uuid width"),
+    ("fp_text gr_text property", "at effects hide layer locked render_cache tstamp unlocked uuid"),
+    ("fp_text_box", "angle border effects end layer pts render_cache start stroke tstamp uuid"),
+    ("pad", "at chamfer chamfer_ratio clearance die_length drill keep_end_layers layers locked net options pinfunction pintype primitives property rect_delta remove_unused_layers roundrect_rratio size solder_mask_margin solder_paste_margin solder_paste_margin_ratio teardrops thermal_bridge_angle thermal_bridge_width thermal_gap thermal_width tstamp uuid zone_connect zone_layer_connections"),
+    ("drill", "offset"), ("options", "anchor clearance"), ("primitives", "gr_arc gr_bbox gr_circle gr_curve gr_line gr_poly gr_rect gr_vector width fill"),
+    ("teardrops", "allow_two_segments best_length_ratio best_width_ratio curve_points enabled filter_ratio max_length max_width prefer_zone_connections"),
+    ("zone", "attr connect_pads fill fill_segments filled_areas_thickness filled_polygon hatch keepout layer layers locked min_thickness name net net_name polygon priority tstamp uuid"),
+    ("connect_pads", "clearance"), ("keepout", "copperpour footprints pads tracks vias"), ("attr", "teardrop"), ("teardrop", "type"), ("polygon", "pts"),
+    ("filled_polygon", "island layer pts"), ("fill_segments", "pts"), ("zone fill", "arc_segments hatch_border_algorithm hatch_gap hatch_min_hole_area hatch_orientation hatch_smoothing_level hatch_smoothing_value hatch_thickness island_area_min island_removal_mode mode radius smoothing thermal_bridge_width thermal_gap"),
+    ("dimension", "arrow1a arrow1b arrow2a arrow2b crossbar feature1 feature2 format gr_text height layer leader_length locked orientation pts style tstamp type uuid width"),
+    ("format", "override_value precision prefix suffix suppress_zeroes units units_format"), ("style", "arrow_length extension_height extension_offset keep_text_aligned text_frame text_position_mode thickness"),
+    ("feature1 feature2 crossbar arrow1a arrow1b arrow2a arrow2b", "pts"), ("group", "id locked members uuid"), ("image", "at data layer locked scale uuid"),
+    ("model", "at hide offset opacity rotate scale"), ("offset rotate scale model_at", "xyz"), ("stroke", "color type width"),
+    ("effects", "font hide justify"), ("font", "bold face italic line_spacing size thickness"), ("render_cache", "polygon"), ("pts", "arc xy"), ("arc", "end mid start"),
+]
+
+/// Whether KiCad 8 reads the part `word` in a `parent`, which stands in an `above`.
+priv fn known_to_eight(word: str, parent: str, above: str) -> bool {
+    let place = if parent == "fill" && above == "zone" { "zone fill" } else if parent == "at" && above == "model" { "model_at" } else { parent.clone() }
+    for row in EIGHT_WORDS {
+        if row.0 != place && !row.0.split(" ").any({ p => p == place }) { continue }
+        return row.1.split(" ").any({ w => w == word })
+    }
+    false
+}
+
+/// Part `t` of a footprint in the form of KiCad 9, in an `above`, as KiCad 8 has it. What it has no word for is refused.
+priv fn for_eight(t: kicad_sexpr.Tree, above: str) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let here = t.head()
+    let drawing = here.starts_with("fp_") || here.starts_with("gr_")
+    for x in t.items() {
+        if x is .Atom(_) { out.push(x.clone()); continue }
+        let head = x.head()
+        match head {
+            "embedded_fonts" => { if x.arg(0) == "yes" { fail refuse("embedded fonts") }; continue }
+            "embedded_files" => { if x.parts().any({ f => f.is("file") }) { fail refuse("embedded files") }; continue }
+            "tenting" => fail refuse("tenting of its own on a pad")
+            "padstack" => fail refuse("a pad with other shapes on other layers")
+            "table" => fail refuse("a table")
+            "component_classes" => { if !x.parts().is_empty() { fail refuse("component classes") }; continue }
+            "placement" => { if x.value("enabled", 0) == "yes" { fail refuse("a placement area") }; continue }
+            "margins" => { if !usual_margins(t, x) { fail refuse("margins of its own in a text box") }; continue }
+            // It had a number of points, and was straight up to two.
+            "curved_edges" => { out.push(node("curve_points", if x.arg(0) == "yes" { "5" } else { "0" })); continue }
+            "arrow_direction" => { if x.arg(0) == "inward" { fail refuse("a dimension with arrows that point inward") }; continue }
+            // Single words then, which are there or not.
+            "suppress_zeroes" | "keep_text_aligned" => { if x.arg(0) != "no" { out.push(kicad_sexpr.atom(head)) }; continue }
+            // Nothing and none were the same.
+            "clearance" | "solder_mask_margin" | "solder_paste_margin" | "solder_paste_margin_ratio" | "solder_paste_ratio" | "thermal_gap" | "thermal_bridge_width" => {
+                if drawing { fail refuse("a drawing with a solder mask") }
+                if (here == "pad" || here == "footprint" || here == "module") && (kicad_sexpr.fixed(x.arg(0), 6) ?? 0) == 0 { fail refuse("a $head of 0") }
+                if head == "solder_paste_margin_ratio" && here == "footprint" { out.push(node("solder_paste_ratio", x.arg(0))); continue }
+            }
+            "layers" => if drawing { fail refuse("a drawing with a solder mask") }
+            "fill" => if drawing && x.items().len() == 2 && !["yes", "no", "none", "solid"].any({ w => w == x.arg(0) }) { fail refuse("a hatched drawing") }
+            _ => {}
+        }
+        if !known_to_eight(head, here, above) { fail refuse("$head in a $here") }
+        if head == "layer" || head == "layers" || head == "private_layers" {
+            for i in 0..x.items().len() { if (std.num.parse_u64(x.arg(i).strip_prefix("User.") ?? "") ?? 0) > 9 { fail refuse("layer ${x.arg(i)}") } }
+        }
+        out.push(for_eight(x, here)?)
+    }
+    .List(move out)
+}
+
+/// The footprint file `made`, which has the format `version` in its head, if a KiCad that reads that format can read it still after
+/// it was changed from `old`; in the words of that format where they differ. Fails with what it cannot say.
+pub fn footprint_still_like(made: str, old: str, version: i64, today: i64) -> str needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    if version >= today || made == old { return made.clone() }
+    if version >= 20241229 {
+        let why = why_not(made, version, today)
+        if !why.is_empty() && why != why_not(old, version, today) { fail refuse(why) }
+        return made.clone()
+    }
+    let t = kicad_sexpr.tree(made) catch { _ => fail refuse("a file that cannot be read") }
+    let done = for_eight(t, "") catch {
+        kicad_cli.upgrade.NoUpgrade { what } => {
+            // What was there before is its own business.
+            let before = try { let _ = for_eight(kicad_sexpr.tree(old)?, "")?; "" } catch { kicad_cli.upgrade.NoUpgrade { what: w } => w.clone(), _ => "" }
+            if before == what { return made.clone() }
+            fail refuse(what)
+        }
+    }
+    if done.pretty() == t.pretty() { made.clone() } else { done.pretty() }
+}
+
+/// Why the footprint `src` cannot be told in the words of the format `version`, or nothing.
+priv fn why_not(src: str, version: i64, today: i64) -> str needs { std.sys.Fs } {
+    let t = kicad_sexpr.tree(src) catch { _ => return "a file that cannot be read" }
+    try { let _ = footprint_like(t.with("version", node("version", "$today")).pretty(), version)?; "" } catch { kicad_cli.upgrade.NoUpgrade { what } => what.clone() }
+}
+
+/// Whether a text box has the margins that KiCad 8 gives every one, or ones that differ by 1 nm, as halves are rounded in two ways.
+pub fn usual_margins(t: kicad_sexpr.Tree, m: kicad_sexpr.Tree) -> bool {
+    let high = if t.find("effects") is .Some(e) && e.find("font") is .Some(f) && f.find("size") is .Some(s) { kicad_sexpr.fixed(s.arg(0), 6) ?? 0 } else { 1500000 }
+    let pen = if t.find("stroke") is .Some(s) { kicad_sexpr.fixed(s.value("width", 0), 6) ?? 0 } else { 0 }
+    let usual = pen / 2 + high * 3 / 4
+    for i in 0u64..4 {
+        let d = (kicad_sexpr.fixed(m.arg(i), 6) ?? 0) - usual
+        if d > 1 || d < -1 { return false }
+    }
+    true
+}
+
 /// The name of a footprint without that of its library.
 priv fn own_name(s: str) -> str { let i = s.find(":") ?? return s.clone(); s[i + 1..s.len()].clone() }
 
@@ -143,16 +267,16 @@ fn Made.undo(m: Made) needs { std.sys.Fs } {
 struct LibraryCopy { from: str = "", to: str = "", wrong: str = "", folders: Vec<str> = [], files: Vec<(str, Vec<u8>)> = [] }
 
 /// The library folder `from`, copied into the folder `into`; nowhere when that is empty.
-fn LibraryCopy.of(from: str, into: str) -> LibraryCopy needs { std.sys.Fs } {
+fn LibraryCopy.of(from: str, into: str, standalone: bool = false) -> LibraryCopy needs { std.sys.Fs } {
     if from.is_empty() { return LibraryCopy {} }
     let real = std.sys.Fs.resolve(from) catch { _ => return LibraryCopy { wrong: "The library folder is not accessible." } }
     let why = uncopyable(real)
     if !why.is_empty() { return LibraryCopy { wrong: why } }
     if into.is_empty() { return LibraryCopy { from: real } }
-    let to = kicad_cli.paths.join(into, kicad_cli.paths.leaf(real))
-    if (try std.sys.Fs.lstat(to)).is_ok() { return LibraryCopy { wrong: TAKEN.clone() } }
+    let to = if standalone { into.clone() } else { kicad_cli.paths.join(into, kicad_cli.paths.leaf(real)) }
+    if (try std.sys.Fs.lstat(to)).is_ok() { return LibraryCopy { from: real, wrong: TAKEN.clone() } }
     let there = real_path(to)
-    if there == real || there.starts_with("$real/") { return LibraryCopy { wrong: "The library output must be outside the source library folder." } }
+    if there == real || there.starts_with("$real/") { return LibraryCopy { from: real, wrong: "The library output must be outside the source library folder." } }
     LibraryCopy { from: real, to: to }
 }
 
@@ -174,7 +298,10 @@ fn LibraryCopy.lower(mut c: LibraryCopy, sym: bool, target: Target, a: Ask, mut 
             if a.dry && (try kicad_sexpr.tree(src)).is_err() { continue }
             let done = if sym { downgrade_symbols(src, target, a.omit, true, at)? } else { downgrade_footprint(src, target, a.omit, at)? }
             merge_losses(mut losses, done.losses)
-            if kept { c.files.push((name.clone(), std.bytes.of_str(done.text))) }
+            if kept {
+                let bytes = std.bytes.of_str(kicad_cli.paths.text_mode(done.text))
+                c.files.push((name.clone(), move bytes))
+            }
         } else if kept && !c.to.is_empty() { c.files.push((name.clone(), std.sys.Fs.read(whole) catch { _ => fail refuse("a file that cannot be read") })) }
     }
 }
@@ -224,63 +351,59 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     let kind = if sym { "symbol" } else { "footprint" }
     let input = plain_path(a.input)
     let output = plain_path(a.output)
-    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("The $kind library does not exist or is not accessible"); return BAD_INPUT }
+    if !(std.sys.Fs.exists(input) ?? false) { kicad_cli.paths.console_error("The $kind library does not exist or is not accessible"); return BAD_INPUT }
     if !a.dry {
-        if output.is_empty() { std.sys.Stdio.eprintln("An output library is required. Use --output."); return BAD_ARGS }
-        if from_root(output) == from_root(input) { std.sys.Stdio.eprintln("The output must differ from the $kind library."); return BAD_ARGS }
+        if output.is_empty() { kicad_cli.paths.console_error("An output library is required. Use --output."); return BAD_ARGS }
+        if from_root(output) == from_root(input) { kicad_cli.paths.console_error("The output must differ from the $kind library."); return BAD_ARGS }
     }
-    if design_file(a.report) { std.sys.Stdio.eprintln("The report file must not be a design or library file."); return BAD_ARGS }
-    let .Some(target) = find_target(a.target) else { std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: ${target_names()}"); return BAD_ARGS }
+    if design_file(a.report) { kicad_cli.paths.console_error("The report file must not be a design or library file."); return BAD_ARGS }
+    let .Some(target) = find_target(a.target) else { kicad_cli.paths.console_error("Unknown target version '${a.target}'. Valid targets: ${target_names()}"); return BAD_ARGS }
     let losses: Vec<Loss> = []
-    let files: Vec<(str, Vec<u8>)> = []
+    let symbol_text = ""
+    let copy = LibraryCopy {}
     let blocked = false
     if sym {
-        let src = std.sys.Fs.read_text(input) catch { _ => fail refuse("a file that cannot be read") }
+        // A directory of symbols is a single library. Load it together so
+        // a symbol can derive from a parent stored in a different file.
+        let src = if led_kind(input) == .Some(.Dir) {
+            let all = eeschema.library.load_symbols(input) catch { _ => fail refuse("a symbol folder that cannot be read") }
+            eeschema.symbol_format.write(all)
+        } else { read_file(input)? }
         let done = downgrade_symbols(src, target, a.omit, false, reading_here("", ""))?
         losses = done.losses.clone()
-        files.push(("", std.bytes.of_str(done.text)))
+        symbol_text = kicad_cli.paths.text_mode(done.text)
     } else {
-        let entries = std.sys.Fs.list(input) catch { _ => { std.sys.Stdio.eprintln("The library folder '$input' does not exist."); return BAD_ARGS } }
-        let at = reading_here("", "")
-        for e in entries {
-            if working_file(e.name) { continue }
-            let path = "$input/${e.name}"
-            if (try std.sys.Fs.list(path)).is_ok() { fail refuse("a folder in a footprint library") }
-            if !e.name.ends_with(".kicad_mod") {
-                files.push((e.name.clone(), std.sys.Fs.read(path) catch { _ => fail refuse("a file that cannot be read") }))
-                continue
-            }
-            let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a file that cannot be read") }
-            let done = downgrade_footprint(src, target, a.omit, at)?
-            merge_losses(mut losses, done.losses)
-            files.push((e.name.clone(), std.bytes.of_str(done.text)))
-        }
+        if led_kind(input) != .Some(.Dir) { kicad_cli.paths.console_error("The library folder '$input' does not exist."); return BAD_ARGS }
+        copy = LibraryCopy.of(input, if a.dry { "" } else { from_root(output) }, true)
+        // Even a taken output gets the compatibility report.
+        copy.lower(false, target, a, mut losses, reading_here("", ""))?
     }
     for l in losses {
         if l.fate is .Block { blocked = true }
         say("  [${label(l.fate)}] ${l.what} (${l.count}): ${l.note}\n")
     }
     let code = if a.dry { 0 }
-        else if blocked { std.sys.Stdio.eprintln("Cannot export: the library uses features the target cannot represent."); REFUSED }
-        else if !losses.is_empty() && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); REFUSED }
-        else { save_library(sym, input, output, files) }
+        else if blocked { kicad_cli.paths.console_error("Cannot export: the library uses features the target cannot represent."); REFUSED }
+        else if !losses.is_empty() && !a.force { kicad_cli.paths.console_error("Export would lose data. Re-run with --force to export anyway."); REFUSED }
+        else { save_library(sym, output, symbol_text, copy) }
     if !a.report.is_empty() {
         kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, losses))) catch { _ => {
-            std.sys.Stdio.eprintln("Could not write the report to '${a.report}'.")
+            kicad_cli.paths.console_error("Could not write the report to '${a.report}'.")
             return BAD_ARGS
         } }
     }
     code
 }
 
-priv fn save_library(sym: bool, input: str, output: str, files: [(str, Vec<u8>)]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if (try std.sys.Fs.lstat(output)).is_ok() { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
-    if !sym && from_root(output).starts_with("${from_root(input)}/") { std.sys.Stdio.eprintln("The library output must be outside the source library folder."); return BAD_ARGS }
+priv fn save_library(sym: bool, output: str, text: str, copy: LibraryCopy) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if sym {
-        if !kicad_cli.paths.ensure_parent(output) { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
-    } else { std.sys.Fs.make_dir_all(output) catch { _ => { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS } } }
-    for f in files {
-        kicad_cli.paths.save_bytes(if sym { output.clone() } else { "$output/${f.0}" }, f.1) catch { _ => { std.sys.Stdio.eprintln("Could not export the downgraded library."); return REFUSED } }
+        if (try std.sys.Fs.lstat(output)).is_ok() || !kicad_cli.paths.ensure_parent(output) { kicad_cli.paths.console_error(TAKEN); return BAD_ARGS }
+        kicad_cli.paths.save_bytes(output, std.bytes.of_str(text)) catch { _ => { kicad_cli.paths.console_error("Could not export the downgraded library."); return REFUSED } }
+    } else {
+        if !copy.wrong.is_empty() { kicad_cli.paths.console_error(copy.wrong); return BAD_ARGS }
+        let made = Made {}
+        let wrong = copy.save(mut made)
+        if !wrong.is_empty() { made.undo(); kicad_cli.paths.console_error(wrong); return BAD_ARGS }
     }
     say("Downgraded ${if sym { "symbol" } else { "footprint" }} library\n")
     0
@@ -357,5 +480,60 @@ test "a failed export takes away only the folders it made" {
         std.sys.Fs.write("/there/own/a.txt", std.bytes.of_str("x"))?
         m.undo()
         assert std.sys.Fs.exists("/there/old/kept.txt")? && !std.sys.Fs.exists("/there/new")? && !std.sys.Fs.exists("/there/own")?
+    }
+}
+
+test "a footprint in the format of the library it goes into" {
+    provide { std.sys.MemFs } {
+        let body = "(layer \"F.Cu\") (attr smd) (property \"Reference\" \"R\" (at 0 0 0) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))))"
+        let pad = "(pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\")"
+        let src = "(footprint \"P\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") $body $pad))"
+        for v in [(20240108i64, "20240108"), (20221018, "20240108"), (20241229, "20241229"), (20250101, "20241229"), (20260206, "20260206"), (20260616, "20260206")] {
+            let t = kicad_sexpr.tree(footprint_like(src, v.0)?)?
+            assert t.value("version", 0) == v.1 && t.find("pad").is_some() && (t.find("embedded_fonts").is_none() || v.1 != "20240108")
+        }
+        let box = "(fp_text_box \"t\" (start 0 0) (end 5 5) (margins 0.8 0.8 0.8 0.8) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))) (border yes) (stroke (width 0.1) (type solid)))"
+        assert !footprint_like("(footprint \"P\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") $body $pad) $box)", 20240108)?.contains("margins")
+        let dim = "(dimension (type aligned) (layer \"F.Fab\") (uuid \"00000000-0000-4000-8000-000000000001\") (pts (xy 0 0) (xy 5 0)) (height 2) (gr_text \"5\" (at 2.5 1 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15)))) (format (prefix \"\") (suffix \"\") (units 3) (units_format 1) (precision 4) (suppress_zeroes yes)) (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 0) (arrow_direction outward) (extension_height 0.5) (extension_offset 0.5) (keep_text_aligned yes)))"
+        let eight = kicad_sexpr.tree(footprint_like("(footprint \"P\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") $body $dim)", 20240108)?)?.pretty()
+        assert !eight.contains("arrow_direction") && eight.contains("keep_text_aligned") && !eight.contains("(keep_text_aligned") && !eight.contains("(suppress_zeroes")
+        for c in [("yes", "(curve_points 5)"), ("no", "(curve_points 0)")] {
+            let drop = "$pad (teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2) (curved_edges ${c.0}) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes)))"
+            let t = footprint_like("(footprint \"P\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") $body $drop)", 20240108)?
+            assert t.contains(c.1) && !t.contains("curved_edges")
+        }
+        for c in [("$box", "0.8 0.8 0.8 0.8", "1 1 1 1", "margins"), ("$pad (tenting front))", "", "", "tenting"), ("$pad (clearance 0))", "", "", "clearance of 0"),
+            ("(fp_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layers \"F.Cu\" \"F.Mask\"))", "", "", "solder mask"), ("(fp_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"User.12\"))", "", "", "layer User.12"),
+            ("(private_layers \"User.12\") $pad)", "", "", "layer User.12"), ("(component_classes (class \"A\")) $pad)", "", "", "component classes"), ("$pad (thermal_gap 0))", "", "", "thermal_gap of 0"), ("$pad (thermal_bridge_width 0))", "", "", "thermal_bridge_width of 0"),
+            (dim, "outward", "inward", "inward")] {
+            let more = if c.1.is_empty() { c.0.clone() } else { c.0.replace(c.1, c.2) }
+            let text = "(footprint \"P\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") $body $more)"
+            let why = try { let _ = footprint_like(text, 20240108)?; "" } catch { kicad_cli.upgrade.NoUpgrade { what } => what.clone() }
+            assert why.contains(c.3)
+            assert footprint_like(text, 20241229)?.contains("20241229")
+        }
+    }
+}
+
+priv fn in_version(v: i64, more: str) -> str { "(footprint \"P\" (version $v) (generator \"pcbnew\") (layer \"F.Cu\") (attr smd) $more)" }
+
+test "a footprint that is changed in an older file stays one of that format" {
+    provide { std.sys.MemFs } {
+        let pad = "(pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\")"
+        let line = "(fp_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"User.12\"))"
+        let now: i64 = 20261031
+        for v in [20240108i64, 20241229] {
+            let old = in_version(v, "$pad)")
+            assert footprint_still_like(in_version(v, "$pad (clearance 0.2))"), old, v, now)? == in_version(v, "$pad (clearance 0.2))")
+            for c in [("$pad (clearance 0))", "clearance of 0", false), ("$line", "layer User.12", false), ("$pad) (model (type extruded) (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))", "", true)] {
+                let why = try { let _ = footprint_still_like(in_version(v, c.0), old, v, now)?; "" } catch { kicad_cli.upgrade.NoUpgrade { what } => what.clone() }
+                assert if v == 20240108 || c.2 { !why.is_empty() && why.contains(c.1) } else { why.is_empty() }
+                // It had that before.
+                assert footprint_still_like(in_version(v, "${c.0} (descr \"x\")"), in_version(v, c.0), v, now)? == in_version(v, "${c.0} (descr \"x\")")
+            }
+        }
+        let drops = "$pad (teardrops (curved_edges yes) (enabled yes)))"
+        assert footprint_still_like(in_version(20240108, drops), in_version(20240108, "$pad)"), 20240108, now)?.contains("(curve_points 5)")
+        assert footprint_still_like(in_version(20241229, drops), in_version(20241229, "$pad)"), 20241229, now)?.contains("(curved_edges yes)")
     }
 }

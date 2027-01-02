@@ -1,0 +1,195 @@
+/// Words of a footprint that KiCad does not take as they stand: layers it does not know, fields without a name, members of
+/// groups that are not there, and texts that say nothing.
+namespace kicad_cli.upgrade;
+
+priv const SIDE_LAYERS: str = " Adhes Paste SilkS Mask CrtYd Fab "
+priv const OWN_LAYERS: str = " F.Cu B.Cu Dwgs.User Cmts.User Eco1.User Eco2.User Edge.Cuts Margin Rescue "
+/// Lists whose `layer` or `layers` are not looked up as those of an item are.
+priv const OTHER_LAYERS: str = " padstack stackup model embedded_files backdrill tertiary_drill "
+
+/// The number in `s` between `front` and `back`, written as KiCad writes it.
+priv fn number_between(s: str, front: str, back: str) -> u64 {
+    if !s.starts_with(front) || !s.ends_with(back) || s.len() <= front.len() + back.len() { return 0 }
+    let v = std.num.parse_u64(s[front.len()..s.len() - back.len()]) catch { _ => return 0 }
+    if "$front$v$back" == s { v } else { 0 }
+}
+
+/// Whether `name` is a layer of KiCad's own.
+priv fn is_layer(name: str) -> bool {
+    if name.is_empty() || name.contains(" ") { return false }
+    if OWN_LAYERS.contains(" $name ") { return true }
+    if name.starts_with("F.") || name.starts_with("B.") { return SIDE_LAYERS.contains(" ${name[2..name.len()]} ") }
+    let inner = number_between(name, "In", ".Cu")
+    let user = number_between(name, "User.", "")
+    (inner >= 1 && inner <= 62) || (user >= 1 && user <= 45)
+}
+
+/// Whether `name` is one of copper. KiCad has names for more inner layers than it has copper.
+priv fn is_copper(name: str) -> bool { name.ends_with(".Cu") && number_between(name, "In", ".Cu") <= 30 }
+
+/// Whether `name` stands for several layers, as in the list of a pad.
+priv fn is_layer_set(name: str) -> bool {
+    name == "*.Cu" || name == "F&B.Cu" || (name.starts_with("*.") && name != "*." && SIDE_LAYERS.contains(" ${name[2..name.len()]} "))
+}
+
+/// The layers of a pad or zone. Those of a board may have the names its table knows them by, which are `named`, but not those people see.
+priv fn known_layers(t: kicad_sexpr.Tree, named: Map<str, bool>) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(t.head())]
+    let lost = false
+    for i in 1..t.items().len() {
+        let name = t.arg(i - 1)
+        let old = number_between(name, "Inner", ".Cu")
+        if is_layer(name) || is_layer_set(name) || named.contains(name) { if name == "Rescue" { lost = true } else { out.push(t.items()[i].clone()) } }
+        else if name == "*In.Cu" { for k in 1..31 { out.push(kicad_sexpr.quoted("In$k.Cu")) } }
+        else if old >= 1 && old <= 14 { out.push(kicad_sexpr.quoted("In${15 - old}.Cu")) }
+        else { lost = true }
+    }
+    if lost { out.push(kicad_sexpr.quoted("Rescue")) }
+    .List(move out)
+}
+
+priv fn layers_known(t: kicad_sexpr.Tree, library: bool, named: Map<str, bool>) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if x is .Atom(_) || OTHER_LAYERS.contains(" ${x.head()} ") { out.push(x.clone()); continue }
+        if x.is("layers") { out.push(known_layers(x, named)); continue }
+        // A board with an item on a layer it does not have is not opened at all.
+        if x.is("layer") {
+            if !library || is_layer(x.arg(0)) { out.push(x.clone()); continue }
+            let row = x.items()
+            if row.len() > 1 { row[1] = kicad_sexpr.quoted("Rescue") }
+            out.push(.List(move row))
+            continue
+        }
+        out.push(layers_known(x, library, named))
+    }
+    .List(move out)
+}
+
+/// Whether a list of texts has one that is not empty.
+priv fn says_any(t: kicad_sexpr.Tree) -> bool {
+    for i in 1..t.items().len() { if !t.arg(i - 1).is_empty() { return true } }
+    false
+}
+
+/// A plated pad of a board, which goes through all copper whatever its layers say.
+priv fn plated_through(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let given = t.find("layers") ?? return t.clone()
+    if t.arg(1) != "thru_hole" || given.arg(0) == "*.Cu" { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("layers"), kicad_sexpr.quoted("*.Cu")]
+    let copper = false
+    for i in 1..given.items().len() { if is_copper(given.arg(i - 1)) { copper = true } else { out.push(given.items()[i].clone()) } }
+    let new = t.with("layers", .List(move out))
+    if copper { return new }
+    // Its number went before it got its copper.
+    let rows = new.items()
+    if rows.len() > 1 { rows[1] = kicad_sexpr.quoted("") }
+    .List(move rows)
+}
+
+/// The group `t` with those members that are among `ids`, each once; nothing when it has none.
+priv fn group_known(t: kicad_sexpr.Tree, ids: Map<str, bool>) -> Option<kicad_sexpr.Tree> {
+    let given = t.find("members") ?? return .None
+    let own = t.value("uuid", 0).lower()
+    let seen: Map<str, bool> = Map.new()
+    let rows: Vec<str> = []
+    for i in 1..given.items().len() {
+        let id = given.arg(i - 1).lower()
+        if id == own || seen.contains(id) || !ids.contains(id) { continue }
+        seen.insert(id.clone(), true)
+        rows.push(move id)
+    }
+    if rows.is_empty() { return .None }
+    .Some(t.with("members", kicad_sexpr.strings("members", rows)))
+}
+
+/// Footprint `t` as KiCad has it once it is read. In a `library` it knows its own layers only, on a board those `named` too.
+priv fn words_settled(t: kicad_sexpr.Tree, library: bool, named: Map<str, bool>) -> kicad_sexpr.Tree {
+    let ids: Map<str, bool> = Map.new()
+    // The fields that are not KiCad's own, by name. They are numbered from 42 on.
+    let fields: Map<str, bool> = Map.new()
+    for x in t.parts() {
+        if x is .Atom(_) { continue }
+        let id = x.value("uuid", 0)
+        if !id.is_empty() { ids.insert(id.lower(), true) }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in layers_known(t, library, named).parts() {
+        if x is .Atom(_) { out.push(x.clone()); continue }
+        match x.head() {
+            "layer" => out.push(if library || is_layer(x.arg(0)) { kicad_sexpr.strings("layer", [if x.arg(0) == "B.Cu" { "B.Cu" } else { "F.Cu" }]) } else { x.clone() }),
+            "descr" | "tags" => if !x.arg(0).is_empty() { out.push(x.clone()) },
+            "net_tie_pad_groups" => if says_any(x) { out.push(x.clone()) },
+            "pad" => out.push(drills_known(if library { x.clone() } else { plated_through(x) }, false)),
+            // A body drawn up from the footprint has a list in place of the file.
+            "model" => if x.parts().len() < 2 || x.parts()[1] is .List(_) || !x.arg(0).is_empty() { out.push(x.clone()) },
+            "group" => if group_known(x, ids) is .Some(y) { out.push(y.clone()) },
+            "property" => {
+                let name = x.arg(0)
+                if !name.is_empty() {
+                    if !(name is "Reference" | "Value" | "Footprint" | "Datasheet" | "Description") { fields.insert(name, true) }
+                    out.push(x.clone())
+                    continue
+                }
+                name = "Field${42 + fields.len()}"
+                let row = x.items()
+                if row.len() > 1 { row[1] = kicad_sexpr.quoted(name) }
+                fields.insert(name, true)
+                out.push(.List(move row))
+            }
+            _ => out.push(x.clone()),
+        }
+    }
+    .List(move out)
+}
+
+/// The footprints of a board, or the one of a library, so settled.
+priv fn footprints_settled(whole: kicad_sexpr.Tree, library: bool) -> kicad_sexpr.Tree {
+    let named: Map<str, bool> = Map.new()
+    if !library && whole.find("layers") is .Some(table) {
+        for row in table.parts() { if row is .List(_) { named.insert(row.arg(0), true) } }
+    }
+    let rows: Vec<kicad_sexpr.Tree> = []
+    for x in whole.parts() {
+        rows.push(match x.head() {
+            "footprint" => words_settled(x, library, named),
+            "zone" => if x.find("layers") is .Some(ls) { x.with("layers", known_layers(ls, named)) } else { x.clone() },
+            "via" => drills_known(x, true),
+            _ => x.clone(),
+        })
+    }
+    .List(move rows)
+}
+
+/// A pad or via without the drills from the back that begin nowhere, or for a via end nowhere.
+priv fn drills_known(t: kicad_sexpr.Tree, via: bool) -> kicad_sexpr.Tree {
+    let new = t.clone()
+    for head in ["backdrill", "tertiary_drill"] {
+        let .Some(drill) = t.find(head) else { continue }
+        if drill.value("layers", 0) == "UNDEFINED" || (via && drill.value("layers", 1) == "UNDEFINED") { new = new.without([head.clone()]) }
+    }
+    new
+}
+
+test "layers KiCad knows" {
+    for s in ["F.Cu", "In1.Cu", "In62.Cu", "B.SilkS", "User.45", "Edge.Cuts", "Rescue"] { assert is_layer(s) }
+    for s in ["", "zz", "In0.Cu", "In63.Cu", "In01.Cu", "F.Silkscreen", "User.46", "*.Cu", "F.", "Dwgs.User Cmts.User"] { assert !is_layer(s) }
+    assert is_copper("In30.Cu") && is_copper("*.Cu") && !is_copper("In31.Cu") && !is_copper("F.Mask")
+    let some = known_layers(kicad_sexpr.tree("(layers \"zz\" \"F.Mask\" \"Inner1.Cu\" \"yy\")")?, Map.new())
+    assert some.items().len() == 4 && some.arg(0) == "F.Mask" && some.arg(1) == "In14.Cu" && some.arg(2) == "Rescue"
+}
+
+test "what a footprint does not keep" {
+    let t = kicad_sexpr.tree(r#"(footprint "X" (layer "zz") (descr "") (tags "t") (net_tie_pad_groups "") (property "" "a") (property "Value" "v") (property "M" "m") (property "" "b") (pad "1" thru_hole rect (layers "F.Cu" "F.Mask")) (fp_line (layer "zz") (uuid "AB")) (group "g" (uuid "1") (members "ab" "AB" "1" "2")) (group "h" (uuid "3") (members "2")) (group "up" (uuid "4") (members "3")) (model ""))"#)?
+    let lib = words_settled(t, true, Map.new())
+    assert lib.value("layer", 0) == "F.Cu" && lib.find("descr").is_none() && lib.value("tags", 0) == "t" && lib.find("net_tie_pad_groups").is_none() && lib.find("model").is_none()
+    let names = ""
+    for x in lib.parts() { if x.is("property") || x.is("group") { names.push("${x.arg(0)} ") } }
+    assert names == "Field42 Value M Field44 g up "
+    assert (lib.find("group") ?? .List([])).find("members") is .Some(m) && m.items().len() == 2 && m.arg(0) == "ab"
+    assert (lib.find("fp_line") ?? .List([])).value("layer", 0) == "Rescue"
+    let on_board = words_settled(t, false, Map.new())
+    assert (on_board.find("fp_line") ?? .List([])).value("layer", 0) == "zz"
+    assert (on_board.find("pad") ?? .List([])).value("layers", 0) == "*.Cu" && (on_board.find("pad") ?? .List([])).value("layers", 1) == "F.Mask"
+    assert (lib.find("pad") ?? .List([])).value("layers", 0) == "F.Cu"
+}

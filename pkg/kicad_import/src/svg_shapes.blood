@@ -111,6 +111,9 @@ priv struct SvgWords {
 /// The fonts that pictures ask for. A reader only notes them; texts whose fonts were not opened yet are left out.
 pub struct SvgFonts { asked: Vec<(str, i64, bool)> = [], places: Vec<Option<u64>> = [], files: Vec<kicad_plot.FreeFont> = [] }
 
+/// The place of a font that has nothing to draw.
+const NO_LETTERS: u64 = 0xffffffff
+
 /// Opens what was asked for since the last time, and says whether there was anything, so that the file has to be read again.
 pub fn SvgFonts.open(mut f: SvgFonts, mut font: kicad_plot.Font, places: kicad_plot.FontPlaces) -> bool needs { std.sys.Fs } {
     let more = f.places.len() < f.asked.len()
@@ -119,7 +122,7 @@ pub fn SvgFonts.open(mut f: SvgFonts, mut font: kicad_plot.Font, places: kicad_p
         if font.free_font(nano_families(std.bytes.of_str(families)), weight, slant, places) is .Some(one) {
             f.places.push(.Some(f.files.len()))
             f.files.push(move one)
-        } else { f.places.push(.None) }
+        } else { f.places.push(if font.draws_nothing(nano_families(std.bytes.of_str(families)), weight, slant, places) { .Some(NO_LETTERS) } else { .None }) }
     }
     more
 }
@@ -178,6 +181,11 @@ fn svg_then(t: [f32; 6], s: [f32; 6]) -> [f32; 6] {
 }
 
 fn svg_xform_pt(t: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    // KiCad on arm64 macOS fuses the first product with the sum.
+    // Rounding it separately can move a transformed curve by one schematic unit.
+    if std.os.macos() {
+        return (std.f32.fma(x, t[0], y * t[2]) + t[4], std.f32.fma(x, t[1], y * t[3]) + t[5])
+    }
     (x * t[0] + y * t[2] + t[4], x * t[1] + y * t[3] + t[5])
 }
 
@@ -946,16 +954,17 @@ fn SvgReader.content(mut p: SvgReader, s: str, raw: bool, mut fonts: SvgFonts) {
         text.push(if blank { 32u64 } else { c })
     }
     if text.is_empty() || !(st.font_size > 0.0 && st.font_size <= 1000000.0) { return }
-    if st.font_size > 65000.0 { p.strange = true; return }
+    // FreeType has no larger letters.
+    if (cut_whole((st.font_size * 64.0).to_f64()) + 32) >> 6 > 65535 { return }
     let asked = fonts.at(st)
     if asked >= fonts.places.len() { return }
     let .Some(i) = fonts.places[asked] else { p.strange = true; return }
+    if i == NO_LETTERS { return }
     let all: f32 = 64.0
     fonts.files[i].size(cut_whole((st.font_size * all).to_f64()))
     let spread = false
     for one in p.words.places { for list in one.lists { spread = spread || list.len() > 1 } }
-    let line = (try fonts.files[i].line(text, spread)).ok() ?? []
-    if line.is_empty() { p.strange = true; return }
+    let .Some(line) = (try fonts.files[i].line(text, spread)).ok() else { p.strange = true; return }
     let last: u64 = 0xffffffff
     for g in line {
         let at: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
@@ -981,7 +990,8 @@ fn SvgReader.content(mut p: SvgReader, s: str, raw: bool, mut fonts: SvgFonts) {
         if (try fonts.files[i].outline(g.g)).ok() is .Some(o) {
             let pen = nano_new()
             pen.styles[0].axes = st.xform
-            pen.outline(o, p.words.x, p.words.y - higher)
+            let over: f32 = g.right.to_f64().to_f32() / all
+            pen.outline(o, p.words.x + over, p.words.y - higher)
             let q = SvgPen {}
             for path in pen.paths { q.done.push(SvgSubpath { pts: path.p.clone(), closed: path.closed }) }
             let before = p.shapes.len()
@@ -1234,7 +1244,7 @@ fn svg_convert_polygons(
 fn svg_byte(share: f32) -> i64 { (share * 255.0).to_f64().to_i64() }
 
 /// Parse an SVG XML string into tessellated, fractured KiCad-ready polygons (in mm at 96 DPI).
-pub fn parse_svg_doc(xml: str, mut fonts: SvgFonts) -> Option<SvgDoc> {
+pub fn parse_svg_doc(xml: str, mut fonts: SvgFonts) -> SvgDoc {
     let p = SvgReader {}
     p.read(xml, mut fonts)
     for i in 0..p.shapes.len() {
@@ -1242,7 +1252,7 @@ pub fn parse_svg_doc(xml: str, mut fonts: SvgFonts) -> Option<SvgDoc> {
         if fill is .Some(id) { p.shapes[i].st.filled = p.shaded(id) }
         if line is .Some(id) { p.shapes[i].st.stroked = p.shaded(id) }
     }
-    if p.shapes.is_empty() { return .Some(SvgDoc { strange: p.strange }) }
+    if p.shapes.is_empty() { return SvgDoc { strange: p.strange } }
 
     // As nanosvg fits a picture into its view, in mm.
     let (bx0, by0, bx1, by1) = p.room()
@@ -1256,7 +1266,8 @@ pub fn parse_svg_doc(xml: str, mut fonts: SvgFonts) -> Option<SvgDoc> {
     let sy: f32 = if p.view_h > 0.0 { p.tall / p.view_h } else { 0.0 }
     if !p.align.contains("none") {
         let s = if p.align.contains("slice") { svg_most(sx, sy) } else { svg_least(sx, sy) }
-        if s <= 0.0 { return .None }
+        // Nothing of a picture that is a point or a line to nanosvg has a place, and KiCad draws none of it.
+        if s == 0.0 || s != s { return SvgDoc { strange: p.strange } }
         sx = s
         sy = s
         if free_w { p.wide = p.view_w * sx }
@@ -1333,38 +1344,67 @@ pub fn parse_svg_doc(xml: str, mut fonts: SvgFonts) -> Option<SvgDoc> {
         }
     }
 
-    .Some(SvgDoc {
+    SvgDoc {
         width_mm: (p.wide / dpi).to_f64() * 25.4,
         height_mm: (p.tall / dpi).to_f64() * 25.4,
         strange: p.strange,
         polys: move out_polys,
         strands: move strands,
-    })
+    }
 }
 
-/// A picture, or nothing to go by when KiCad has to read it.
+/// A picture, or nothing to go by when its letters take KiCad to draw.
 fn svg_drawing(xml: str, mut fonts: SvgFonts) -> SvgDoc fails { Broken } {
-    let doc = parse_svg_doc(xml, mut fonts) ?? fail broken("")
-    if doc.strange || !doc.polys.is_empty() && !(doc.width_mm > 0.0 && doc.height_mm > 0.0) { fail broken("") }
+    let doc = parse_svg_doc(xml, mut fonts)
+    if doc.strange { fail unread("a picture in it has something that cannot be drawn") }
     doc
+}
+
+/// The checks of GRAPHICS_IMPORTER_BUFFER::ImportTo, which moves a picture that has no place of its own where it fits. KiCad stops
+/// working where it has to say that one does not fit.
+fn svg_fits(doc: SvgDoc, sx: f64, sy: f64, mut over: f64, mut down: f64) fails { Broken } {
+    let set = false
+    let (x0, y0, x1, y1): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let points: Vec<(f64, f64)> = []
+    for poly in doc.polys { for p in poly.pts { points.push(p) } }
+    for strand in doc.strands { points.push(strand.pts[0]); points.push(strand.pts[3]) }
+    for p in points {
+        if !set { set = true; x0 = p.0; x1 = p.0; y0 = p.1; y1 = p.1; continue }
+        if p.0 < x0 { x0 = p.0 }
+        if p.1 < y0 { y0 = p.1 }
+        if p.0 > x1 { x1 = p.0 }
+        if p.1 > y1 { y1 = p.1 }
+    }
+    if !set { return }
+    let (left, top, wide, tall) = (x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy)
+    let (most, least, unit): (f64, f64, f64) = (2147483647.0, -2147483648.0, 10000.0)
+    let large = wide * unit > most || tall * unit > most
+    if over == 0.0 && down == 0.0 {
+        if !large && ((left + wide) * unit > most || (top + tall) * unit > most || left * unit < least || top * unit < least) { over = -left; down = -top }
+    } else {
+        let (ux, uy) = (sx * unit, sy * unit)
+        large = large || (over + (left + wide)) * ux >= most || (down + (top + tall)) * uy >= most || (over + left) * ux <= least || (down + top) * uy <= least
+    }
+    if large { fail broken("A vector picture is too large to be drawn") }
 }
 
 /// Convert an SVG document into KiCad LIB_SYMBOL `(polyline ...)` trees plus Y-down nm points for bbox.
 pub fn svg_to_lib_symbol_shapes(
     doc: SvgDoc,
-    offset_x_mm: f64,
-    offset_y_mm: f64,
+    from_x_mm: f64,
+    from_y_mm: f64,
     size_x_mm: f64,
     size_y_mm: f64,
     upside_down: bool,
     on_sheet: bool = false,
-) -> (Vec<kicad_sexpr.Tree>, Vec<(i64, i64)>) {
+) -> (Vec<kicad_sexpr.Tree>, Vec<(i64, i64)>) fails { Broken } {
     let shapes: Vec<kicad_sexpr.Tree> = []
     let bbox_pts: Vec<(i64, i64)> = []
-    if doc.width_mm <= 0.0 || doc.height_mm <= 0.0 { return (shapes, bbox_pts) }
     let sx = size_x_mm / doc.width_mm
     let sy = size_y_mm / doc.height_mm
     if upside_down { sy = -sy }
+    let (offset_x_mm, offset_y_mm) = (from_x_mm.clone(), from_y_mm.clone())
+    svg_fits(doc, sx, sy, mut offset_x_mm, mut offset_y_mm)?
     let avg_scale = (std.f64.abs(sx) + std.f64.abs(sy)) * 0.5
 
     let areas: Vec<kicad_sexpr.Tree> = []
@@ -1375,17 +1415,23 @@ pub fn svg_to_lib_symbol_shapes(
         if poly.pts.len() < 3 { continue }
         let pts_tree: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
         let first_xy: (i64, i64) = (0, 0)
+        let last = first_xy
+        let own: Vec<(i64, i64)> = []
         for i in 0..poly.pts.len() {
             let p = poly.pts[i]
-            let ix_iu = svg_round((p.0 * sx + offset_x_mm) * 10000.0)
-            let iy_iu = svg_round((p.1 * sy + offset_y_mm) * 10000.0)
+            let ix_iu = epro_round((p.0 * sx + offset_x_mm) * 10000.0)
+            let iy_iu = epro_round((p.1 * sy + offset_y_mm) * 10000.0)
             let ix_nm = ix_iu * 100
             let iy_nm = iy_iu * 100
             if i == 0 { first_xy = (ix_nm, iy_nm) }
-            else if bbox_pts[bbox_pts.len() - 1].0 == ix_nm && bbox_pts[bbox_pts.len() - 1].1 == iy_nm { continue }
-            bbox_pts.push((ix_nm, iy_nm))
+            else if last.0 == ix_nm && last.1 == iy_nm { continue }
+            last = (ix_nm, iy_nm)
+            own.push(last)
             pts_tree.push(epro_xy(ix_nm, -iy_nm))
         }
+        // KiCad has no area of a single point.
+        if own.len() < 2 { continue }
+        for p in own { bbox_pts.push(p) }
         // KiCad GRAPHICS_IMPORTER_LIB_SYMBOL::AddPolygon closes the polyline by repeating pts[0].
         pts_tree.push(epro_xy(first_xy.0, -first_xy.1))
 
@@ -1418,7 +1464,7 @@ pub fn svg_to_lib_symbol_shapes(
         let due = if strand.after < upto.len() { upto[strand.after] } else { areas.len() }
         while drawn < due { shapes.push(areas[drawn].clone()); drawn += 1 }
         let iu: Vec<kicad_plot.P> = []
-        for p in strand.pts { iu.push(kicad_plot.P { x: svg_round((p.0 * sx + offset_x_mm) * 10000.0), y: svg_round((p.1 * sy + offset_y_mm) * 10000.0) }) }
+        for p in strand.pts { iu.push(kicad_plot.P { x: epro_round((p.0 * sx + offset_x_mm) * 10000.0), y: epro_round((p.1 * sy + offset_y_mm) * 10000.0) }) }
         // Symbols and sheets each have their own way to tell a line.
         let straight = on_sheet && svg_off_line(real_pair(iu[1]), real_pair(iu[0]), real_pair(iu[3])) <= 1.0 && svg_off_line(real_pair(iu[2]), real_pair(iu[0]), real_pair(iu[3])) <= 1.0
         let error = if on_sheet { (strand.stroke_width / 2.0).to_i64() } else { 200 }
@@ -1452,14 +1498,20 @@ pub fn svg_to_lib_symbol_shapes(
 
 fn real_pair(p: kicad_plot.P) -> (f64, f64) { (p.x.to_f64(), p.y.to_f64()) }
 
+/// The whole part of a number in 32 bits, as the processor cuts it.
+fn svg_cut(v: f64) -> i64 {
+    if v > -2147483649.0 && v < 2147483648.0 { return v.to_i64() }
+    if v != v && std.os.macos() { 0 } else { epro_cut(if v > 0.0 { 2147483648 } else { -2147483649 }) }
+}
+
 /// How KiCad writes a line of `width` mm in the picture. One without a width is 1 mm wide.
 fn svg_stroke(width: f64, scale: f64, dash: str, color: SvgColor) -> kicad_sexpr.Tree {
     let w_iu: i64 = if width < 0.0 {
         -1
     } else if width == 0.0 {
-        (scale * 10000.0).to_i64()
+        svg_cut(scale * 10000.0)
     } else {
-        (width * scale * 10000.0).to_i64()
+        svg_cut(width * scale * 10000.0)
     }
     let items: Vec<kicad_sexpr.Tree> = [
         kicad_sexpr.atom("stroke"),
@@ -1486,15 +1538,35 @@ fn epro_alpha_str(a: f64) -> str {
 }
 
 /// Decode a base64-encoded SVG payload into UTF-8 text.
-pub fn svg_decode_base64(b64: str) -> Option<str> {
-    let cleaned: Vec<u8> = []
-    for i in 0..b64.len() {
-        let b = b64.byte(i)
-        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { cleaned.push(b) }
+pub fn svg_decode_base64(b64: str) -> str {
+    let file = wx_base64(b64)
+    if file.whole { svg_text(file.d) } else { "" }
+}
+
+/// The text of a picture, where what fontconfig cannot read as a letter is one that no font has.
+fn svg_text(d: [u8]) -> str {
+    if (try std.text.from_utf8_slice(d)).ok() is .Some(s) { return s }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i].to_u64()
+        if c < 0x80 { out.push(d[i]); i += 1; continue }
+        let more: u64 = if c < 0xc0 { 0 } else if c < 0xe0 { 1 } else if c < 0xf0 { 2 } else if c < 0xf8 { 3 } else { 0 }
+        let good = more > 0 && i + more < d.len()
+        let v = c & (0x3f >> more)
+        for k in 1..more + 1 {
+            if !good || d[i + k] & 0xc0 != 0x80 { good = false; break }
+            v = v << 6 | (d[i + k] & 0x3f).to_u64()
+        }
+        // HarfBuzz has the same letter for what is none.
+        if !good || v > 0x10ffff || v >= 0xd800 && v < 0xe000 { v = 0xfffd }
+        i += if good { more + 1 } else { 1 }
+        if v < 0x80 { out.push_bytes(std.bytes.of_str("&#$v;")) }
+        else if v < 0x800 { out.push((0xc0 | v >> 6).to_u8()); out.push((0x80 | v & 0x3f).to_u8()) }
+        else if v < 0x10000 { out.push((0xe0 | v >> 12).to_u8()); out.push((0x80 | v >> 6 & 0x3f).to_u8()); out.push((0x80 | v & 0x3f).to_u8()) }
+        else { out.push((0xf0 | v >> 18).to_u8()); out.push((0x80 | v >> 12 & 0x3f).to_u8()); out.push((0x80 | v >> 6 & 0x3f).to_u8()); out.push((0x80 | v & 0x3f).to_u8()) }
     }
-    let b64_clean = (try std.text.from_utf8_slice(cleaned[0..cleaned.len()])).ok() ?? return .None
-    let raw = std.enc.base64_decode_vec(b64_clean, std.enc.Base64.Standard) catch { _ => return .None }
-    (try std.text.from_utf8_slice(raw[0..raw.len()])).ok()
+    (try std.text.from_utf8_slice(out[0..out.len()])).ok() ?? ""
 }
 
 /// Extract and decode an `image/svg+xml` payload from a `data:` or `blob:` URL.
@@ -1510,5 +1582,5 @@ pub fn svg_decode_url(url: str, blobs: Map<str, str>) -> Option<str> {
     let header = actual[5..comma].clone()
     let mime = if (try header.find(";")).ok() is .Some(sc) { header[0..sc].clone() } else { header }
     if mime != "image/svg+xml" { return .None }
-    svg_decode_base64(actual[comma + 1..actual.len()].clone())
+    .Some(svg_decode_base64(actual[comma + 1..actual.len()].clone()))
 }

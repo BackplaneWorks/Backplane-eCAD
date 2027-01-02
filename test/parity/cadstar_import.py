@@ -2,7 +2,8 @@
 """pcb import of CADSTAR archives against KiCad: test/parity/cadstar_import.py BLOOD_CLI KICAD_CLI
 
 KiCad's own test boards, made ones for the things they do not have, and copies of all of them with a number or a word changed, a list lost or a list twice.
-KICAD_REF is KiCad's source, N the number of random and of changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once.
+KICAD_REF is KiCad's source, N the number of random and of changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once; SWEEP=1 adds a file for each single change to each kind of list.
+LIBRARY=1 calls every file a library and compares `fp upgrade` of it instead, by foreign_library_diff.py.
 """
 import glob, math, os, random, re, shutil, subprocess, sys
 
@@ -165,7 +166,63 @@ own = {
     'trunks': file('(TRUNK TR0 "t")(REUSEBLOCK RB0 "block" "file")(DRILLTABLE DT0 "x")'), 'boards2': file('(BOARD BD1 LC1 ' + round_shape('SOLID', 30000, 30000, 5000, box(29000, 29000, 1000, 1000)) + ')'),
     'library': file(symbols=SMALL).replace('FORMAT LAYOUT', 'FORMAT LIBRARY'), 'cut': file(TWO, SMALL)[:-40], 'extra_end': file() + ')', 'no_header': file().replace('(HEADER', '(HEADED'), 'inches': file(TWO, SMALL, units='INCH'), 'other_resolution': file().replace('HUNDREDTH MICRON', 'TENTH MICRON'),
 }
+# Outlines that cross themselves fall into parts. KiCad saves the first, and sorts by the corners of all.
+def crossed(x, y, layer, at): return ''.join(figure(at + i, outline(['SOLID', 'HATCHED HC0'][i % 2] if layer == 'TSilk' else 'SOLID', [(x + a, y + b) for a, b in ps]), 'LC0', layer) for i, ps in enumerate([[(0, 0), (4000, 3000), (4000, 0), (0, 3000)], box(5000, 0, 1000, 1000), [(7000, 0), (8000, 0), (8000, 1000)], [(0, 4000), (1000, 4000), (1000, 90000), (0, 5000)], [(5000, 4000), (9000, 6000), (5000, 6000), (9000, 4000), (7000, 7000)], box(0, 4000, 500, 500)]))
+CROSSED = symbol('S0', 'X', '', crossed(-4000, -3000, 'TSilk', 0) + crossed(-4000, -3000, 'TAssy', 10) + spot(1, 0, 0, 'rnd') + spot(2, 3000, 0, 'rnd'))
+own['crossed_parts'] = file(TWO + crossed(30000, 20000, 'TSilk', 20) + comp(3, 'R4', 'S0', 25000, 35000, 33000), CROSSED)
 own['version_7'] = file(TWO.replace('90000', '900'), SMALL, version=7)
+
+# What no CADSTAR writes: things named that are not there, two where one belongs, and lists that are no lists.
+MATE = '(COMPCOPPER CC1 C1 %s(ASSOCPIN %s))'
+def one(more='', inside='', **k): return file(comp(0, 'U1', 'S0', 20000, 20000, more=more), symbol('S0', 'A', '', spot(1, 0, 0, 'rnd') + spot(2, 3000, 0, 'rnd') + inside), **k)
+def swap(s, *ab):
+    for a, b in ab:
+        assert a in s, a
+        s = s.replace(a, b, 1)
+    return s
+LAND, LONG = outline('SOLID', box(15000, 15000, 8000, 8000)), 9223372036854775807
+def shown(i, v, y): return f'(ATTR {i} "{v}"(ATTRLOC TC0 TSilk {pt(1000, y)}))'
+VALUES = '(ATTRNAME AV1 "Value")(ATTRNAME AV2 "Value")'
+odd = {
+    'mate_lost': one(inside=MATE % (LAND, '7')), 'mate_far': one(inside=spot(5, 6000, 0, 'rnd') + MATE % (LAND, '5')), 'except_lost': one('(PADEXCEPTION 7(SIDE TOP))'), 'except_far': one('(PADEXCEPTION 5(SIDE TOP))', spot(5, 6000, 0, 'rnd')),
+    'value_1': one(shown('AV1', '10k', 1000), extra=VALUES), 'value_2': one(shown('AV1', '10k', 1000) + shown('AV2', '20k', 2000), extra=VALUES), 'value_part': one(shown('AV1', '10k', 1000) + said('PART_NAME', 3000, 3000), extra=VALUES), 'no_id': one(said('ATTRREF', 1000, 1000)),
+    'two_parts': one(parts='(PART PAR0 "PART"(PARTDEFINITION "A"(PARTDEFINITIONPIN 1(PINNAME "X")))(PARTDEFINITION "B"(PARTDEFINITIONPIN 1(PINNAME "Y"))(PARTDEFINITIONPIN 2(PINNAME "Z"))))'), 'far_pin': one(parts='(PART PAR0 "PART"(PARTDEFINITION "A"(PARTDEFINITIONPIN 1(PINNAME "X"))(PARTDEFINITIONPIN 9(PINNAME "Y"))))'),
+    'not_said': file().replace('"Copper"', '"Not specified"').replace('"FR4"', '"Not specified"'), 'huge_e': swap(file(), ('(E 45 -1)', '(E 1 400)')), 'tiny_e': swap(file(), ('(E 45 -1)', '(E 7 -400)')), 'no_material': swap(file(), ('(MAKE M1', '(MAKE M7')),
+    **{f'thin_{w}': file(pour(0, LAND, relief='CCX'), extra=f'(COPPERCODE CCX "x" {w})') for w in (1, 4, 5, -2)},
+    **{f'digits_{u_}_{p_}': file('(DIMENSIONS' + dim(0, 'LINEARDIM', 'ORTHOGONAL', '', digits=p_, units=u_) + ')') for u_ in ('MM', 'INCH', 'THOU') for p_ in (-1, -3, 0, 5, 6, 7, 8, 9, 12, 13, 20, 100)},
+    'no_units': file('(DIMENSIONS' + dim(0, 'LINEARDIM', 'ORTHOGONAL', '').replace('(UNITS MM)', '') + ')'), 'design_units': swap(file('(DIMENSIONS' + dim(0, 'LINEARDIM', 'ORTHOGONAL', '', units='DESIGN') + ')'), ('(UNITS MM)', '')), 'odd_units': file('(DIMENSIONS' + dim(0, 'LINEARDIM', 'ORTHOGONAL', '', units='DESIGN') + ')', units='ZZ'),
+    'open_says': file('(DIMENSIONS' + dim(0, 'LINEARDIM', 'DIRECT', '', says='a <@DISTANCE b') + ')'), 'dim_far': file('(DIMENSIONS' + dim(0, 'LINEARDIM', 'DIRECT', '', ext=((20000, 20000), (900000000, 20000))) + ')'), 'bare_dim': file('(DIMENSIONS(LINEARDIM x D0 DIMENSION_DIRECT 3)(OTHER 1))'),
+    'rings': file('(GROUP G1 "a"(GROUPREF G2)(FIX))(GROUP G2 "b"(GROUPREF G1)(FIX))' + figure(0, LAND, more='(GROUPREF G1)')), 'group_lost': file('(GROUP G1 "a"(GROUPREF G2))'), 'group_gone': file(figure(0, LAND, more='(GROUPREF G7)') + text(0, 'T', 20000, 20000, more='(GROUPREF G7)')),
+    **{f'way_{i}': file(TWO + net(1, PINS + conn('P0', 'P1', '(ROUTE C1 ' + s + ')'), 'SIG'), SMALL) for i, s in enumerate([
+        f'(ROUTEWIDTH 20000){pt(21000, 20000)}{pt(25000, 20000)}{pt(25000, 25000)}', f'(ROUTEWIDTH 20000)(ROUTEWIDTH 40000){pt(21000, 20000)}', f'(FIX)(TDROPATSTART 5){pt(21000, 20000)}(TDROPATEND 5){pt(25000, 20000)}', f'(ROUTEWIDTH 20000)(TDROPATSTART 5){pt(21000, 20000)}{pt(25000, 20000)}',
+        arc('CW', 25000, 24000, 25000, 20000) + pt(21000, 20000) + pt(30000, 20000), '', pt(21000, 20000), f'{pt(21000, 20000)}{pt(25000, 20000)}(ROUTEWIDTH 30000)', f'{pt(21000, 20000)}(ROUTEWIDTH -1){pt(25000, 20000)}(ROUTEWIDTH 0){pt(25000, 25000)}(ROUTEWIDTH -500){pt(21000, 25000)}'])},
+    'way_lost': file(TWO + net(1, PINS + conn('P0', 'P1', way('C9', (21000, 20000), ((30000, 20000), 0))), 'SIG'), SMALL), 'way_twice': file(TWO + net(1, PINS + conn('P0', 'P1', way('C1', (21000, 20000), ((30000, 20000), 0)) + '(UNROUTE C1)' + way('C1', (21000, 21000), ((30000, 21000), 0))) + conn('P0', 'P1', '(UNROUTE C1)' + way('C1', (21000, 22000), ((30000, 22000), 0))), 'SIG'), SMALL),
+    'typeless': file().replace('(CONSTRUCTION(', '(NOTHING('), 'sub_odd': file(figure(0, LAND)).replace('LAYERSUBTYPE_SILKSCREEN', 'LAYERSUBTYPE_ODD'), 'all_in_stack': file(layers=swap(stack(2), ('(LAYERSTACK ', '(LAYER LX "All of it"(ALLDOC))(LAYERSTACK LX '))),
+    'swap_first': file(copper(0, LAND), layers=swap(stack(2), ('(LAYERSTACK', '(SWAPPAIR C1 C2)(LAYERSTACK'))), 'swap_aside': file(text(0, 'T', 20000, 20000, layer='ALX'), layers=swap(stack(2), ('(LAYERSTACK', '(SWAPPAIR ALX C2)(LAYER ALX "x"(DOC))(LAYERSTACK'))), 'no_copper': file(layers=swap(stack(2), ('C1 ', ' '), (' C2', ' '))),
+    'copper_34': file(net(1, ''.join(f'(VIA V{i} V1 LPX{i} {pt(15000 + 1500 * i, 15000)})' for i in range(5))), layers=stack(34), count=34, extra=''.join(f'(LAYERPAIR LPX{i} "x" {a} {b})' for i, (a, b) in enumerate([(1, 33), (33, 34), (32, 34), (31, 30), (2, 32)]))), 'copper_64': file(layers=stack(64), count=64),
+    'pairs': file(net(1, ''.join(f'(VIA V{i} V1 LPX{i} {pt(15000 + 1500 * i, 15000)})' for i in range(7)) + f'(VIA V8 V9 LP0 {pt(15000, 20000)})(VIA V9 V0 LP9 {pt(17000, 20000)})(VIA V10 V0 LP0)'), layers=stack(4), count=4, extra=''.join(f'(LAYERPAIR LPX{i} "x" {a} {b})' for i, (a, b) in enumerate([(0, 2), (2, 0), (9, 1), (1, 9), (-1, 77), (3, 2), (2, 2)]))),
+    'scales': file(''.join(f'(DOCSYMBOL DS{i} S1 TSilk {pt(20000 + 5000 * i, 20000)}(SCALE {a} {b}))' for i, (a, b) in enumerate([(0, 0), (1, 0), (-1, 0), (0, 5), (-1, 2), (1000000, 1)])), symbol('S1', 'NOTE', '', figure(0, outline('OUTLINE', box(0, 0, 2000, 1000)), layer='ALLDOC') + text(0, 'T', 500, 500))),
+    'scales_turned': file(''.join(f'(DOCSYMBOL DS{i} S1 TSilk {pt(20000 + 5000 * (i % 9), 20000 + 5000 * (i // 9))}(ORIENT {t}){"(MIRROR)" * m}(SCALE {a} {b}))' for i, (t, m, a, b) in enumerate([(t, m, a, b) for t in (45000, 90000, 180000, 271000) for m in (0, 1) for a, b in ((0, 1), (1, 0), (300000000, 1), (1, 300000000))])), symbol('S1', 'NOTE', '', figure(0, outline('OUTLINE', box(0, 0, 2000, 1000)), layer='ALLDOC') + figure(1, LAND, layer='ALLDOC') + text(0, 'T', 500, 500), 700, 300)),
+    'no_id_third': one(shown('AT0', 'a', 1000) + shown('AT1', 'b', 2000) + said('ATTRREF', 1000, 1000) + said('PART_NAME', 1000, 2000)), 'no_id_value': one(shown('AV1', '10k', 1000) + shown('AV2', '20k', 2000) + said('ATTRREF', 1000, 1000), extra=VALUES), 'no_ext': file('(DIMENSIONS' + re.sub(r'\(EXTLINE .*?\)\(PT.*?\)\)', '', dim(0, 'LINEARDIM', 'DIRECT', '')) + ')'),
+    'sublayers': file(layers=swap(stack(2), ('(LAYERSTACK', '(LAYER XX "More"(CONSTRUCTION(MAKE M1 900)))(LAYERSTACK'), (' X2 ', ' X2 XX '))),
+    'undefined': file(''.join(text(i, 'T', 20000, 20000 + 1000 * i, layer=l) for i, l in enumerate(['NOL', 'X2', 'QQ'])) + figure(0, LAND, layer='QQ') + copper(0, LAND, 'QQ') + copper(1, outline('OPENSHAPE', FLAG, close=False), 'QQ') + pour(0, LAND, 'QQ') + copper(2, LAND, 'QQ', more='(POURED TMP0)') + '(DIMENSIONS' + dim(0, 'LINEARDIM', 'DIRECT', '', layer='QQ') + ')'), 'undefined_note': one(said('COMP_NAME', 1000, 1000, layer='QQ') + said('PART_NAME', 1000, 2000, layer='QQ')),
+    'shapeless': file('(COPPER COP0 CC0 C1(FIX))(FIGURE FIG0 LC0 TSilk(FIX))' + pour(0, LAND) + '(COPPER COP1 CC0 C1(POURED TMP0))'), 'shapeless_pour': file('(TEMPLATE TMP0 LC0 "p" "" C1)'), 'shapeless_area': file('(AREA AR0 LC0 "a" x C1(USAGE NO_TRACKS))'), 'no_pouring': file(f'(TEMPLATE TMP0 LC0 "p" "" C1{LAND})'), 'pour_lost': file(copper(0, LAND, more='(POURED TMP7)')),
+    'two_corners': file(''.join(x for i, k in enumerate(['SOLID', 'OUTLINE', 'HATCHED HC0']) for x in [pour(i, f'({k} {pt(20000, 20000 + 3000 * i)}{pt(25000, 20000 + 3000 * i)})'), copper(i, f'({k} {pt(30000, 20000 + 3000 * i)}{pt(35000, 20000 + 3000 * i)})'), figure(i, f'({k} {pt(40000, 20000 + 3000 * i)}{pt(45000, 20000 + 3000 * i)})')])),
+    'one_corner': file(pour(0, f'(SOLID {pt(20000, 20000)})')), 'flat': file(pour(0, outline('SOLID', [(20000, 20000), (25000, 20000), (23000, 20000)])) + copper(0, outline('SOLID', [(20000, 25000), (25000, 25000), (23000, 25000)])) + figure(0, outline('SOLID', [(20000, 30000), (25000, 30000), (23000, 30000)]))), 'two_hole': file(copper(0, outline('SOLID', FLAG, [(20000, 20000), (21000, 21000)]))),
+    'nameless': file(TWO + net(1, '(PIN P0 CMP0 1)').replace('(SIGNUM 1)', '') + net(2, '').replace('(SIGNUM 2)', '') + copper(0, LAND, more='(NETREF N2)') + net(3, '(PIN P9 CMP9 1)'), SMALL), 'nameless_lost': file(copper(0, LAND, more='(NETREF N3)') + net(3, '(PIN P9 CMP9 1)')), 'net_lost': file(copper(0, LAND, more='(NETREF N7)') + pour(0, LAND, n='N7')),
+    'class_lost': file(TWO + net(1, PINS, 'SIG', more='(NETCLASSREF NC9)'), SMALL), 'space_lost': file(TWO + net(1, PINS, 'SIG', more='(SPACINGCLASS SC9)'), SMALL), 'no_gap': file(pour(0, LAND) + pour(1, LAND)).replace('(SPACINGCODE C_C ', '(SPACINGCODE C_X '), 'no_t_t': file(pour(0, LAND)).replace('(SPACINGCODE T_T ', '(SPACINGCODE T_X '), 'less_t_t': re.sub(r'\(SPACINGCODE T_T \d+\)', '(SPACINGCODE T_T -1)', file(pour(0, LAND))), 'below_t_t': re.sub(r'\(SPACINGCODE T_T \d+\)', '(SPACINGCODE T_T -700)', file(pour(0, LAND))),
+    'turned_slots': one(extra=''.join(pad(f'T{k}', s, drill(300), '(DRILLORIENTATION 30000)') for k, s in SHAPES.items()), inside=''.join(spot(i + 3, 3000 * i, 5000, f'T{k}') for i, k in enumerate(SHAPES))), 'turned_open': one(extra=pad('TX', R(900), drill(300), '(DRILLORIENTATION 30000)', *(on(f'C{i}', R(0)) for i in (1, 2))) + pad('TY', R(0), drill(300), '(DRILLORIENTATION 30000)'), inside=spot(3, 0, 5000, 'TX') + spot(4, 3000, 5000, 'TY')),
+    'wraps': file(figure(0, f'(OPENSHAPE(PT 4294967296 4294977296)(PT 3000000000 5000000)(PT -2147483648 2147483647)(PT 0 {LONG}))')), 'numbers': file(text(0, 'T', 20000, 20000).replace('(PT 2000000', '(PT "  +2000000')), **{f'number_{i}': file(text(0, 'T', 20000, 20000).replace('(PT 2000000', f'(PT {w}')) for i, w in enumerate([LONG + 1, -LONG - 1, -LONG - 2, '"20 "', '0x10', '2e3', '+', '""', '"\t7"'])},
+    'limit': swap(file(), ('(DESIGNLIMIT(PT 100000000 100000000))', '(DESIGNLIMIT(PT 300000000 400000000))')), 'limit_low': swap(file(), ('(DESIGNLIMIT(PT 100000000 100000000))', '(DESIGNLIMIT(PT 214748364 -400000000000))')), 'limit_odd': swap(file(), ('(DESIGNLIMIT(PT 100000000 100000000))', '(DESIGNLIMIT(XY 214748365 5))')),
+    'control': file(text(0, 'a\x81b', 20000, 20000)), 'control_word': file(text(0, 'T', 20000, 20000).replace('TSilk', 'T\x8dSilk')), 'nul': file(text(0, 'a\0b', 20000, 20000)), 'nul_word': file(text(0, 'T', 20000, 20000).replace(' TC0', ' TC0\0x')), 'nul_space': file(text(0, 'T', 20000, 20000).replace(' TC0', '\0 TC0')), 'nul_comes': file(text(0, 'a\\0b\\x00c', 20000, 20000)),
+    'second': file() + '(OTHER (A 1) 2)', 'second_same': file() + file(TWO, SMALL), 'second_open': file() + '(OTHER (A 1)', 'word_after': file() + ' x', 'nameless_list': file('(())(((a)))()'), 'name_quoted': file('("TEXT" T0 "T" TC0 TSilk' + pt(20000, 20000) + ')'), 'deep': file('(A' * 300 + ')' * 300), 'ends_open': file()[:-1] + '(',
+    'headers': swap(file(), ('(ASSIGNMENTS', '(HEADER(JOBTITLE "other"))(ASSIGNMENTS')), 'header_other': swap(file(), ('(ASSIGNMENTS', '(HEADER(FORMAT OTHER 2 21))(ASSIGNMENTS')), 'header_short': swap(file(), ('(ASSIGNMENTS', '(HEADER(FORMAT OTHER 2))(ASSIGNMENTS')), 'metric': swap(file(), ('HUNDREDTH MICRON', 'HUNDREDTH')), 'metric_other': swap(file(), ('HUNDREDTH MICRON', 'TENTH')),
+    'arc_short': file(figure(0, f'(OUTLINE {pt(1, 1)}(CWARC {pt(1, 1)}))')), 'arc_word': file(figure(0, f'(OUTLINE {pt(1, 1)}(CUTOUT(PT x 1))(CWARC {pt(1, 1)}(PT 1)))')), 'hole_word': file(figure(0, f'(HATCHED(CUTOUT{pt(1, 1)}(CWSEMI(PT 1 y)))))')), 'open_hole': file(figure(0, outline('OPENSHAPE', FLAG, box(14000, 14000, 2000, 2000)))),
+    **{f'same_name_{i}': file(''.join(text(j, k, 20000, 20000 + 1000 * j, layer=k) for j, k in enumerate(pair))).replace(f'"{old}"', f'"{new}"')
+       for i, (pair, old, new) in enumerate([(('D0', 'D1', 'D2'), 'Notes 1', 'Notes 0'), (('D0', 'D1', 'D2'), 'Notes 0', 'Notes 2'), (('TFree', 'BFree'), 'Bottom Free', 'Top Free'), (('TSilk', 'D0'), 'Notes 0', 'Top Silk'), (('TSilk', 'BSilk'), 'Bottom Silk', 'Top Silk'), (('BFree', 'D2'), 'Notes 2', 'Bottom Free')])},
+    'text_bare': file('(TEXT T0 "T" TC0 TSilk)'), 'text_placeless': file('(TEXT T0 "T" TC0 TSilk(FIX))'), 'aligns': file(text(0, 'two\\nof it', 20000, 20000, align='TOPLEFT', more='(ALIGN ODD)') + text(1, 'two\\nof it', 20000, 25000, align='ODD', more='(ALIGN TOPLEFT)')),
+}
+own.update({'odd_' + k: v for k, v in odd.items()})
 
 r = random.Random(SEED)
 def made():
@@ -202,7 +259,7 @@ def put(name, s):
 if SEED == 1:
     for k, s in {**boards, **own}.items(): put(k, s)
 for i in range(N): put(f'made-{SEED}-{i}', made())
-base = {k: v for k, v in {**own, **boards}.items() if len(v) > 9000}
+base = {k: v for k, v in {**own, **boards}.items() if len(v) > 9000 and k[:4] != 'odd_'}
 def span(s, i):
     deep = 0
     for j in range(i, len(s)):
@@ -225,7 +282,20 @@ for i in range(N):
             m = r.choice([m for m in re.finditer(r'\([A-Z]', s[20:end]) if span(s, 20 + m.start()) - m.start() < 1500]); a = 20 + m.start(); b = span(s, a); w = '' if what < .85 else s[a:b] * 2
             s = s[:a] + w + s[b:]; end += len(w) - (b - a)
     put(f'{k}-{SEED}-{i}', s)
+if os.environ.get('SWEEP'):
+    # Every kind of list lost, twice, without what is in it, and each of its words another one: some 1,500 files.
+    from list_sweep import changes
+    for k, s in changes({k: v for k, v in {**own, **boards}.items() if k[:4] != 'odd_'}, skip=('DISPLAY', 'DEFAULTS')): put('sweep-' + k, s)
 if not files: sys.exit('nothing to compare')
+if os.environ.get('LIBRARY'):
+    # Names with signs that a library cannot have, and one name for two parts.
+    for i, (name, sort) in enumerate([('a:b/c<d>', 'x y'), ('same', ''), ('Ж|"*?', '\\\\'), ('', ''), (' lead', 'tail '), ('.', '..')]):
+        put(f'names_{i}', re.sub(r'(\(SYMDEF \S+) "[^"]*" "[^"]*"', lambda m: m[1] + ' "' + name.replace('"', '\\"').replace('Ж', '\xe6') + f'" "{sort}"', file(TWO, SMALL)))
+    for f in files:
+        d = open(f, 'rb').read(); open(f, 'wb').write(d.replace(b'FORMAT LAYOUT', b'FORMAT LIBRARY', 1) if 'library' not in f else d)
+    bad = subprocess.run([sys.executable, HERE + '/foreign_library_diff.py', sys.argv[1], T], env=dict(os.environ, KICAD_ORACLE_CLI=sys.argv[2])).returncode
+    if not bad: shutil.rmtree(T)
+    sys.exit(bad)
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if not bad: shutil.rmtree(T)
 sys.exit(bad)

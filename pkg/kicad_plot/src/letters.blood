@@ -66,16 +66,20 @@ pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces, p
 pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places: FontPlaces, path: str = "", world: Option<kicad_doc.text_math.World> = .None, defines: Vec<(str, str)> = [], hidden: bool = false, alone: bool = false, asks: str = "", anew: bool = false, bars: bool = true) -> Option<str> needs { std.sys.Fs } {
     // Most boards have no such text, and saved ones have the letters of each.
     let faces = count_of(text, "(face ")
-    if faces == 0 { return .None }
+    // KiCad's own pen font has no outlines to save, and reading a board draws every line of every text.
+    if faces == count_of(text, "(face \"$STROKE_NAME\"") { return .None }
     if !anew && count_of(text, "(render_cache ") >= faces && !text.contains("_text_box ") && !text.contains("(table_cell") { return .None }
-    let b = pcbnew.board.parse_variant(text, variant) catch { _ => return .None }
+    let b = pcbnew.board.parse_variant(text, variant, true) catch { _ => return .None }
     if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => return .None } }
+    // A board that is being imported has the file it came from, and the project it goes into.
+    if !asks.is_empty() && asks != path { pcbnew.board.name_project(mut b, base_name(asks).replace(".kicad_pcb", "")) }
     if !path.is_empty() { pcbnew.board.name_file(mut b, path) }
     b.boardless = alone
     for x in defines { pcbnew.board.define(mut b, x.0, x.1) }
     if world is .Some(w) { tell_board(mut b, if asks.is_empty() { path } else { asks }, w) }
     let nodes = kicad_sexpr.parse(text) catch { _ => return .None }
     if hidden { for i in 0..b.items.len() { if b.items[i].kind is .Text | .Field { let sub = b.items[i].sub; b.texts[sub].visible = true } } }
+    let deep = text.contains("(layer \"In") || text.contains("(layer In")
     let ready = false
     let added: Vec<(u64, str, u64)> = []
     for i in 0..b.items.len() {
@@ -83,6 +87,7 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
         if node >= nodes.len() || !nodes[node].list { continue }
         // The words of a dimension stand in a text of its own.
         if b.items[i].kind == .Dimension { node = kicad_sexpr.child(text, nodes, node, "gr_text") ?? continue }
+        if deep { b.deep_layer = pcbnew.board.deep_layer_of(text, nodes, node) }
         // A text box breaks its lines with the currently resolved font. KiCad
         // invalidates saved polygons when those breaks change (GetRenderCache).
         let start = nodes[node].end - 1
@@ -103,6 +108,8 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
             if b.items[i].kind is .Text | .Field | .Dimension | .TextBox {
                 let t = b.texts[b.items[i].sub]
                 if t.visible && !t.family.is_empty() && !t.family.starts_with(STROKE_NAME) && pcbnew.board.shown(b, i).is_empty() && kicad_sexpr.child(text, nodes, node, "render_cache").is_none() {
+                    // It opens the font all the same, and tells when that is missing.
+                    let _ = font.face_named(t.family, t.bold, t.style.italic, places)
                     added.push((start, " (render_cache \"\" ${whole_angle(t.style.deg)})", end))
                 }
             }
@@ -125,8 +132,9 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
         let shown = q.text.clone()
         if b.texts[b.items[i].sub].column is .Some(w) { shown = font.broken(shown, w, st.width, st.height, st.thick, face) }
         if start != end && shown == saved { continue }
-        let parts = (try font.uses[face - 1].font.pieces(shown, l)).ok() ?? []
-        if parts.is_empty() || !bars && parts.any({ g => g.bar }) { continue }
+        // A font that draws nothing, as one of emoji, leaves an empty list; one that is not read leaves none.
+        let .Some(parts) = (try font.uses[face - 1].font.pieces(shown, l)).ok() else { continue }
+        if !bars && parts.any({ g => g.bar }) { continue }
         // KiCad 17.4 crashes on a bar over a text without a thickness. Ours is as thick as on the screen.
         let pen = if st.thick > 0 { st.thick } else { b.texts[b.items[i].sub].thick }
         let out = std.bytes.Bytes.new()

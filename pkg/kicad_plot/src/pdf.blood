@@ -322,7 +322,8 @@ fn Pdf.poly(mut p: Pdf, pts: [P], pen: i64, fill: bool) {
 fn Pdf.chain(mut p: Pdf, pts: [P], pen: i64, fill: bool) {
     if !fill && pen == 0 { return }
     let n = pts.len()
-    let edges = if is_at(pts[0], pts[n - 1]) { n - 1 } else { n }
+    // A single point, as some fonts have beside a letter, is an edge to itself.
+    let edges = if n > 1 && is_at(pts[0], pts[n - 1]) { n - 1 } else { n }
     let all: Vec<P> = []
     for i in 0..edges {
         all.push(pts[i])
@@ -1199,6 +1200,21 @@ pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.B
     let outline = p.write_entries()
     let catalog = p.new_object("<<\n/Type /Catalog\n/Pages $tree 0 R\n/Version /1.5\n/PageMode /UseOutlines\n/Outlines $outline 0 R\n/Names $scripts 0 R\n/PageLayout /SinglePage\n>>\n")
     p.finish(catalog, about)
+}
+
+test "an outline of one point is drawn as an edge to itself" {
+    let p = new_pdf(false, 0)
+    p.chain([P { x: 0, y: 0 }], 0, true)
+    let c = Canvas.new(1000000.0)
+    c.letter([P { x: 0, y: 0 }], false)
+    assert c.ops.is_empty()
+    c.letter([P { x: 0, y: 0 }], true)
+    assert c.ops.len() == 1
+    let q = new_pdf(false, 0)
+    q.chain([P { x: 0, y: 0 }, P { x: 1000, y: 0 }, P { x: 0, y: 1000 }, P { x: 0, y: 0 }], 0, true)
+    let (one, three) = (p.page.into_str_lossy(), q.page.into_str_lossy())
+    assert one.split(" l ").len() == 2 && one.ends_with("h f\n")
+    assert three.split(" l ").len() == 6
 }
 
 test "numbers have six digits and no exponent" {

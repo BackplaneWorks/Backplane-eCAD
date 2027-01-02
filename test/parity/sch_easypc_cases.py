@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Random Easy-PC / DesignSpark schematics and projects, for `sch_import_diff.py`.
 
-    sch_easypc_cases.py FOLDER [COUNT] [SEED]     makes FOLDER/<n>.sch, and FOLDER/p<n>/<n>.prj with several sheets
+    sch_easypc_cases.py FOLDER [COUNT] [SEED] [KIND]     makes FOLDER/<n>.sch, and FOLDER/p<n>/<n>.prj with several sheets
+
+KIND `changed` makes files with something wrong in them, `odd` ones with names that are hard to read.
 
 KiCad has no such schematic among its test files. These are written the way its reader takes them: one archive in which
 objects come at their first mention, for versions from 2000 to 30001, in a compound file. KiCad refuses a file with a
@@ -58,6 +60,7 @@ class Archive:
     def junk(self, n): self.raw(self.r.randbytes(n) if self.r.random() < .5 else bytes(n))
 
     def text(self, s):
+        if isinstance(s, bytes): return self.raw(s)
         try:
             b = s.encode("cp1252")
             n = len(b)
@@ -487,7 +490,7 @@ class Archive:
         v = self.itm(o)
         self.skip("o4" if v > 12000 else "o3"); self.obj(o.style); self.skip("o s5 o b4")
         if v > 0x7d4: self.text("")
-        if v > 0x7d6: self.text("Signal")
+        if v > 0x7d6: self.text("Signal" if o.usual is None else o.usual)
         self.rows(v, [(7000, BIG, "o4 s i3 b i2"), (8001, BIG, "b s o b s o3"), (0x1f43, BIG, "s"), (9000, BIG, "o"), (0x2716, BIG, "s"), (0x2717, BIG, "o2 s i3 o2 s 1 i3"),
             (12001, BIG, "o2 s"), (0x2ee4, BIG, "s 12"), (0x2ee6, BIG, "o4 s"), (14000, BIG, "o6 s3 i3 1 i2 13"), (0x36b2, BIG, "s"), (0x36b3, BIG, "1 s i2"),
             (16001, BIG, "i s"), (18000, BIG, "1 i2 1 s i2 13")])
@@ -776,14 +779,71 @@ def summary(r):
     return struct.pack("<HHI16sI", 0xfffe, 0, 0x20105, bytes(16), 1) + fmtid + struct.pack("<I", 48) + struct.pack("<II", at + len(body), len(rows)) + index + body
 
 
-def sheet(r, tag):
+def narrow(t): return bytes([len(t)]) + t
+def wide(t): return b"\xff\xfe\xff" + bytes([len(t) // 2]) + t
+
+
+# Words as they stand in the file that not every program reads alike: with zeros, bytes that are no letter, and halves of pairs.
+ODD_WORDS = [narrow(b"AB\0CD"), narrow(b"AB\0"), narrow(b"\0"), narrow(b"\0AB"), narrow(b"A\x81B"), narrow(b"\x8d"), narrow(b"A\0B\x81"), narrow(b"A\x01\x7fB"), wide("Ж\0CD".encode("utf-16le")),
+    wide("Ж\0".encode("utf-16le")), wide(b"A\0\x3d\xd8B\0"), wide(b"A\0\x0a\xdc"), wide("A\U0001f600B".encode("utf-16le")), wide(b"A\0\xff\xff")]
+
+
+def odd_words(r, o, seen=None):
+    """Puts odd words in the place of some names and texts of everything in `o`."""
+    seen = set() if seen is None else seen
+    todo = [o]
+    while todo:
+        x = todo.pop()
+        if id(x) in seen: continue
+        seen.add(id(x))
+        if isinstance(x, dict): todo += x.values()
+        elif isinstance(x, (list, tuple)): todo += x
+        elif isinstance(x, O):
+            for k, v in x.__dict__.items():
+                if k in ("name", "text", "value", "number", "about", "package") and isinstance(v, str) and r.random() < .08: x.__dict__[k] = r.choice(ODD_WORDS)
+            todo += [v for k, v in x.__dict__.items() if k != "kind"]
+
+
+def damaged(r, data):
+    data = bytearray(data)
+    if r.random() < .1: return bytes(data[:r.randrange(len(data))])
+    for _ in range(r.choice([1, 1, 1, 2, 4])):
+        at, n = r.randrange(len(data)), r.choice([1, 1, 2, 4])
+        data[at:at + n] = r.choice([bytes(n), b"\xff" * n, r.randbytes(n), bytes([data[at] ^ 1 << r.randrange(8)]) + data[at + 1:at + n]])
+    return bytes(data)
+
+
+def damaged_file(r, streams):
+    """A file of `streams` with something wrong in the design, in the file around it or in what Windows keeps with it."""
+    how = r.random()
+    if how < .7: streams["Contents"] = damaged(r, streams["Contents"])
+    elif how < .8: streams["\x05SummaryInformation"] = damaged(r, summary(r))
+    elif how < .85:
+        name = r.choice(["Contents", "\x05FileType"])
+        del streams[name]
+        if r.random() < .5: streams[name + "x"] = b"x"
+    elif how < .9: streams["\x05FileType"] = r.choice([b"PCB Design", b"Schematic Design\n", b"PCB Symbol Library\n", b"Component Library", b"Foo\0bar\n", b"F\xe9\n", b"", b"PCB Design\0\n", b"PCB Design \n"])
+    whole = compound(streams)
+    if how < .9: return whole
+    # The header and the directory are where the file is put together.
+    for _ in range(r.choice([1, 1, 2])):
+        at, n = r.choice([r.randrange(8, 80), r.randrange(len(whole)), 512 * r.randrange(len(whole) // 512) + r.randrange(512)]), r.choice([1, 2, 4])
+        names = whole.find("Root".encode("utf-16le"))
+        if names > 0 and r.random() < .5: at = names + 128 * r.randrange(4) + r.choice([0, 64, 66, 68, 72, 76, 116, 120])
+        whole = whole[:at] + r.choice([bytes(n), b"\xff" * n, r.randbytes(n), r.randrange(12).to_bytes(n, "little")]) + whole[at + n:]
+    return whole if r.random() < .9 else whole[:r.randrange(len(whole))]
+
+
+def sheet(r, tag, kind=""):
     v = r.choice(VERSIONS)
     own = v if r.random() < .8 else r.choice([x for x in VERSIONS if (x > 7999) == (v > 7999)])
     product = r.choice([1, 1, 0x943e3, 0xcf153, 0xe002e, 0x311f3])
     d = Draw(r, v, own, product)
-    streams = {"\x05FileType": b"Schematic Design\nmore", "Contents": Archive(r, d.product).design(d.design(tag), v)}
+    design = d.design(tag)
+    if kind == "odd": odd_words(r, design)
+    streams = {"\x05FileType": b"Schematic Design\nmore", "Contents": Archive(r, d.product).design(design, v)}
     if r.random() < .5: streams["\x05SummaryInformation"] = summary(r)
-    return compound(streams)
+    return damaged_file(r, streams) if kind == "changed" else compound(streams)
 
 
 def project(r, names):
@@ -813,6 +873,7 @@ def project(r, names):
 
 def main():
     folder, count, seed = Path(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 40, int(sys.argv[3]) if len(sys.argv) > 3 else 1
+    kind = sys.argv[4] if len(sys.argv) > 4 else ""
     folder.mkdir(parents=True, exist_ok=True)
     for k in range(count):
         r = random.Random(f"{seed}/{k}")
@@ -820,9 +881,13 @@ def main():
             home = folder / f"p{k}"
             home.mkdir(exist_ok=True)
             names = [f"Sheet{i}.sch" for i in range(r.randint(1, 3))]
-            for n in names: (home / n).write_bytes(sheet(r, k))
-            (home / f"{k}.prj").write_bytes(project(r, [n.upper().replace(".SCH", ".sch") if r.random() < .3 else ".\\" + n if r.random() < .2 else n for n in names]))
-        else: (folder / f"{k}.sch").write_bytes(sheet(r, k))
+            hurt = r.choice(["sheet", "project", "project", "gone"]) if kind == "changed" else ""
+            for n in names: (home / n).write_bytes(sheet(r, k, kind if hurt in ("", "sheet") else ""))
+            told = [n.upper().replace(".SCH", ".sch") if r.random() < .3 else ".\\" + n if r.random() < .2 else n for n in names]
+            if hurt == "gone": told.insert(r.randint(0, len(told)), r.choice(["Away.sch", "..\\Away.sch", "sub\\Away.sch", f"{k}.prj", ""]))
+            whole = project(r, told)
+            (home / f"{k}.prj").write_bytes(damaged(r, whole) if hurt == "project" else whole)
+        else: (folder / f"{k}.sch").write_bytes(sheet(r, k, kind))
 
 
 if __name__ == "__main__":

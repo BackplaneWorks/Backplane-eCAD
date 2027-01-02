@@ -110,11 +110,17 @@ pub fn origin(t: kicad_sexpr.Tree) -> pcbnew.geom.P {
     pcbnew.geom.pt(0, 0)
 }
 
+/// From one point to another in 32 bits, where KiCad's own sums come back in at the other end.
+priv fn span(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P {
+    let v = pcbnew.geom.sub(b, a)
+    pcbnew.geom.pt(((v.x & 4294967295) ^ 2147483648) - 2147483648, ((v.y & 4294967295) ^ 2147483648) - 2147483648)
+}
+
 /// The ends of the crossbar of an aligned or orthogonal dimension from `a` to `b`.
 priv fn crossbar(t: kicad_sexpr.Tree, a: pcbnew.geom.P, b: pcbnew.geom.P) -> (pcbnew.geom.P, pcbnew.geom.P) {
     let h = pcbnew.board.nm(t.value("height", 0))
     if t.value("type", 0) == "aligned" {
-        let run = pcbnew.geom.sub(b, a)
+        let run = span(a, b)
         let shift = sized(if h > 0 { pcbnew.geom.pt(-run.y, run.x) } else { pcbnew.geom.pt(run.y, -run.x) }, h.abs())
         return (pcbnew.geom.add(a, shift), pcbnew.geom.add(b, shift))
     }
@@ -160,7 +166,8 @@ pub fn settled(t: kicad_sexpr.Tree, height: i64, pen: i64, at: pcbnew.geom.P, de
     }
     if kind != "aligned" && kind != "orthogonal" { return (at, deg) }
     let (c, d) = crossbar(t, ends[0], ends[1])
-    let half = pcbnew.geom.pt(pcbnew.geom.round((d.x - c.x).to_f64() / 2.0), pcbnew.geom.round((d.y - c.y).to_f64() / 2.0))
+    let long = span(c, d)
+    let half = pcbnew.geom.pt(pcbnew.geom.round(long.x.to_f64() / 2.0), pcbnew.geom.round(long.y.to_f64() / 2.0))
     let mode = style.value("text_position_mode", 0)
     let spot = at
     if mode == "1" { spot = pcbnew.geom.add(c, half) } else if mode != "2" && mode != "3" {
@@ -179,6 +186,16 @@ pub fn settled(t: kicad_sexpr.Tree, height: i64, pen: i64, at: pcbnew.geom.P, de
 
 /// `v` with `digits` decimals, rounded like C's printf.
 priv fn decimals(v: f64, digits: u64) -> str {
+    if digits > 12 {
+        let out = std.bytes.Bytes.new()
+        kicad_sexpr.push_long(mut out, v, digits)
+        let long = out.into_str_lossy()
+        // Without closing zeroes, as the shorter ones come.
+        let n = long.len()
+        while long.byte(n - 1) == '0' { n -= 1 }
+        if long.byte(n - 1) == '.' { n -= 1 }
+        return long[0..n].clone()
+    }
     let scale: f64 = 1.0
     for _ in 0..digits { scale *= 10.0 }
     let whole = std.f64.floor(v)
@@ -197,11 +214,15 @@ pub fn measure(t: kicad_sexpr.Tree) -> str {
     let .Some(how) = t.find("format") else { return "" }
     if ends.len() < 2 { return "" }
     let units = how.value("units", 0)
-    let run = pcbnew.geom.sub(ends[1], ends[0])
-    let long = if t.value("type", 0) != "orthogonal" { pcbnew.geom.round(pcbnew.geom.norm(ends[0], ends[1])) } else if t.value("orientation", 0) == "0" { run.x.abs() } else { run.y.abs() }
+    let run = span(ends[0], ends[1])
+    let long = if t.value("type", 0) != "orthogonal" { pcbnew.geom.round(pcbnew.geom.norm(pcbnew.geom.pt(0, 0), run)) } else if t.value("orientation", 0) == "0" { run.x.abs() } else { run.y.abs() }
     let digits = std.num.parse_i64(how.value("precision", 0)) ?? 4
     if digits >= 6 { digits = if units == "0" { digits - 4 } else if units == "1" { std.num.max(0i64, digits - 7) } else { digits - 5 } }
+    // KiCad has no number that takes more room than this, and says nothing then.
+    let most: u64 = 134217728
+    if digits > most.to_i64() { return "" }
     let text = decimals(long.to_f64() / unit_size(units), std.num.max(0i64, digits).to_u64())
+    if digits > 0 && (if text.contains(".") { text.split(".")[0].len() } else { text.len() }) + digits.to_u64() + 2 > most { return "" }
     // `unfixed` leaves out closing zeroes; KiCad shows them unless told not to.
     if digits <= 0 || flag_on(how, "suppress_zeroes") { text } else { padded(text, digits.to_u64()) }
 }
@@ -235,16 +256,17 @@ pub fn exactly(v: f64, digits: u64) -> str { if digits == 0 { decimals(v, 0) } e
 
 priv fn padded(v: str, digits: u64) -> str {
     let have: u64 = 0
-    let out = v.clone()
+    let out = std.bytes.Bytes.with_capacity(v.len() + digits + 1)
+    out.push_str(v)
     if v.contains(".") {
         let at = v.len()
         while v.byte(at - 1) != '.' {
             at -= 1
             have += 1
         }
-    } else { out = "$out." }
-    for _ in have..digits { out = "${out}0" }
-    out
+    } else { out.push_byte('.') }
+    for _ in have..digits { out.push_byte('0') }
+    out.into_str_lossy()
 }
 
 /// `t` is the `(dimension ..)` list, `w` its text (unused for centre marks).

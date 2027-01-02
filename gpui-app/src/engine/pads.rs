@@ -865,12 +865,6 @@ impl Doc {
 
     /// The pad `source`, which was `was`, as `to`.
     pub(super) fn remade(&self, source: &Sexpr, was: &Look, to: &Look, place: &Place, copper: &[String]) -> R<Sexpr> {
-        if to.net != was.net {
-            self.named_nets()?;
-            if source.get("net").is_some_and(|n| n.items().len() > 2) {
-                return Err("This board is in an older format. Use Upgrade File Format before you change nets".into());
-            }
-        }
         if to.copper != was.copper {
             for l in to.copper.split(' ').filter(|l| l.ends_with(".Cu") && *l != "and") {
                 self.known_layer(l)?;

@@ -6,8 +6,11 @@ easyedapro_import.py CLI KICAD_CLI [BOARD.epro|BOARD.zip|BOARD.epro2 ...]
 Without boards it makes small ones for the things few real boards have: arcs, outlines of all kinds, pours with their fills, regions,
 pictures, texts, pads of all shapes, turned parts on both sides, bodies, rules, several documents with one name, and broken files.
 Compared are the board, its library, the design rules, the report and the messages.
+SWEEP=1 takes instead one change each to these files: every word of every kind of record and of project.json in turn replaced, left out
+or the last one, and archives with other files in them. PART=2/8 takes the second of eight parts, ANSWERS a folder that keeps what KiCad
+made of a file for the next run, P how many run at once, ONLY picks by name.
 """
-import json, os, re, subprocess, sys, tempfile, zipfile
+import copy, hashlib, json, os, re, shutil, subprocess, sys, tempfile, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pcb_import_status import deferred
 
@@ -177,17 +180,129 @@ for _n, (_k, _d) in pictures().items():
         + [('OBJ', 'b' + i, {'layerId': 3, 'startX': 900, 'startY': 200, 'width': 400, 'height': 200, 'angle': a, 'mirror': m, 'path': 'blob:img1'}) for i, a, m in _o])))
 
 
+def damaged():
+    """Gaps in the copper layers, bytes that are no text, and an archive with something in front of it."""
+    index, foots = ('project.json', json.dumps(project())), [(f'FOOTPRINT/{k}.efoo', lines(r)) for k, r in FOOTS.items()]
+    body = lines(head2() + EDGE2 + comp2('c1', 300, -300, 0) + pads2('GND')[:3]).encode()
+    for n, ids, drop in [('in2', [16], ()), ('in13', [15, 17], ()), ('in30', [44], ()), ('in246', [16, 18, 20], ()), ('noback', [], (2,)), ('in5back', [19], (1,))]:
+        rows = [r for r in head2() if r[0] != 'LAYER' or r[1] not in drop] + [['LAYER', i, 'SIGNAL', f'Inner{i}', 3, '#ff0000', 1, '#ff0000', 1] for i in ids] + [['VIA', 'v1', 0, 'GND', '', 100, -100, 12, 24, 0, None, None, 0]]
+        z(f'gap_{n}.epro', index, ('PCB/b1.epcb', lines(rows + EDGE2 + comp2('c1', 300, -300, 0))), *foots)
+    for k, b in {'ff': b'\xff', 'cut': b'\xc3', 'surrogate': b'\xed\xa0\x80', 'long': b'\xe0\x81\x81', 'beyond': b'\xf4\x90\x80\x80', 'zero': b'\0', 'many': b'\xff' * 12}.items():
+        for w, t in {'start': b + body, 'line': body.replace(b'\n', b'\n' + b + b'\n', 2), 'word': body.replace(b'Top Layer', b'Top' + b + b'Layer'), 'end': body + b'\n' + b, 'return': body.replace(b'\n', b'\r') + b'\r' + b}.items():
+            z(f'bytes_{k}_{w}.epro', index, ('PCB/b1.epcb', t), *foots)
+        z(f'bytes_{k}_index.epro', ('project.json', index[1].encode().replace(b'"pcbs"', b'"z' + b + b'": 1, "pcbs"')), ('PCB/b1.epcb', body), *foots)
+        for w, t in {'line': lib3().encode() + b + b'\n', 'halves': lib3().encode() + b'{"type":"X"}||"' + b + b'"|\n', 'first': lib3().encode() + b'{"type":"' + b + b'"}||{}|\n'}.items():
+            z(f'bytes_{k}_v3_{w}.epro2', ('project2.json', '{}'), ('x.epru', t + doc3('PCB', 'b1', layers3() + EDGE3).encode()))
+    z('front.epro', index, ('PCB/b1.epcb', body), *foots); whole = open(D + 'front.epro', 'rb').read(); open(D + 'front.epro', 'wb').write(b'in front' + whole)
+if not os.environ.get('SWEEP'): damaged()
+
+OTHER = ['ZZ', '', 0, -1, 1, 2.5, 300000000, None, True, [], {}]
+def spots(v, path=(), key=()):
+    """Every place in a value, with what tells one kind of place from another: in a list of points that is the last word and how far it is."""
+    for i, (k, x) in enumerate(v.items() if isinstance(v, dict) else enumerate(v) if isinstance(v, list) else []):
+        own = k
+        if isinstance(v, list) and path:
+            words = [j for j in range(i) if isinstance(v[j], str)]
+            own = (v[words[-1]] if words and len(v[words[-1]]) < 7 else '', min(i - words[-1] if words else i, 7))
+        yield path + (k,), key + (own,), x
+        yield from spots(x, path + (k,), key + (own,))
+def changed(v, path, what):
+    v = copy.deepcopy(v); o = v
+    for k in path[:-1]: o = o[k]
+    if what == 'gone': del o[path[-1]]
+    elif what == 'last': del o[path[-1]:]
+    else: o[path[-1]] = what
+    return v
+def sweep():
+    """(name, members) of every changed archive."""
+    seen, count = set(), {}
+    def turns(v, kind):
+        for path, key, x in spots(v):
+            if (kind, key) in seen: continue
+            seen.add((kind, key))
+            for w in OTHER + ['gone'] + (['last'] if isinstance(path[-1], int) else []):
+                if w != x or type(w) != type(x): yield changed(v, path, w)
+    def name(kind, end): count[kind] = count.get(kind, 0) + 1; return f'{kind}_{count[kind]}.{end}'
+    for f in sorted(os.listdir(D)):
+        if f.startswith(('v2_kind', 'v3_kind')) or not zipfile.is_zipfile(D + f): continue
+        end = f.rsplit('.', 1)[1]; old = [(n, zipfile.ZipFile(D + f).read(n).decode()) for n in zipfile.ZipFile(D + f).namelist()]
+        for i, (n, text) in enumerate(old):
+            put = lambda t: old[:i] + [(n, t)] + old[i + 1:]
+            if n == 'project.json' and f != 'badindex.epro':
+                whole = json.loads(text)
+                for v in turns(whole, 'project'): yield name('project', end), put(json.dumps(v))
+            elif n.endswith(('.epcb', '.efoo', '.eblob')):
+                rows = text.split('\n')
+                for k, row in enumerate(rows):
+                    try: v = json.loads(row)
+                    except ValueError: continue
+                    if not isinstance(v, list) or not v: continue
+                    kind = n[-4:] + '_' + str(v[0])
+                    if kind not in seen: seen.add(kind); yield name(kind, end), put('\n'.join(rows[:k] + rows[k + 1:])); yield name(kind, end), put('\n'.join(rows[:k + 1] + rows[k:]))
+                    for c in turns(v, kind): yield name(kind, end), put('\n'.join(rows[:k] + [json.dumps(c)] + rows[k + 1:]))
+            elif n.endswith('.epru'):
+                rows, doc = text.split('\n'), ''
+                for k, row in enumerate(rows):
+                    try: a, b = row.split('||'); a, b = json.loads(a), json.loads(b.rstrip('|'))
+                    except ValueError: continue
+                    doc = b.get('docType', doc) if a['type'] == 'DOCHEAD' else doc; kind = f'v3_{doc}_{a["type"]}'
+                    if kind not in seen: seen.add(kind); yield name(kind, end), put('\n'.join(rows[:k] + rows[k + 1:])); yield name(kind, end), put('\n'.join(rows[:k + 1] + rows[k:]))
+                    for c in filter(None, turns([a, b], kind)): yield name(kind, end), put('\n'.join(rows[:k] + [json.dumps(c[0]) + '||' + json.dumps(c[1]) + '|' if len(c) > 1 else json.dumps(c[0])] + rows[k + 1:]))
+    old = [(n, zipfile.ZipFile(D + 'part1_0.epro').read(n).decode()) for n in zipfile.ZipFile(D + 'part1_0.epro').namelist()]
+    index, rest = old[0][1], old[1:]
+    for end in ('epro', 'zip'):
+        for other in ('device.json', 'footprint.json', 'symbol.json', 'a/project.json', 'Project.json', 'project.JSON', 'other.json'):
+            for body in (index, '{}', '[]', 'null', '5', '"x"', '', 'x', '{"devices":{}}', '{"pcbs":{}}', '{"pcbs":{"b1":"x"}}', '{"result":{"pcbs":{"b1":"x"}}}'):
+                yield name('index', end), [(other, body)] + rest
+                yield name('index', end), [(other, body)] + old
+                yield name('index', end), old + [(other, body)]
+        for body in ('{}', '[]', 'null', '5', '"x"', '', ' ', 'true', '[{}]', '{"pcbs":[]}', '{"pcbs":{"b1":"x"}}', '{"pcbs":{"b1":"x"},"devices":[]}'): yield name('index', end), [('project.json', body)] + rest
+        for body in ('{"pcbs":{}}', 'null'): yield name('index', end), old + [('project.json', body)]; yield name('index', end), [('project.json', body)] + old
+        for i in range(len(rest)):
+            n, text = rest[i]
+            for more in ([], [(n, '')], [(n, '\n')], [(n, text), (n, text)], [(n.lower(), text)], [(n.split('/')[1], text)], [(n.replace('.', '.x.'), text)], [('a/b/' + n, text)], [(n + '.bak', text)], [(n, 'x\n' + text)], [(n, text.replace('\n', '\r\n'))], [(n, text.replace('\n', '\r'))], [(n, text + '\n\n')], [(n, '\ufeff' + text)]):
+                yield name('files', end), [old[0]] + rest[:i] + more + rest[i + 1:]
+        for body in ('nan', '-nan', 'NAN', 'inf', '-inf', 'Infinity', 'nan(1)', '1e400', '-1e400', '1e-400', '0x10', '0x1p3', ' 1', '1 ', '+1', '.5', '5.', '1e', '1e5', '1,0', '', '٣', '1_0'):
+            for i in range(9):
+                v = json.loads(index); w = ['39.37', '19.685', '0', '90', '0', '0', '5', '-10', '2']; w[i] = body; v['devices']['da']['attributes']['3D Model Transform'] = ','.join(w)
+                yield name('body', end), [('project.json', json.dumps(v))] + rest
+if os.environ.get('SWEEP'):
+    _some, _of = map(int, os.environ.get('PART', '1/1').split('/'))
+    _made = [(n, m) for i, (n, m) in enumerate(sweep()) if i % _of == _some - 1 and re.search(os.environ.get('ONLY', ''), n)]
+    shutil.rmtree(D); os.makedirs(D)
+    for n, m in _made:
+        with zipfile.ZipFile(D + n, 'w', zipfile.ZIP_DEFLATED) as a:
+            for k, b in m:
+                # The same bytes every time, so that kept answers are found again.
+                a.writestr(zipfile.ZipInfo(k), b)
+
+ANSWERS = os.environ.get('ANSWERS')
+def kept(file):
+    """What KiCad makes of a file, from an earlier run if there is one."""
+    if not ANSWERS: return load(KICAD, file, 'kicad')
+    n = os.path.basename(file); at = ANSWERS + '/' + hashlib.sha256(n.encode() + open(file, 'rb').read()).hexdigest()
+    if not os.path.exists(at + '/said.json'):
+        r = load(KICAD, file, 'kicad'); shutil.rmtree(at, ignore_errors=True); shutil.copytree(os.path.dirname(r[4]), at)
+        json.dump(r[:4], open(at + '/said.part', 'w')); os.rename(at + '/said.part', at + '/said.json')
+    return (*json.load(open(at + '/said.json')), at + '/' + n.rsplit('.', 1)[0] + '.kicad_pcb')
+
 def load(cli, file, side):
     n = os.path.basename(file).rsplit('.', 1)[0]; d = f'{ROOT}/{side}/{n}'; os.makedirs(d, exist_ok=True)
     r = subprocess.run([cli, 'pcb', 'import', file, '-o', f'{side}/{n}/{n}.kicad_pcb', '--report-format', 'json', '--report-file', f'{side}/{n}/r.json'], cwd=ROOT, env=dict(os.environ, BLOOD_KICAD_BRIDGE='/nonexistent'), capture_output=True, text=True, timeout=300)
-    said = re.sub(r'(?m)^\d{1,2}:\d\d:\d\d(?: [AP]M)?: ', '', (r.stdout + r.stderr).replace(f"'{side}/", "'"))
-    text = lambda p: open(p).read() if os.path.exists(p) else None
+    said = re.sub(r'(?m)^\d{1,2}:\d\d:\d\d(?:[ \u202f][AP]M)?: ', '', (r.stdout + r.stderr).replace(f"'{side}/", "'").replace(D, ''))
+    text = lambda p: open(p).read().replace(D, '') if os.path.exists(p) else None
     return r.returncode, said, text(d + '/r.json'), text(f'{d}/{n}.kicad_dru'), f'{d}/{n}.kicad_pcb'
 
 def one(file):
     n = os.path.basename(file)
-    ours, theirs = load(CLI, file, 'ours'), load(KICAD, file, 'kicad')
+    ours, theirs = load(CLI, file, 'ours'), kept(file)
     if deferred(ours[0], ours[1]): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:400] if theirs[1].strip() else ""}'
+    # At bytes that are no text KiCad reads on until there is no memory left, and ours says so at once.
+    allocation = ': bad allocation\n' if os.name == 'nt' else ': std::bad_alloc\n'
+    if theirs[0] != 0 and theirs[1].endswith(allocation):
+        expected = theirs[1][:-len(allocation)] + ': The text is not UTF-8\n'
+        return n, 'same' if ours[0] == theirs[0] and ours[1] == expected else f'DIFFERS: KiCad runs out of memory, ours ends with {ours[0]} {ours[1][-300:]!r}'
+    if theirs[0] < 0: return n, 'same' if ours[0] in (0, 1, 2, 3) and ours[1].count('panic') == 0 else f'DIFFERS: KiCad crashes, ours ends with {ours[0]} {ours[1][-300:]!r}'
     if ours[:2] != theirs[:2]: return n, f'DIFFERS: {ours[0]} {ours[1]!r}\n  KiCad: {theirs[0]} {theirs[1]!r}'
     if ours[2:4] != theirs[2:4]: return n, 'DIFFERS: ' + ('the report' if ours[2] != theirs[2] else 'the design rules')
     if ours[0]: return n, 'same'

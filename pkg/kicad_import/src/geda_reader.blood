@@ -28,7 +28,7 @@ fn GedaText.line(mut t: GedaText) -> bool fails { Broken } {
     while i < t.data.len() && t.data[i] != '\n' { i += 1 }
     t.next = if i < t.data.len() { i + 1 } else { i }
     t.end = t.next
-    if t.end - t.at > LONGEST_LINE { fail broken("") }
+    if t.end - t.at > LONGEST_LINE { fail unread("a line in it is too long") }
     // KiCad stops at a zero.
     for k in t.at..t.end { if t.data[k] == 0 { t.end = k; break } }
     true
@@ -84,19 +84,12 @@ fn called(a: str, b: str) -> bool {
 fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 fn all_small(s: str) -> str { let out = std.bytes.Bytes.new(); for i in 0..s.len() { out.push_byte(small(s.byte(i))) }; out.into_str_lossy() }
 
-/// A length in KiCad's units. Words without a number are an error; those only C reads as one are left to KiCad.
+/// A length in KiCad's units. Words without a number are an error.
 fn geda_int(word: str, scale: f64) -> i64 fails { Broken } {
     let by = scale
     if word.ends_with("mm") { by *= 100000.0 / 25.4 } else if word.ends_with("mil") { by *= 100.0 }
-    let bare = if word.starts_with("-") || word.starts_with("+") { word[1..word.len()].clone() } else { word.clone() }
-    let low = all_small(bare)
-    if low.starts_with("inf") || low.starts_with("nan") || low.starts_with("0x") || (!word.is_empty() && word.byte(0) <= 32) { fail broken("") }
-    let (v, n) = number_at(word)
-    if n == 0 { fail broken("Cannot convert '$word' to an integer.") }
-    if v != 0.0 && (std.f64.abs(v) > 1e200 || std.f64.abs(v) < 1e-200) { fail broken("") }
-    let r = v * by
-    // KiCad stops at the ends of its numbers.
-    if r >= 2147483647.0 { 2147483647 } else if r <= -2147483648.0 { -2147483648 } else { nearest(r) }
+    let r = (c_real(word) ?? fail broken("Cannot convert '$word' to an integer.")) * by
+    if r != r { 0 } else { fit_number(r) }
 }
 
 /// A flag of a pad: a bit of a number, or a name.
@@ -136,6 +129,7 @@ test "lengths and flags" {
     assert ((try geda_int("1mm", 254.0)).ok() ?? 0) == 1000000
     assert ((try geda_int("-2.5mil", 254.0)).ok() ?? 0) == -63500
     assert ((try geda_int("9e9", 254.0)).ok() ?? 0) == 2147483647
-    assert (try geda_int("mil", 254.0)).ok().is_none()
+    assert (try geda_int("mil", 254.0)).ok().is_none() && (try geda_int("1e999", 254.0)).ok().is_none() && (try geda_int("1e-310", 254.0)).ok().is_none() && ((try geda_int("0e-400", 1.0)).ok() ?? 1) == 0
+    assert ((try geda_int("0x10mil", 1.0)).ok() ?? 0) == 1600 && ((try geda_int("-inf", 1.0)).ok() ?? 0) == -2147483648 && ((try geda_int("nan", 1.0)).ok() ?? 1) == 0
     assert has_flag("0x0180", 0x100, "square") && !has_flag("0x01", 0x100, "square") && has_flag("square,x", 0x100, "square") && !has_flag("0x1g", 1, "")
 }

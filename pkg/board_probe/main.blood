@@ -9,7 +9,7 @@ priv fn answer(op: str, input: str) -> str needs { std.sys.Fs } {
         if pcbnew.structure.dispatch(op, input)? is .Some(r) { return r.clone() }
         if pcbnew.rigid_flex.dispatch(op, input)? is .Some(r) { return r.clone() }
         if pcbnew.flex_drc.dispatch(op, input)? is .Some(r) { return r.clone() }
-        if pcbnew.replicate.dispatch(op, input)? is .Some(r) { return r.clone() }
+        if pcbnew.replicate.dispatch(op, input, |_: str| .None)? is .Some(r) { return r.clone() }
         "{\"error\":\"unknown op\"}"
     } catch { std.json.Bad { .. } => "{\"error\":\"bad json\"}" }
 }

@@ -12,6 +12,8 @@ import math, os, random, re, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.stdout.reconfigure(errors='backslashreplace')  # names of files need not be UTF-8
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from orcad_design import compound, streams
@@ -26,7 +28,7 @@ unit = lambda mil: round(mil * 10000)
 def text(layer, x, y, words, *, part=0xFFFF, wide=600, high=200, kind=2, code=0, margin=(0, 0), light=False, turn=0.0, mirror=False, name=False,
          face="Arial", just=3, bold=False, italic=False, frame=False):
     """A record of Texts6; `kind` 0 strokes, 1 an outline font, 2 a barcode; `just` 1 to 9 its place, down and then across. Lengths in mil."""
-    face = face.encode("utf-16le")[:64].ljust(64, b"\0")
+    face = face.encode("utf-16le", "surrogatepass")[:64].ljust(64, b"\0")
     b = struct.pack("<B6xH4x", layer, part) + struct.pack("<iiIH", unit(x), unit(y), unit(60), 1) + struct.pack("<dBI", turn, mirror, unit(8))
     b += struct.pack("<BBxBBB", 0, name, kind, bold, italic) + face + struct.pack("<BIIxxxxBIIBI", 0, 0, 0xFFFFFF, 0, unit(wide), unit(high), just, 0)
     b += bytes(8) + struct.pack("<iiIBBBB", unit(margin[0]), unit(margin[1]), 0, code, 0, light, kind) + face + struct.pack("<BI", 0, 0)
@@ -86,6 +88,16 @@ def stacked(stream, chain):
     return struct.pack("<I", len(b)) + b + stream[4 + n:]
 
 
+def shortened(stream, layers, newer):
+    """Board6 whose list of layers ends after the first `layers`, with or without the ones of newer versions."""
+    n = struct.unpack_from("<I", stream)[0]
+    s = stream[4:4 + n].decode("latin1").rstrip("\0").replace(f"|LAYER{layers + 1}NAME=", f"|WAS{layers + 1}NAME=")
+    if not newer:
+        s = s.replace("|LAYERV7_0NAME=", "|WASV7_0NAME=")
+    b = s.encode("latin1") + b"\0"
+    return struct.pack("<I", len(b)) + b + stream[4 + n:]
+
+
 def placed(stream, part, back, turn):
     """Components6 with one part on a side and at an angle."""
     out, at, i = b"", 0, 0
@@ -101,8 +113,10 @@ def placed(stream, part, back, turn):
     return out
 
 
-def board(outline=None, cutouts=(), texts=(), part=None, chain=()):
+def board(outline=None, cutouts=(), texts=(), part=None, chain=(), cut=None):
     s = dict(BASE)
+    if cut:
+        s["Board6", "Data"] = shortened(s["Board6", "Data"], *cut)
     if chain:
         s["Board6", "Data"] = stacked(s["Board6", "Data"], chain)
     if outline:
@@ -153,21 +167,30 @@ def drawn():
     for face in FACES:
         yield f"font {face[:12]}", board(texts=[text(33, 3300, 3200, "Abc", kind=1, just=5, face=face)])
     yield "time", board(texts=[text(33, 3300, 3200, ".Print_Time", kind=0, just=5)])
-    for n in (2, 3, 4, 31, 32, 33, 34, 35, 40, 48):
+    for n in (2, 3, 4, 31, 32, 33, 34, 35, 40, 48, 49, 59, 60, 61, 62, 63, 64):
         yield f"{n} layers", board(chain=in_line(n), texts=[text(74, 3300, 3200, "T", kind=0)])
     for name, chain in {"top alone": [(1, 0)], "back inside": [(1, 32), (32, 2), (2, 0)], "out of 1": [(1, 200)], "out of 2": [(1, 2), (2, 200)],
                         "out of 3": [(1, 2), (2, 3), (3, 500)]}.items():
         yield name, board(chain=chain)
+    for n in (32, 34, 40, 48):
+        for layer in (2, 15, 31, 39):
+            for back in (False, True):
+                for part in (0xFFFF, 2):
+                    if n > 32 or layer < 39: yield f"{n} layers, text on {layer} {back} {part == 2}", board(chain=in_line(n), texts=[text(layer, 3300, 3200, ".Layer_Name", kind=1, just=5, part=part)], part=(2, back, 0.0))
+    for name, (layers, newer) in {"no layers": (0, False), "one layer": (1, False), "two layers": (2, False), "newer layers alone": (0, True)}.items():
+        yield name, board(texts=[text(33, 3300, 3200, "T", kind=0)], cut=(layers, newer))
 
 
 WORDS = [".Foo", "a .Foo_Bar b", ".Revision", ".Title", ".Comment3", ".Comment", ".Variant", ".KiCad_Version", ".Print_Date", ".Layer_Name", ".Designator",
-         ".PCB_File_Name_No_Path", "'.Foo' on '.Layer_Name' '.Revision'x", "${X} ${LAYER} ${REFERENCE}"]
-FACES = ["No Such Font", "Courier New", "Wingdings", "Times New Roman", ".", "x" * 32, "Arial Narrow", "\u5b8b\u4f53", "Arial, Bold", ":bold", "-"]
+         ".PCB_File_Name_No_Path", "'.Foo' on '.Layer_Name' '.Revision'x", "${X} ${LAYER} ${REFERENCE}", ".VersionControl_RevNumber", "${VCSHASH}", "${PROJECTNAME}", "${A ${LAYER}}", "${R1:VALUE}|${R1:${LAYER}}",
+         "@{1+2}", "x${}y", "${NET_NAME(1)}|", "${FILEPATH}", "${open", "\\${LAYER}"]
+FACES = ["No Such Font", "Noto Color Emoji", "Courier New", "Wingdings", "Times New Roman", ".", "x" * 32, "Arial Narrow", "\u5b8b\u4f53", "Arial, Bold", ":bold", "-", "", "KiCad Font", "KiCad Fonts", "Arial\0\udc0a",
+         "Arial\0ab\ud83d\ude00", "Arial\0\ud83dx"]
 
 
 def in_line(n):
-    """A stack of `n` layers: the top, layers between, planes when those run out, the bottom."""
-    way = [1, *[*range(2, 32), *range(39, 55)][:n - 2], 32]
+    """A stack of `n` layers: the top, layers between, planes when those run out, then any other, the bottom."""
+    way = [1, *[*range(2, 32), *range(39, 55), *range(33, 39), *range(55, 83)][:n - 2], 32]
     return list(zip(way, way[1:] + [0]))
 
 

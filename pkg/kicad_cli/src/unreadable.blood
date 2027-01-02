@@ -9,6 +9,8 @@ pub enum Seen {
     NotOne
     /// It holds a picture KiCad cannot read, and KiCad opens it no more for that.
     NoPicture
+    /// It has items on layers that it does not have, which is what KiCad says.
+    Layerless(str)
     /// KiCad opens it, and we cannot.
     Beyond(str)
 }
@@ -38,7 +40,9 @@ pub fn look(path: str, head: str) -> Seen needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) catch { _ => return .Beyond("a file that is not UTF-8") }
     let end = kicad_cli.kicad_text.closed_at(text) ?? return .NotOne
     for i in end..text.len() { if !blank(text.byte(i)) { return .Beyond("a file with more after its end") } }
-    if eeschema.erc.pictures_open(text, "image") { .Fine } else { .NoPicture }
+    if !eeschema.erc.pictures_open(text, "image") { return .NoPicture }
+    let wrong = if head == "kicad_pcb" { kicad_cli.upgrade.layers_complaint(text) } else { "" }
+    if wrong.is_empty() { .Fine } else { .Layerless(wrong) }
 }
 
 /// The one file with `ending` a command is for; empty when that is not plain to see.
@@ -55,13 +59,32 @@ pub fn input_of(args: [str], ending: str) -> str {
     found
 }
 
+/// Every board a command reads.
+priv fn boards_of(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 2..args.len() {
+        if args[i] == "--help" { return [] }
+        if args[i].starts_with("-") || !args[i].lower().ends_with(".kicad_pcb") || args[i - 1] == "-o" || args[i - 1] == "--output" { continue }
+        out.push(args[i].clone())
+    }
+    out
+}
+
 /// Ends a command on a file that KiCad would not open the way KiCad does, and leaves to it one that only we cannot read.
 pub fn verdict(args: [str]) -> Verdict needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() < 3 { return .Go }
+    if args[0] == "pcb" && args[1] != "import" {
+        for path in boards_of(args) {
+            let text = std.sys.Fs.read_text(kicad_cli.paths.portable(path)) catch { _ => continue }
+            let far = pcbnew.board.layer_past_30(text)
+            if !far.is_empty() { return .Leave(pcbnew.board.too_many_layers(far)) }
+        }
+    }
     if args[0] == "pcb" && args[1] == "export" {
         // What else is wrong with a board each of them finds by itself.
         let path = input_of(args, ".kicad_pcb")
-        return if !path.is_empty() && look(kicad_cli.paths.portable(path), "kicad_pcb") == .NoPicture { no_picture(true) } else { .Go }
+        if path.is_empty() { return .Go }
+        return match look(kicad_cli.paths.portable(path), "kicad_pcb") { .NoPicture => no_picture(true), .Layerless(why) => layerless(why), _ => .Go }
     }
     let pcb = args[0] == "pcb" && (args[1] == "drc" || args[1] == "upgrade" || args[1] == "render")
     let sch = args[0] == "sch" && (args[1] == "erc" || args[1] == "upgrade" || args[1] == "export")
@@ -81,8 +104,14 @@ pub fn verdict(args: [str]) -> Verdict needs { std.sys.Fs, std.sys.Stdio } {
             .Stop(3)
         }
         .NoPicture => no_picture(pcb)
+        .Layerless(why) => layerless(why)
         .Beyond(why) => .Leave(why)
     }
+}
+
+priv fn layerless(why: str) -> Verdict needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Failed to load board: $why")
+    .Stop(3)
 }
 
 priv fn no_picture(pcb: bool) -> Verdict needs { std.sys.Stdio } {
@@ -118,6 +147,15 @@ test "a drawing with a picture that cannot be read is not opened" {
     }
 }
 
+test "a board with items on layers it does not have is not opened" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture() } {
+        std.sys.Fs.write("/a.kicad_pcb", std.bytes.of_str("(kicad_pcb (layers (0 \"F.Cu\" signal)) (gr_line (layer \"zz\")))")) catch { _ => assert false }
+        std.sys.Fs.write("/b.kicad_pcb", std.bytes.of_str("(kicad_pcb (layers (0 \"F.Cu\" signal)) (gr_line (layer \"F.Cu\")))")) catch { _ => assert false }
+        for command in ["drc", "upgrade", "render"] { assert verdict(["pcb", command.clone(), "/a.kicad_pcb"]) == .Stop(3) && verdict(["pcb", command.clone(), "/b.kicad_pcb"]) == .Go }
+        assert verdict(["pcb", "export", "gerbers", "/a.kicad_pcb"]) == .Stop(3) && verdict(["pcb", "export", "gerbers", "/b.kicad_pcb"]) == .Go
+    }
+}
+
 test "a number after -h is the height of a render, and no call for help" {
     assert input_of(["pcb", "render", "--width", "96", "-h", "96", "a.kicad_pcb"], ".kicad_pcb") == "a.kicad_pcb"
     assert input_of(["pcb", "render", "a.kicad_pcb", "-h"], ".kicad_pcb") == "" && input_of(["pcb", "render", "-h", "a.kicad_pcb"], ".kicad_pcb") == ""
@@ -125,3 +163,22 @@ test "a number after -h is the height of a render, and no call for help" {
 }
 
 priv fn seen(name: str) -> Seen needs { std.sys.Fs } { look("/$name.kicad_sch", "kicad_sch") }
+
+test "a board with more than 32 copper layers is left to KiCad by every command but an import" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture() } {
+        let deep = "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (64 \"In31.Cu\" signal) (2 \"B.Cu\" signal)))"
+        std.sys.Fs.write("/deep.kicad_pcb", std.bytes.of_str(deep)) catch { _ => assert false }
+        std.sys.Fs.write("/flat.kicad_pcb", std.bytes.of_str(deep.replace("In31", "In30"))) catch { _ => assert false }
+        let left = Verdict.Leave(pcbnew.board.too_many_layers("In31.Cu"))
+        for words in ["drc", "upgrade", "downgrade", "render", "render-view", "structure", "diff /flat.kicad_pcb", "export gerbers", "export pdf -o /a.pdf", "export drill", "export step"] {
+            let args: Vec<str> = ["pcb"]
+            for w in words.split(" ") { args.push(w.clone()) }
+            args.push("/deep.kicad_pcb")
+            assert verdict(args) == left
+            args[args.len() - 1] = "/flat.kicad_pcb"
+            assert verdict(args) == .Go
+        }
+        assert verdict(["pcb", "import", "/deep.kicad_pcb"]) == .Go && verdict(["pcb", "export", "pdf", "-o", "/deep.kicad_pcb", "/flat.kicad_pcb"]) == .Go
+        assert verdict(["pcb", "drc", "--help", "/deep.kicad_pcb"]) == .Go
+    }
+}

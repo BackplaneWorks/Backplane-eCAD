@@ -1,0 +1,181 @@
+namespace kicad_import
+
+// The libraries of P-CAD in text, `.lia`, and any other text of P-CAD that is no board: what `sym upgrade` makes of them.
+
+/// The name KiCad gives the symbol of a definition.
+fn PcSch.shown_name(o: PcSch, k: u64) -> str {
+    let name = o.said(k, "originalName")
+    if name.is_empty() { name = o.quote_of(k) }
+    name.replace(" ", "_")
+}
+
+/// How many parts a component has.
+fn PcSch.parts(o: PcSch, c: u64) -> i64 {
+    let (n, whole) = pc_count(o.said(o.child(c, "compHeader"), "numParts"))
+    let v = n ?? 1
+    if whole && v > 0 { v } else { 1 }
+}
+
+/// The name of the drawing of each part. Of several for one part the last counts.
+fn PcSch.attached(o: PcSch, c: u64) -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = []
+    let parts = o.parts(c)
+    for k in o.t.all[c].kids {
+        if o.t.all[k].name != "attachedSymbol" || o.said(k, "altType") != "Normal" { continue }
+        let (n, _) = pc_count(o.said(k, "partNum"))
+        let part = n ?? 1
+        let name = o.said(k, "symbolName")
+        if part >= 1 && part <= parts && !name.is_empty() { out.retain({ x => x.0 != part }); out.push((part, name)) }
+    }
+    out
+}
+
+/// The footprint a component names. Of several the last counts.
+fn PcSch.pattern(o: PcSch, c: u64) -> str {
+    let out = ""
+    for k in o.t.all[c].kids { if o.t.all[k].name == "attachedPattern" { out = o.said(k, "patternName") } }
+    out
+}
+
+/// A name whose letters come in the order of its numbers, 9 before 10.
+fn pc_order(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < name.len() {
+        let from = i
+        while i < name.len() && name.byte(i) >= '0' && name.byte(i) <= '9' { i += 1 }
+        if i == from { out.push_byte(name.byte(i)); i += 1; continue }
+        for _ in (i - from)..20u64 { out.push_byte('0') }
+        for k in from..i { out.push_byte(name.byte(k)) }
+    }
+    out.into_str_lossy()
+}
+
+/// The symbol called `name` of the component at `c`, or of the symbol there that has no component.
+fn PcSch.library_symbol(o: PcSch, c: u64, name: str) -> PcGate fails { Broken } {
+    let raw = o.t.all[c].name == "symbolDef"
+    let header = o.child(c, "compHeader")
+    let power = !raw && o.said(header, "compType") == "Power"
+    let mapping: Map<str, u64> = Map.new()
+    // The drawing of every part, by its number: of several for one the last.
+    let drawn: Map<i64, u64> = Map.new()
+    let parts: i64 = 1
+    if raw { drawn.insert(1, c) } else {
+        parts = o.parts(c)
+        if parts > 1000 { fail unread("a part has too many gates") }
+        for k in o.t.all[c].kids {
+            if o.t.all[k].name == "compPin" {
+                let (n, whole) = pc_count(o.said(k, "partNum"))
+                let of = n ?? 1
+                if !whole || of <= 0 { of = 1 }
+                let id = "$of:${o.said(k, "symPinNum")}"
+                if !mapping.contains(id) { mapping.insert(id, k) }
+            }
+        }
+        for (part, named) in o.attached(c) { if o.defs.lookup("symbolDef:$named") is .Some(def) { drawn.insert(part, def) } }
+    }
+    let shown = easy_name(name)
+    let (body, names, numbers) = ("", false, false)
+    // KiCad lists the pins of a placed symbol by part, and in each by number.
+    let pins: Vec<(i64, str, str)> = []
+    for part in 1..=parts {
+        let units = ""
+        if drawn.lookup(part) is .Some(def) {
+            for child in o.t.all[def].kids {
+                if o.t.all[child].name != "pin" { units.push(o.graphic(child, true)?); continue }
+                let (text, pin) = o.pin(child, mapping.lookup("$part:${o.said(child, "pinNum")}") ?? 0, power)?
+                units.push(text)
+                pins.push((part, pc_order(pin), pin))
+                let (number, label) = o.pin_shows(child)
+                if number { numbers = true }
+                if label { names = true }
+            }
+        }
+        if !units.is_empty() { body.push("(symbol ${quoted("${shown}_${part}_0")}$units)") }
+        body.push("(symbol ${quoted("${shown}_${part}_1")})")
+    }
+    pins.sort()
+    let listed = ""
+    for p in pins { listed.push("(pin ${quoted(p.2)})") }
+    let about = if raw { "" } else { o.about(c) }
+    let first = drawn.lookup(1) ?? 0
+    let out = "(symbol ${quoted(shown)}"
+    if power { out.push("(power global)") }
+    if !numbers { out.push("(pin_numbers (hide yes))") }
+    if !names { out.push("(pin_names (hide yes))") }
+    out.push("(exclude_from_sim no)(in_bom yes)(on_board yes)")
+    out.push(o.property(first, 0, "RefDes", "Reference", if power { "#PWR" } else if raw { "" } else { o.said(header, "refDesPrefix") }, power)?)
+    out.push(o.property(first, 0, "Type", "Value", "", false)?)
+    out.push(o.property(first, 0, "", "Footprint", if raw { "" } else { o.pattern(c) }, true)?)
+    out.push(o.property(first, 0, "", "Datasheet", "", true)?)
+    out.push(o.property(first, 0, "", "Description", about, true)?)
+    PcGate { look: pc_tree("$out$body)")?, first, pins: listed }
+}
+
+/// Whether KiCad takes the file for a library of P-CAD's symbols.
+pub fn is_pcad_library(d: [u8]) -> bool { is_accel(d) && !is_pcad(d) }
+
+/// The file with its definitions by name, and those that get a symbol, in KiCad's order.
+fn read_pcad_parts(path: str, data: [u8]) -> (PcSch, Vec<u64>) fails { Broken } {
+    let t = read_pcad_tree(data, path)?
+    let o = PcSch { t, unit: "", defs: Map.new(), fields: Map.new(), names: Map.new() }
+    if o.t.find(0, "asciiHeader") is .Some(k) { o.unit = trimmed(o.said(k, "fileUnits")) }
+    let comps: Vec<u64> = []
+    let drawings: Vec<u64> = []
+    for top in o.t.all[0].kids {
+        let part = o.t.all[top].name.clone()
+        if part != "library" && part != "netlist" { continue }
+        for k in o.t.all[top].kids {
+            let tag = o.t.all[k].name.clone()
+            let name = o.quote_of(k)
+            if part == "netlist" { if tag == "compInst" { o.defs.insert("compInst:$name", k) }; continue }
+            match tag {
+                "compDef" => comps.push(k), "symbolDef" => drawings.push(k),
+                "textStyleDef" => { o.defs.insert("textStyleDef:$name", k) },
+                "compAlias" => {
+                    // The alias is the first word, the rest what it stands for.
+                    let n: u64 = 0
+                    while n < name.len() && name.byte(n) != ' ' { n += 1 }
+                    if n > 0 && !trimmed(name[n..name.len()]).is_empty() { o.defs.insert("compAlias:${name[0..n]}", k) }
+                },
+                _ => {},
+            }
+        }
+    }
+    // An old name counts where no other has it.
+    for (kind, list) in [("symbolDef", drawings.clone()), ("compDef", comps.clone())] {
+        for k in list { o.defs.insert("$kind:${o.quote_of(k)}", k) }
+        for k in list { let old = o.said(k, "originalName"); if !old.is_empty() && !o.defs.contains("$kind:$old") { o.defs.insert("$kind:$old", k) } }
+    }
+    let order: Vec<u64> = []
+    let (used, attached): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for c in comps {
+        for (_, name) in o.attached(c) { attached.insert(name.clone()) }
+        let id = "firstComp:${o.quote_of(c)}"
+        if o.defs.contains(id) { continue }
+        o.defs.insert(id, c)
+        o.names.insert(c, epro3_unique_name(mut used, o.shown_name(c), ""))
+        order.push(c)
+    }
+    for k in drawings {
+        let id = "firstSymbol:${o.quote_of(k)}"
+        if attached.contains(o.quote_of(k)) || attached.contains(o.said(k, "originalName")) || o.defs.contains(id) { continue }
+        o.defs.insert(id, k)
+        o.names.insert(k, epro3_unique_name(mut used, o.shown_name(k), ""))
+        order.push(k)
+    }
+    (move o, move order)
+}
+
+/// The symbols of a library, by name. What `unread` fails with is left to KiCad where there is one.
+pub fn read_pcad_symbols(path: str, data: [u8]) -> Vec<(str, str)> fails { Broken } {
+    let (o, order) = read_pcad_parts(path, data)?
+    let out: Vec<(str, str)> = []
+    for k in order {
+        let name = o.names.lookup(k) ?? ""
+        let gate = o.library_symbol(k, name)?
+        out.push((name.clone(), gate.look.pretty()))
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}

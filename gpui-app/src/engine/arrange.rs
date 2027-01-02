@@ -256,7 +256,7 @@ impl Doc {
         let label = if copies.is_empty() { "Move exactly" } else { "Create array" };
         let a = api();
         let mut tx = 0;
-        status("begin", unsafe { a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) })?;
+        status("begin", waited(|| unsafe { a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) }))?;
         let staged = (|| {
             batch.put.iter().try_for_each(|n| self.stage_node(tx, n))?;
             for &((hi, lo), at, place, turned) in &places {
@@ -272,7 +272,7 @@ impl Doc {
             }
             held.iter().try_for_each(|n| self.stage_node(tx, n))?;
             self.stage_drops(tx)?;
-            status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })
+            status("commit", waited(|| unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) }))
         })();
         if let Err(e) = staged {
             // A refused commit leaves the transaction open; one that failed may already have closed it.

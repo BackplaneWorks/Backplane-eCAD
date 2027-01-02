@@ -481,7 +481,7 @@ fn OraState.lib_for_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOc
     if number == 0 {
         let at = entry.units.len()
         while at > 0 && eeschema.erc.natural_cmp(entry.units[at - 1].letter, letter) is .Greater { at -= 1 }
-        entry.units.insert(at, move unit) catch { _ => fail broken("") }
+        entry.units.insert(at, move unit) catch { _ => fail unread("a part has a unit twice") }
         number = at + 1
         let stale: Vec<str> = []
         for k in st.pkg_to_lib.keys() { if st.pkg_to_lib.lookup(k) is .Some(v) { if v.0 == name { stale.push(k.clone()) } } }
@@ -853,7 +853,7 @@ fn OraShelf.symbol(mut k: OraShelf, d: SchDesign, t: kicad_sexpr.Tree, s: u64, i
     k.place(kind, e, i)
 }
 
-fn ora_tree(s: str) -> kicad_sexpr.Tree fails { Broken } { kicad_sexpr.tree(s) catch { _ => fail broken("") } }
+fn ora_tree(s: str) -> kicad_sexpr.Tree fails { Broken } { kicad_sexpr.tree(s) catch { _ => fail unread("text in it cannot be written to a KiCad file") } }
 
 /// KiCad finds each pin of the file again by its number and place; tells which it cannot.
 fn OraState.unmapped_pins(st: OraState, inst: OraPlacedInst, unit: OraUnitInfo) -> Vec<u64> {

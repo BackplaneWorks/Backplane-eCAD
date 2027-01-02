@@ -842,7 +842,7 @@ pub fn font_dirs() -> Vec<str> needs { std.sys.Env } {
 }
 
 /// Where fontconfig looks for this person, and their language.
-pub fn places_here() -> kicad_plot.FontPlaces needs { std.sys.Env } {
+pub fn places_here() -> kicad_plot.FontPlaces needs { std.sys.Env, std.sys.Fs } {
     let home = home_dir()
     let xdg_data = clean_env_path(std.sys.Env.var("XDG_DATA_HOME") ?? "")
     let data = if !xdg_data.is_empty() { xdg_data } else if !home.is_empty() { "$home/.local/share" } else { "" }
@@ -855,7 +855,7 @@ pub fn places_here() -> kicad_plot.FontPlaces needs { std.sys.Env } {
     let folder = std.sys.Env.var("FONTCONFIG_PATH") ?? ""
     kicad_plot.FontPlaces {
         home, data, config, rules, folder, dirs: font_dirs()
-        data_dirs: std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share", tongue: kicad_plot.tongue_of(tongue), kicad: kicad_shares()
+        data_dirs: std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share", tongue: kicad_plot.tongue_of(tongue), locale: kicad_cli.letter_language.letter_locale(), kicad: kicad_shares()
     }
 }
 
@@ -936,7 +936,7 @@ priv fn world_today() -> kicad_plot.World needs { std.sys.Clock } {
     w
 }
 
-pub fn configure_fonts(mut board: kicad_plot.BoardOptions) needs { std.sys.Env } {
+pub fn configure_fonts(mut board: kicad_plot.BoardOptions) needs { std.sys.Env, std.sys.Fs } {
     board.fonts = font_dirs()
     board.places = places_here()
 }

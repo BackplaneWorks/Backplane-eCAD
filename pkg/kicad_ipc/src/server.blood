@@ -35,6 +35,8 @@ priv struct Open {
     markers: Vec<InjectedMarker> = []
     markers_dirty: bool = false
     may_have_drops: bool = false
+    /// What was lost when the file was put in older words on opening, to be told with the first save.
+    left_out: str = ""
     /// True for a server-owned child sheet lazily opened on behalf of host-attached root(s).
     lazy_owned: bool = false
     /// Host-attached root document IDs currently owning this lazy child sheet.
@@ -115,10 +117,12 @@ pub struct Server {
     pub cpu_cores: i64 = 1
     /// Set by Shutdown.
     pub stop: bool
+    /// It was asked to stop and refused, for edits not saved: it leaves by itself once they are.
+    pub leaving: bool
 }
 
 pub fn server(human: str) -> Server needs { std.sys.Random } {
-    Server { schema: [], token: fresh_id(), human: human.clone(), docs: [], journal: [], total: 0, activity: [], jobs: 0, stop: false }
+    Server { schema: [], token: fresh_id(), human: human.clone(), docs: [], journal: [], total: 0, activity: [], jobs: 0, stop: false, leaving: false }
 }
 
 priv fn fresh_id() -> str needs { std.sys.Random } {
@@ -210,7 +214,8 @@ priv fn envelope(s: Server, r: Reply) -> std.bytes.Bytes {
     put_message(mut o, 1, head)
     let status = std.bytes.Bytes.new()
     put_uint(mut status, 1, r.code)
-    put_text(mut status, 2, r.words)
+    // A save that leaves something out says so beside AS_OK, as KiCad does when there was nothing to save.
+    put_text(mut status, 2, if r.code == OK && r.words.is_empty() { r.warning } else { r.words })
     put_message(mut o, 2, status)
     if !r.kind.is_empty() { put_any(mut o, 3, r.kind, r.body.view_of()) }
     o
@@ -263,8 +268,22 @@ priv fn document_nets(kind: u64, body: str, nodes: [kicad_sexpr.Node]) -> (Vec<s
             if !quoted_name { name = numbered.lookup(name) ?? "" }
             if seen.insert(name.clone()) { nets.push(name) }
         }
+        // A board of KiCad 9 or older numbers its nets, also when it has none yet to show it.
+        if numbered.is_empty() && nets.len() == 1 && kicad_sexpr.child(body, nodes, 0, "version") is .Some(at) {
+            let version = std.num.parse_u64(atom(body, nodes, at + 2)) ?? 0
+            if version > 0 && version < 20251028 { numbered.insert("0", "") }
+        }
     }
     (move nets, move seen, move numbered)
+}
+
+test "a board from before KiCad 10 numbers its nets, also when it lists none" {
+    for (words, count) in [("(version 20241229)", 1u64), ("(version 20241229) (net 0 \"\")", 1), ("(version 20241229) (net 0 \"\") (net 1 \"A\")", 2),
+                           ("(version 20251028)", 0), ("", 0), ("(version 20241229) (via (net \"A\"))", 0)] {
+        let body = "(kicad_pcb $words)"
+        let nodes = kicad_sexpr.parse(body)?
+        assert document_nets(DOC_PCB, body, nodes.view_of()).2.len() == count
+    }
 }
 
 /// Copy a document's new changes to the journal, and note new items and nets.
@@ -500,6 +519,146 @@ priv fn with_ids(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
     (try o.to_str()).ok()
 }
 
+/// A board or a sheet as it is written to a file: without the ids of tables where its format has none. Boards have them since
+/// 20250907 and sheets since 20250425, and KiCad 9 opens no file with an older format and such an id. In memory every table keeps
+/// its own, as it goes by that. The editor leaves out the same, byte for byte. None when there is nothing to leave out.
+pub fn without_table_ids(text: str) -> Option<str> {
+    if !text.contains("(table") { return .None }
+    let nodes = kicad_sexpr.parse(text) catch { _ => return .None }
+    if nodes.len() < 2 { return .None }
+    let root = head(text, nodes, 0)
+    let since: i64 = if root == "kicad_pcb" { 20250907 } else if root == "kicad_sch" { 20250425 } else { 0 }
+    let version: i64 = 0
+    if kicad_sexpr.child(text, nodes, 0, "version") is .Some(v) { version = std.num.parse_i64(atom(text, nodes, v + 2)) ?? 0 }
+    if version < 1 || version >= since { return .None }
+    let tables: Vec<u64> = []
+    let i: u64 = 2
+    while i < nodes.len() {
+        let after = nodes[i].after
+        let h = head(text, nodes, i)
+        if h == "table" { tables.push(i) }
+        if h == "footprint" || h == "module" {
+            let j = i + 2
+            while j < after {
+                if head(text, nodes, j) == "table" { tables.push(j) }
+                j = nodes[j].after
+            }
+        }
+        i = after
+    }
+    let bytes = std.bytes.of_str(text)
+    let o = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for t in tables {
+        let j = t + 2
+        while j < nodes[t].after {
+            let w = head(text, nodes, j)
+            if w == "uuid" || w == "tstamp" {
+                let to = nodes[j].start
+                while to > done && (bytes[to - 1] == 32 || bytes[to - 1] == 9 || bytes[to - 1] == 10 || bytes[to - 1] == 13) { to -= 1 }
+                o.push_str(text[done..to])
+                done = nodes[j].end
+            }
+            j = nodes[j].after
+        }
+    }
+    if done == 0 { return .None }
+    o.push_str(text[done..text.len()])
+    (try o.to_str()).ok()
+}
+
+/// The board with the place of every footprint in front of its parts. KiCad moves and turns the pads, dimensions, barcodes and
+/// pictures that it has read before the place along with it, and our versions 18.3 to 18.7 wrote the place of footprints from a
+/// library last. None when all of them are right.
+priv fn with_places_first(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
+    let o = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let version: i64 = 0
+    let i: u64 = 2
+    while i < nodes.len() {
+        let at = i
+        i = nodes[at].after
+        if !nodes[at].list { continue }
+        let kind = head(text, nodes, at)
+        if kind == "version" && at + 2 < nodes[at].after { version = std.num.parse_i64(atom(text, nodes, at + 2)) ?? 0 }
+        if kind != "footprint" { continue }
+        let first: u64 = 0
+        let moved: Vec<u64> = []
+        let pad = false
+        let j = at + 2
+        while j < nodes[at].after {
+            let k = j
+            j = nodes[k].after
+            if !nodes[k].list { continue }
+            let h = head(text, nodes, k)
+            if h == "at" || h == "transform" {
+                if !pad && moved.is_empty() { break }
+                let side = if kicad_sexpr.child(text, nodes, at, "layer") is .Some(l) { text[nodes[l].start..nodes[l].end].clone() } else { "" }
+                let s = pcbnew.footprint_library.spot_of(kicad_sexpr.tree("(footprint $side ${text[nodes[k].start..nodes[k].end]})") catch { _ => return .None })
+                // None of those versions scaled one, and its drawings could not follow.
+                if s.scaled && !moved.is_empty() { break }
+                o.push_str(text[done..nodes[first].start])
+                o.push_str(text[nodes[k].start..nodes[k].end])
+                o.push_str("\n\t\t")
+                done = nodes[first].start
+                for m in moved {
+                    let .Some(new) = pcbnew.footprint_library.behind_place(kicad_sexpr.build(text, nodes, m), s, version, |packed: str| picture_over(packed)) else { continue }
+                    o.push_str(text[done..nodes[m].start])
+                    o.push_str(new.pretty().trim())
+                    done = nodes[m].end
+                }
+                o.push_str(text[done..nodes[k].start])
+                done = nodes[k].end
+                break
+            }
+            if first == 0 && !(h is "version" | "generator" | "generator_version" | "layer" | "uuid" | "tstamp" | "tedit" | "locked" | "placed") { first = k }
+            if h == "pad" { pad = true } else if pcbnew.footprint_library.follows_place(h) { moved.push(k) }
+        }
+    }
+    if done == 0 { return .None }
+    o.push_str(text[done..text.len()])
+    (try o.to_str()).ok()
+}
+
+/// A board of an older format without the lists of units that our versions up to 18.7 wrote into it on importing a netlist: the
+/// KiCad it belongs to cannot open it with them. None when there are none.
+priv fn without_late_units(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
+    let o = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let i: u64 = 2
+    while i < nodes.len() {
+        let at = i
+        i = nodes[at].after
+        if !nodes[at].list { continue }
+        let kind = head(text, nodes, at)
+        if kind == "version" && at + 2 < nodes[at].after && (std.num.parse_i64(atom(text, nodes, at + 2)) ?? 0) >= UNITS_SINCE { return .None }
+        if kind != "footprint" { continue }
+        let .Some(k) = kicad_sexpr.child(text, nodes, at, "units") else { continue }
+        o.push_str(text[done..nodes[k].start].trim_end())
+        done = nodes[k].end
+    }
+    if done == 0 { return .None }
+    o.push_str(text[done..text.len()])
+    (try o.to_str()).ok()
+}
+
+/// `board.put_right` for an editor, which opens boards by itself: a board of its footprints alone, as `open_text` puts those
+/// right that our versions up to 18.7 wrote. JSON in and out, `{"board": text}`. The text is empty when all of them are right.
+pub fn put_right(input: str) -> str {
+    let given = std.json.decode<PutRight>(input) catch { _ => return "{\"error\":\"the request cannot be read\"}" }
+    let text = given.board.clone()
+    let changed = false
+    for late in [false, true] {
+        let nodes = kicad_sexpr.parse(text) catch { _ => return "{\"error\":\"the board cannot be read\"}" }
+        let made = if late { without_late_units(text, nodes) } else { with_places_first(text, nodes) }
+        if made is .Some(whole) { text = move whole; changed = true }
+    }
+    std.json.encode(PutRight { board: if changed { text } else { "" } })
+}
+
+@derive(std.Json)
+priv struct PutRight { board: str }
+
 priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Open needs { std.sys.Random } fails { Failed } {
     let may_have_drops = kind == DOC_PCB && has_drop_hint(body)
     let (dir, file) = cut(path)
@@ -510,12 +669,42 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
         body = move whole
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
     }
+    // What versions up to 18.7 wrote wrongly is put right, and a save is not passed over then. Without the ids of tables it is
+    // written in any case.
+    let put_right = without_table_ids(body).is_some()
+    if kind == DOC_PCB && with_places_first(body, nodes) is .Some(whole) {
+        body = move whole
+        put_right = true
+        nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
+    }
+    if kind == DOC_PCB && without_late_units(body, nodes) is .Some(whole) {
+        body = move whole
+        put_right = true
+        nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
+    }
+    let left_out = ""
+    if kind == DOC_PCB && older_words(body) is .Some(whole) {
+        put_right = true
+        left_out = lost_in_older_words(body)
+        body = move whole
+        nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
+    }
+    if kind == DOC_SCH && older_sheet(body) is .Some(whole) {
+        put_right = true
+        left_out = lost_in_older_sheet(body)
+        body = move whole
+        nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
+    }
     if kind == DOC_PCB && with_ids(body, nodes) is .Some(whole) {
         body = move whole
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
     }
     let root = if kind == DOC_PCB { "kicad_pcb" } else { "kicad_sch" }
     if head(body, nodes, 0) != root { fail Failed { why: "could not read $path: not a $root file" } }
+    if kind == DOC_PCB {
+        let far = pcbnew.board.layer_past_30(body)
+        if !far.is_empty() { fail Failed { why: "could not open $path: unsupported ${pcbnew.board.too_many_layers(far)}" } }
+    }
     let original: Option<kicad_doc.Source> = .None
     // The board's own names of its layers.
     let called: Vec<str> = []
@@ -598,7 +787,7 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
     Open {
         may_have_drops, kind, path: path.clone(), project: stem(file), file, dir, id: fresh_id(), version, src: move src, saved: 0, synced: 0,
         stamp: mark, order: move order, known: move known, nets: move nets, net_seen: move seen, numbered: move numbered,
-        rules_base: Map.new(), meta: move meta, sheet, layers: move layers, frame: move measure, scene: [], scene_seq: 0, txs: [], grants: [], people: [], lost: [],
+        markers_dirty: put_right, left_out: move left_out, rules_base: Map.new(), meta: move meta, sheet, layers: move layers, frame: move measure, scene: [], scene_seq: 0, txs: [], grants: [], people: [], lost: [],
     }
 }
 
@@ -623,18 +812,33 @@ priv fn save_text(mut d: Open) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks
     ensure_settled_nets(mut d)
     let out = kicad_doc.render(d.src) catch { kicad_sexpr.Bad { at } => fail Failed { why: "an edit left the document malformed at byte $at; nothing was saved" } }
     out = with_settled_nets(d, move out)
-    if !d.numbered.is_empty() && (sexpr(d, kicad_doc.section_id("eco_nets")) ?? "").starts_with("(eco_nets named_save") {
-        let upgraded = kicad_cli.upgrade.upgrade_board(out) catch {
-            kicad_cli.upgrade.NoUpgrade { what } => return (move out, "Keeping numbered nets for ${d.file}: cannot convert $what")
+    if without_table_ids(out) is .Some(filed) { out = move filed }
+    let warning = d.left_out.clone()
+    if d.kind == DOC_SCH {
+        let why = older_sheet_error(out)
+        if !why.is_empty() { fail Failed { why: move why } }
+        if older_sheet(out) is .Some(filed) {
+            let lost = lost_in_older_sheet(out)
+            if !lost.is_empty() { if !warning.is_empty() { warning.push(" ") }; warning.push(lost) }
+            out = move filed
         }
-        return (move upgraded, "")
+    } else {
+        if older_words(out) is .Some(filed) {
+            let lost = lost_in_older_words(out)
+            if !lost.is_empty() { if !warning.is_empty() { warning.push(" ") }; warning.push(lost) }
+            out = move filed
+        }
     }
-    (move out, "")
+    (move out, warning)
 }
 
 /// Write the document over `path`, whole or not at all.
 priv fn save_to(mut d: Open, path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
     let (out, warning) = save_text(mut d)?
+    if d.kind == DOC_PCB {
+        let why = older_board_error(out)
+        if !why.is_empty() { fail Failed { why: "$why; nothing was saved" } }
+    }
     kicad_cli.paths.save_bytes(path, std.bytes.of_str(out)) catch { _ => fail Failed { why: "could not write $path" } }
     warning
 }

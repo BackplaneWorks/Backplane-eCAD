@@ -1,0 +1,455 @@
+namespace kicad_ipc;
+
+// Design variants and groups of a netlist, passed on to the board as KiCad's BOARD_NETLIST_UPDATER does, with the same words.
+
+// The format of KiCad 10 and newer, in which variants are written as they are now.
+priv const VARIANTS_SINCE: i64 = 20260206
+priv const GROUP_LIB_SINCE: i64 = 20250513
+priv const GROUP_UUID_SINCE: i64 = 20231231
+
+/// What a symbol says for one variant; a mark that is not there is as in the design.
+priv struct AskedVariant { name: str, marks: Map<str, bool>, fields: Vec<(str, str)> }
+
+/// What a footprint has for one variant, with every mark.
+priv struct OwnVariant { name: str, marks: Map<str, bool>, fields: Vec<(str, str)> }
+
+priv const VARIANT_MARKS: [(str, str); 4] = [("dnp", "Do not place"), ("exclude_from_bom", "exclude from BOM"), ("exclude_from_sim", "exclude from simulation"), ("exclude_from_pos_files", "exclude from position files")]
+
+priv fn field_says(f: kicad_sexpr.Tree) -> str {
+    if f.find("value") is .Some(v) { return v.arg(0) }
+    let value = ""
+    for x in f.items() { if x is .Atom(_) && x.raw() != "field" { value = x.text() } }
+    value
+}
+
+priv fn put_pair(mut all: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..all.len() { if all[i].0 == name { all[i] = (name.clone(), value.clone()); return } }
+    all.push((name.clone(), value.clone()))
+}
+
+priv fn named_of(all: [(str, str)], name: str) -> Option<str> {
+    for x in all { if x.0 == name { return .Some(x.1.clone()) } }
+    .None
+}
+
+/// The variants of a `comp`, in the order of their names.
+priv fn asked_variants(comp: kicad_sexpr.Tree) -> Vec<AskedVariant> {
+    let out: Vec<AskedVariant> = []
+    let .Some(all) = comp.find("variants") else { return out }
+    for v in all.items() {
+        if v.head() != "variant" || v.value("name", 0).is_empty() { continue }
+        let one = AskedVariant { name: v.value("name", 0), marks: Map.new(), fields: [] }
+        for p in v.items() {
+            if p.head() == "property" {
+                let on = match p.find("value") { .Some(x) => !(x.arg(0).lower() is "0" | "false" | ""), .None => true }
+                one.marks.insert(p.value("name", 0).lower(), on)
+            }
+            if p.head() == "fields" { for f in p.items() { if f.head() == "field" && !f.value("name", 0).is_empty() { put_pair(mut one.fields, f.value("name", 0), field_says(f)) } } }
+        }
+        let known = false
+        for i in 0..out.len() {
+            if out[i].name.lower() == one.name.lower() {
+                one.name = out[i].name.clone()
+                out[i] = AskedVariant { name: one.name.clone(), marks: one.marks.clone(), fields: one.fields.clone() }
+                known = true
+                break
+            }
+        }
+        if !known { out.push(move one) }
+    }
+    out.sort_by { a, b => a.name.lower().cmp(b.name.lower()) }
+    out
+}
+
+/// The other footprints that variants of the part ask for, beside `base`.
+priv fn asked_footprints(asked: [AskedVariant], base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in asked {
+        let lib = named_of(a.fields, "Footprint") ?? ""
+        if lib.is_empty() || same_lib(lib, base) || same_lib(base, lib) || out.contains(lib) { continue }
+        out.push(lib)
+    }
+    out
+}
+
+/// The symbol as it is for a footprint that only variants ask for: with the value, fields and marks of the first of them.
+priv fn as_variant(comp: kicad_sexpr.Tree, asked: [AskedVariant], lib: str, base: str) -> kicad_sexpr.Tree {
+    if same_lib(lib, base) { return comp.clone() }
+    let at: Option<u64> = .None
+    for i in 0..asked.len() { if at is .None && (named_of(asked[i].fields, "Footprint") ?? "") == lib { at = .Some(i) } }
+    let .Some(i) = at else { return comp.clone() }
+    let fields = part_fields(comp)
+    let value = comp.value("value", 0)
+    for f in asked[i].fields { if f.0 == "Value" { value = f.1.clone() } else { put_pair(mut fields, f.0, f.1) } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in comp.items() {
+        if x.head() is "value" | "fields" || x.head() == "property" && asked[i].marks.contains(x.value("name", 0)) { continue }
+        out.push(x.clone())
+    }
+    out.push(kicad_sexpr.strings("value", [value]))
+    let all: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("fields")]
+    for f in fields { all.push(.List([kicad_sexpr.atom("field"), kicad_sexpr.strings("name", [f.0.clone()]), kicad_sexpr.quoted(f.1)])) }
+    out.push(.List(move all))
+    for m in VARIANT_MARKS {
+        if asked[i].marks.lookup(m.0) ?? false { out.push(.List([kicad_sexpr.atom("property"), kicad_sexpr.strings("name", [m.0.clone()])])) }
+    }
+    .List(move out)
+}
+
+/// Whether the footprint name `board` is the one that the schematic calls `named`, which may be without a library.
+priv fn same_lib(board: str, named: str) -> bool {
+    if named.contains(":") { return board == named }
+    let parts = board.split(":")
+    !named.is_empty() && parts[parts.len() - 1] == named
+}
+
+priv fn own_variants(fp: kicad_sexpr.Tree) -> Vec<OwnVariant> {
+    let out: Vec<OwnVariant> = []
+    for v in fp.items() {
+        if v.head() != "variant" || v.value("name", 0).is_empty() { continue }
+        let one = OwnVariant { name: v.value("name", 0), marks: Map.new(), fields: [] }
+        for m in VARIANT_MARKS {
+            let on = part_is_marked(fp, m.0)
+            if v.find(m.0) is .Some(x) { on = x.arg(0) != "no" && x.arg(0) != "false" }
+            one.marks.insert(m.0.clone(), on)
+        }
+        for f in v.items() { if f.head() == "field" { put_pair(mut one.fields, f.value("name", 0), f.value("value", 0)) } }
+        out.push(move one)
+    }
+    out
+}
+
+/// The footprint with these variants in place of its own: what is as in the footprint itself is not written.
+priv fn with_variants(fp: kicad_sexpr.Tree, own: [OwnVariant], version: i64) -> kicad_sexpr.Tree {
+    let all: Vec<u64> = []
+    for i in 0..own.len() { all.push(i) }
+    all.sort_by { a, b => own[a].name.lower().cmp(own[b].name.lower()) }
+    let made: Vec<kicad_sexpr.Tree> = []
+    for i in all {
+        let t: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("variant"), kicad_sexpr.strings("name", [own[i].name.clone()])]
+        for m in VARIANT_MARKS {
+            let on = own[i].marks.lookup(m.0) ?? false
+            if on == part_is_marked(fp, m.0) || (m.0 == "exclude_from_sim" && version < SIM_SINCE) { continue }
+            t.push(kicad_sexpr.atoms(m.0, [if on { "yes" } else { "no" }]))
+        }
+        for f in own[i].fields {
+            if part_field_text(fp, f.0) != f.1 { t.push(.List([kicad_sexpr.atom("field"), kicad_sexpr.strings("name", [f.0.clone()]), kicad_sexpr.strings("value", [f.1.clone()])])) }
+        }
+        made.push(.List(move t))
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let done = false
+    for x in fp.items() {
+        if x.head() == "variant" { continue }
+        if !done && x.head() is "embedded_fonts" | "embedded_files" | "model" {
+            for m in made { out.push(m.clone()) }
+            done = true
+        }
+        out.push(x.clone())
+    }
+    if !done { for m in made { out.push(m.clone()) } }
+    .List(move out)
+}
+
+/// A footprint of a part: how it is now, and the variants that it had before this import.
+priv struct PartPlace { fp: kicad_sexpr.Tree, had: Vec<OwnVariant>, stand_in: bool }
+
+/// Variants on all the footprints of one part. A footprint that stands for the one of the design under another name counts as that one;
+/// KiCad marks it as not to be placed, which is meant for the footprints of other variants.
+priv fn variants_applied(asked: [AskedVariant], start: [PartPlace], base: str, r: PartRules) -> (Vec<kicad_sexpr.Tree>, Vec<str>) {
+    let lines: Vec<str> = []
+    let out: Vec<kicad_sexpr.Tree> = []
+    let several = start.len() > 1
+    let (change, add, remove) = if r.dry { ("Change", "Add", "Remove") } else { ("Changed", "Added", "Removed") }
+    for s in start {
+        let fp = s.fp.clone()
+        if base.is_empty() { out.push(move fp); continue }
+        let who = part_field_text(fp, "Reference")
+        let lib = if s.stand_in { base.clone() } else { fp.arg(0) }
+        let tail = if several { " (footprint ${fp.arg(0)})" } else { "" }
+        let plain = part_is_marked(fp, "dnp")
+        let now = plain
+        if !same_lib(lib, base) && !now {
+            lines.push("$add $who 'Do not place' fabrication attribute.")
+            if !r.dry { fp = part_mark(fp, "dnp", true) }
+            now = true
+        }
+        let own: Vec<OwnVariant> = []
+        for h in s.had { own.push(OwnVariant { name: h.name.clone(), marks: h.marks.clone(), fields: h.fields.clone() }) }
+        let spare: Set<str> = Set.new()
+        for h in s.had { let _ = spare.insert(h.name.lower()) }
+        for a in asked {
+            let at: Option<u64> = .None
+            for i in 0..own.len() { if own[i].name.lower() == a.name.lower() { at = .Some(i) } }
+            let wants = named_of(a.fields, "Footprint") ?? ""
+            let here = same_lib(lib, if wants.is_empty() { base.clone() } else { wants })
+            if !here && !several { continue }
+            let _ = spare.remove(a.name.lower())
+            let fresh = OwnVariant { name: a.name.clone(), marks: Map.new(), fields: [] }
+            for m in VARIANT_MARKS { fresh.marks.insert(m.0.clone(), if m.0 == "dnp" { now } else { part_is_marked(fp, m.0) }) }
+            let prior = if at is .Some(i) { OwnVariant { name: own[i].name.clone(), marks: own[i].marks.clone(), fields: own[i].fields.clone() } }
+                else { OwnVariant { name: fresh.name.clone(), marks: fresh.marks.clone(), fields: [] } }
+            let next = OwnVariant { name: prior.name.clone(), marks: prior.marks.clone(), fields: prior.fields.clone() }
+            let touched = false
+            for m in VARIANT_MARKS {
+                let want = a.marks.lookup(m.0) ?? (if m.0 == "dnp" { plain } else { part_is_marked(fp, m.0) })
+                if m.0 == "dnp" && !here { want = true }
+                if want == (prior.marks.lookup(m.0) ?? false) { continue }
+                if m.0 == "exclude_from_sim" && r.version < SIM_SINCE { lines.push(part_too_new(who, "'exclude from simulation' attribute of variant ${a.name}", r)); continue }
+                lines.push("${if want { add } else { remove }} $who '${m.1}' attribute ${if want { "to" } else { "from" }} variant ${a.name}$tail.")
+                next.marks.insert(m.0.clone(), want)
+                touched = true
+            }
+            if r.fields {
+                for f in a.fields {
+                    if f.0.lower() == "footprint" { continue }
+                    let has = named_of(prior.fields, f.0) ?? part_field_text(fp, f.0)
+                    if has == f.1 { continue }
+                    lines.push("$change $who field '${f.0}' to '${f.1}' on variant ${a.name}$tail.")
+                    put_pair(mut next.fields, f.0, f.1)
+                    touched = true
+                }
+                // What the symbol does not say any more; KiCad goes through the fields of the footprint by name.
+                let names: Vec<str> = []
+                for f in prior.fields {
+                    if f.0.lower() != "footprint" && named_of(a.fields, f.0).is_none() && has_field(fp, f.0) { names.push(f.0.clone()) }
+                }
+                names.sort()
+                for n in names {
+                    lines.push("$remove $who field '$n' override on variant ${a.name}$tail.")
+                    let left: Vec<(str, str)> = []
+                    for f in next.fields { if f.0 != n { left.push(f.clone()) } }
+                    next.fields = move left
+                    touched = true
+                }
+            }
+            if !touched { continue }
+            if at is .Some(i) { own[i] = move next } else { own.push(move next) }
+        }
+        for h in s.had {
+            if !spare.contains(h.name.lower()) { continue }
+            lines.push("$remove variant $who:${h.name} no longer associated with footprint ${fp.arg(0)}.")
+            let left: Vec<OwnVariant> = []
+            for o in own { if o.name.lower() != h.name.lower() { left.push(OwnVariant { name: o.name.clone(), marks: o.marks.clone(), fields: o.fields.clone() }) } }
+            own = move left
+        }
+        out.push(if r.dry || (own.is_empty() && s.had.is_empty()) { move fp } else { with_variants(fp, own, r.version) })
+    }
+    (move out, move lines)
+}
+
+priv fn has_variant(fp: kicad_sexpr.Tree, of: Set<str>) -> bool { !of.is_empty() && fp.items().any(|x: kicad_sexpr.Tree| x.head() == "variant" && of.contains(x.value("name", 0).lower())) }
+
+/// The footprint without the variants that the board has no more.
+priv fn without_variants(fp: kicad_sexpr.Tree, gone: Set<str>) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in fp.items() { if x.head() != "variant" || !gone.contains(x.value("name", 0).lower()) { out.push(x.clone()) } }
+    .List(move out)
+}
+
+priv fn has_field(fp: kicad_sexpr.Tree, name: str) -> bool { name is "Reference" | "Value" | "Datasheet" | "Description" || part_field(fp.items(), name).is_some() }
+
+/// The list of the board's variants after the netlist's: the new list, and what is said about it.
+priv fn listed_variants(source: kicad_sexpr.Tree, had: [(str, str)]) -> (Vec<(str, str)>, Vec<str>) {
+    let out: Vec<(str, str)> = []
+    let lines: Vec<str> = []
+    if source.find("variants") is .Some(all) {
+        for v in all.items() {
+            let name = v.value("name", 0)
+            if v.head() != "variant" || name.is_empty() || name.lower() == "< default >" { continue }
+            let (actual, was) = (name.clone(), "")
+            let known = false
+            for h in had { if h.0.lower() == name.lower() { actual = h.0.clone(); was = h.1.clone(); known = true } }
+            if out.any(|o: (str, str)| o.0.lower() == name.lower()) { continue }
+            if !known { lines.push("Added variant '$actual'.") }
+            let says = v.value("description", 0)
+            if says != was { lines.push("Updated description for variant '$actual'.") }
+            out.push((actual, says))
+        }
+    }
+    for h in had { if !out.any(|o: (str, str)| o.0.lower() == h.0.lower()) { lines.push("Removed variant '${h.0}'.") } }
+    (move out, move lines)
+}
+
+// ---- groups ----
+
+priv struct BoardGroup { id: str, name: str, lib: str, members: Vec<str>, text: Option<kicad_sexpr.Tree>, changed: bool = false, gone: bool = false }
+priv struct NetGroup { id: str, path: str, name: str, lib: str, members: Vec<str> }
+
+/// The id KiCad gives a group of a sheet: a bare one stays, a path becomes one that follows from it.
+priv fn group_id(path: str) -> str {
+    if !path.starts_with("/") { return path.lower() }
+    let space: [u8; 16] = [0x8b, 0x8b, 0x58, 0xe2, 0x3d, 0x21, 0x4a, 0x24, 0x9d, 0xcf, 0x42, 0xe0, 0xf1, 0x40, 0x01, 0xa2]
+    let whole = std.bytes.Bytes.new()
+    for b in space { whole.push_byte(b) }
+    whole.push_str(path.lower())
+    let d = std.crypto.sha1(whole.view_of())
+    let (hi, lo) = (0u64, 0u64)
+    for i in 0..8u64 { hi = hi << 8 | d[i].to_u64(); lo = lo << 8 | d[i + 8].to_u64() }
+    kicad_scene.uuid_text((hi & 0xffffffffffff0fff) | 0x5000, (lo & 0x3fffffffffffffff) | 0x8000000000000000)
+}
+
+priv fn net_groups(source: kicad_sexpr.Tree) -> Vec<NetGroup> {
+    let out: Vec<NetGroup> = []
+    let .Some(all) = source.find("groups") else { return out }
+    for g in all.items() {
+        if g.head() != "group" { continue }
+        let one = NetGroup { id: group_id(g.value("uuid", 0)), path: group_path(g.value("uuid", 0)), name: g.value("name", 0), lib: g.value("lib_id", 0), members: [] }
+        if g.find("members") is .Some(m) { for x in m.items() { if x.head() == "member" { one.members.push(group_path(x.value("uuid", 0))) } } }
+        out.push(move one)
+    }
+    out
+}
+
+priv fn group_path(s: str) -> str { if s.starts_with("/") { s[1..s.len()].lower() } else { s.lower() } }
+
+/// Which group each part is in, by reference; the last one that names it.
+priv fn grouped_parts(comps: kicad_sexpr.Tree, groups: [NetGroup]) -> Map<str, u64> {
+    let by_path: Map<str, str> = Map.new()
+    let by_id: Map<str, str> = Map.new()
+    for c in comps.items() {
+        if c.head() != "comp" { continue }
+        let sheet = if c.find("sheetpath") is .Some(s) { s.value("tstamps", 0) } else { "/" }
+        let .Some(ids) = c.find("tstamps") else { continue }
+        for i in 1..ids.items().len() {
+            let id = ids.arg(i - 1).lower()
+            if !by_path.contains(group_path("$sheet$id")) { by_path.insert(group_path("$sheet$id"), c.value("ref", 0)) }
+            if !by_id.contains(id) { by_id.insert(id.clone(), c.value("ref", 0)) }
+        }
+    }
+    let out: Map<str, u64> = Map.new()
+    for i in 0..groups.len() {
+        for m in groups[i].members {
+            let found = if m.contains("/") { by_path.lookup(m) } else { by_id.lookup(m) }
+            if found is .Some(reference) { out.insert(reference, i) }
+        }
+    }
+    out
+}
+
+priv fn board_group(t: kicad_sexpr.Tree, id: str) -> BoardGroup {
+    let g = BoardGroup { id: id.lower(), name: t.arg(0), lib: t.value("lib_id", 0), members: [], text: .Some(t.clone()) }
+    if t.find("members") is .Some(m) { let all = m.items(); for i in 1..all.len() { g.members.push(all[i].text().lower()) } }
+    g
+}
+
+priv fn group_at(all: [BoardGroup], id: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn net_group_at(all: [NetGroup], id: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn group_over(all: [BoardGroup], member: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].members.contains(member) { return .Some(i) } }
+    .None
+}
+
+priv fn group_added(mut all: Vec<BoardGroup>, g: NetGroup) -> u64 {
+    all.push(BoardGroup { id: g.id.clone(), name: g.name.clone(), lib: "", members: [], text: .None, changed: true })
+    all.len() - 1
+}
+
+priv fn group_left(mut g: BoardGroup, member: str) {
+    let left: Vec<str> = []
+    for m in g.members { if m != member { left.push(m.clone()) } }
+    g.members = move left
+    g.changed = true
+}
+
+/// Puts the footprint `id` into the group of its part, or takes it out of one.
+priv fn part_group(mut all: Vec<BoardGroup>, want: Option<NetGroup>, id: str, who: str, dry: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    let own = id.lower()
+    let is_in = group_over(all, own)
+    let new = match want { .Some(w) => w.id.clone(), .None => "" }
+    let old = match is_in { .Some(i) => all[i].id.clone(), .None => "" }
+    if new == old { return lines }
+    if is_in is .Some(i) {
+        lines.push("${if dry { "Remove" } else { "Removed" }} $who from group '${part_html(all[i].name)}'.")
+        if !dry {
+            group_left(mut all[i], own)
+            // A group of one is none.
+            if all[i].members.len() < 2 { all[i].members = []; all[i].gone = true }
+        }
+    }
+    if want is .Some(w) {
+        lines.push("${if dry { "Add" } else { "Added" }} $who to group '${part_html(w.name)}'.")
+        if !dry {
+            let k = group_at(all, w.id) ?? group_added(mut all, w)
+            all[k].members.push(own)
+            all[k].changed = true
+        }
+    }
+    lines
+}
+
+/// Names, library links and nesting of the groups that the netlist knows.
+priv fn groups_settled(mut all: Vec<BoardGroup>, groups: [NetGroup], r: PartRules) -> Vec<str> {
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let here = i
+        i += 1
+        let .Some(n) = net_group_at(groups, all[here].id) else { continue }
+        let parent: Option<u64> = .None
+        for k in 0..groups.len() { if parent is .None && groups[k].members.contains(groups[n].path) { parent = .Some(k) } }
+        let .Some(p) = parent else { continue }
+        if group_at(all, groups[p].id).is_some() { continue }
+        if r.dry { lines.push("Add group '${part_html(all[here].name)}' to group '${part_html(groups[p].name)}'."); continue }
+        let _ = group_added(mut all, groups[p])
+    }
+    let (change, add, remove) = if r.dry { ("Change", "Add", "Remove") } else { ("Changed", "Added", "Removed") }
+    for i in 0..all.len() {
+        let .Some(n) = net_group_at(groups, all[i].id) else { continue }
+        if groups[n].name != all[i].name {
+            lines.push("$change group name from '${part_html(all[i].name)}' to '${part_html(groups[n].name)}'.")
+            if !r.dry { all[i].name = groups[n].name.clone(); all[i].changed = true }
+        }
+        if groups[n].lib != all[i].lib {
+            if r.version < GROUP_LIB_SINCE { lines.push("Not stored for group '${part_html(all[i].name)}': library link. The board has format ${r.version}, which cannot hold it.") } else {
+                lines.push("$change group library link from '${part_html(all[i].lib)}' to '${part_html(groups[n].lib)}'.")
+                if !r.dry { all[i].lib = groups[n].lib.clone(); all[i].changed = true }
+            }
+        }
+        for m in groups[n].members {
+            let child: Option<u64> = .None
+            for g in groups { if child is .None && g.path == m { child = group_at(all, g.id) } }
+            let .Some(c) = child else { continue }
+            if c == i || all[i].members.contains(all[c].id) { continue }
+            lines.push("$add group '${part_html(all[c].name)}' to group '${part_html(all[i].name)}'.")
+            if r.dry { continue }
+            let id = all[c].id.clone()
+            if group_over(all, id) is .Some(was) { group_left(mut all[was], id) }
+            all[i].members.push(id)
+            all[i].changed = true
+        }
+    }
+    for c in 0..all.len() {
+        let .Some(n) = net_group_at(groups, all[c].id) else { continue }
+        let .Some(p) = group_over(all, all[c].id) else { continue }
+        let .Some(o) = net_group_at(groups, all[p].id) else { continue }
+        if groups[o].members.contains(groups[n].path) { continue }
+        lines.push("$remove group '${part_html(all[c].name)}' from group '${part_html(all[p].name)}'.")
+        if !r.dry { let id = all[c].id.clone(); group_left(mut all[p], id) }
+    }
+    lines
+}
+
+/// The group as it stands in the file, or none when nothing is in it.
+priv fn group_text(g: BoardGroup, version: i64) -> Option<str> {
+    if g.gone || g.members.is_empty() { return .None }
+    let members: Vec<str> = []
+    for m in g.members { members.push(m.clone()) }
+    members.sort()
+    let t = g.text.clone() ?? kicad_sexpr.Tree.List([kicad_sexpr.atom("group"), kicad_sexpr.quoted(""), kicad_sexpr.strings(if version < GROUP_UUID_SINCE { "id" } else { "uuid" }, [g.id.clone()])])
+    let items = t.without(["members", "lib_id"]).items()
+    items[1] = kicad_sexpr.quoted(g.name)
+    if !g.lib.is_empty() { items.push(kicad_sexpr.strings("lib_id", [g.lib.clone()])) }
+    items.push(kicad_sexpr.strings("members", members))
+    let made: kicad_sexpr.Tree = .List(move items)
+    .Some(made.pretty().trim().clone())
+}

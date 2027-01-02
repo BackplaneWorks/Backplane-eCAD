@@ -426,7 +426,7 @@ fn t3001_make_picture(e: T3001Elem, mut refused: Vec<str>) -> Option<(kicad_sexp
     let stretched_h = std.num.max(h, t3001_round(w.to_f64() * size_y.to_f64() / size_x.to_f64()))
     let as_jpeg = is_jpg && stretched_w <= w + 1 && stretched_h <= h + 1
     let final_pic = if stretched_w > w + 1 || stretched_h > h + 1 {
-        if stretched_w > 32767 || stretched_h > 32767 { fail broken("") }
+        if stretched_w > 32767 || stretched_h > 32767 { fail unread("a picture in it is too large") }
         kicad_plot.resized(pic, stretched_w.to_u64(), stretched_h.to_u64())
     } else { pic }
     let dpi: i64 = if kicad_plot.png_facts(final_pic.said) is .Some(pf) { pf.2 } else { 300 }

@@ -41,7 +41,8 @@ test "an Easy-PC sheet comes out as KiCad has it" {
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Empty } {
         let data = epc_test_file()
         assert is_easypc_sch(data) && !is_easypc_project(data)
-        let d = read_easypc_sch(move data, "/q/108.sch") catch { _ => { assert false; SchDesign.new() } }
+        let said: Vec<str> = []
+        let d = read_easypc_sch(move data, "/q/108.sch", mut said) catch { _ => { assert false; SchDesign.new() } }
         assert d.sheets.len() == 1 && d.sheets[0].top && d.sheets[0].page == "1" && d.numbered_once
         // Wires in one line are joined when the sheet is written.
         for (kind, n) in [("symbol", 1u64), ("wire", 6), ("bus", 3), ("bus_entry", 1), ("label", 1), ("global_label", 2), ("text", 3), ("arc", 2), ("circle", 1), ("polyline", 1)] { assert epc_test_items(d, kind).1 == n }
@@ -65,6 +66,34 @@ test "an Easy-PC archive that ends early or goes on too long is refused" {
     while n < all.len() { assert (try read_epc(all[0..n].to_vec())).ok() is .None; n += 211 }
     all.push(0)
     assert (try read_epc(all.clone())).ok() is .None
+}
+
+/// Four bytes, the lowest first.
+fn epc_put(mut to: Vec<u8>, v: u64) { for k in 0..4u64 { to.push(((v >> (k * 8)) & 255).to_u8()) } }
+
+/// A project of format 1 that lists one schematic.
+fn epc_test_project(name: str) -> Vec<u8> {
+    let d: Vec<u8> = []
+    epc_put(mut d, 0)
+    epc_put(mut d, 1)
+    // No boards, and one schematic: a new class.
+    for b in [0u8, 0, 1, 0, 255, 255, 0, 0, 12, 0] { d.push(b) }
+    let class = "CProjectItem"
+    for i in 0..class.len() { d.push(class.byte(i)) }
+    epc_put(mut d, 0)
+    d.push(name.len().to_u8())
+    for i in 0..name.len() { d.push(name.byte(i)) }
+    for _ in 0..3u64 { d.push(0) }
+    d
+}
+
+test "a project of Easy-PC names its schematics" {
+    assert read_epc_project(epc_test_project("one.sch"))? == ["one.sch"]
+    let cut = epc_test_project("one.sch")
+    let _ = (try cut.pop()).ok()
+    let said = ""
+    let got: Vec<str> = read_epc_project(move cut) catch { Broken { what } => { said = what; let none: Vec<str> = []; none } }
+    assert got.is_empty() && said.starts_with("CProject at offset 0x0: ")
 }
 
 test "names, bars and pin lists of Easy-PC" {
@@ -99,7 +128,7 @@ test "the corners of an old outline may stand in each other a long way down" {
         }
         data.push(0)
         data.push(0)
-        let e = Epc { r: Reader { d: data }, all: [EpcItem { class: "" }], load: [("", 0, 0), ("CSegment", 1, 0)], shape_format: 2 }
+        let e = Epc { r: EpcBytes { d: data }, all: [EpcItem { class: "" }], load: [("", 0, 0), ("CSegment", 1, 0)], shape_format: 2 }
         let first = (try e.object()).ok()
         assert first.is_some() == fits
         if !fits { continue }

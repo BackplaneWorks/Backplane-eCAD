@@ -8,6 +8,8 @@ priv struct Around {
     numbered: Map<str, str> = Map.new()
     /// The files embedded in the board, whose contents a footprint only names.
     files: Vec<kicad_sexpr.Tree> = []
+    /// The id a footprint of a library goes by, which its file does not keep.
+    goes_by: str = ""
 }
 
 /// From this version on the texts, points and zones of a footprint are in the file as they are in the library.
@@ -701,7 +703,7 @@ priv fn field_rows(t: kicad_sexpr.Tree, home: Standing, back: bool, a: Around, m
 priv fn footprint_message(t: kicad_sexpr.Tree, parent: str, a: Around) -> std.bytes.Bytes fails { Unsupported } {
     need(t.is("footprint") || t.is("module"), "no footprint")?
     let home = standing_of(t)?
-    let id = own_id(t)
+    let id = if a.goes_by.is_empty() { own_id(t) } else { a.goes_by.clone() }
     let back = t.value("layer", 0) == "B.Cu"
     let marks = marks_of(t, a)
     let texts: Vec<(u64, Lettering)> = []

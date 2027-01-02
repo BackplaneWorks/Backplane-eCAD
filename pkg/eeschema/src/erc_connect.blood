@@ -12,10 +12,13 @@ priv fn markup_at(s: str, i: u64) -> bool {
 pub fn is_bus_name(s: str) -> bool { parse_vector(s).is_some() || parse_group(s).is_some() }
 
 /// The nets of the bus with that name.
-pub fn bus_members(s: str) -> Vec<str> {
-    if parse_vector(s) is .Some(v) { return v.1 }
-    if parse_group(s) is .Some(v) { return v.1 }
-    []
+pub fn bus_members(s: str) -> Vec<str> { bus_parts(s) ?? [] }
+
+/// The members of a bus as its name has them, each of which may be a bus again; none for a name that is no bus.
+pub fn bus_parts(s: str) -> Option<Vec<str>> {
+    if parse_vector(s) is .Some(v) { return .Some(v.1) }
+    if parse_group(s) is .Some(v) { return .Some(v.1) }
+    .None
 }
 
 /// `D[0..7]` as its prefix and members.

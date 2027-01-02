@@ -382,3 +382,59 @@ test "project_doc GUI-only headless refusals match KiCad 17.4" {
         }
     }
 }
+
+test "files are refused where the board's format cannot hold them, and can be taken out" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        for (version, holds) in [(20221018u64, false), (20240108, false), (20240706, true), (20241229, true)] {
+            let s = server("human")
+            let held = "(embedded_files (file (name \"old.step\") (type model) (data \"YWJj\") (checksum \"AB\")))"
+            let path = "/work/f$version.kicad_pcb"
+            s.docs.push(open_text(DOC_PCB, path, (0, 0), "(kicad_pcb (version $version) (generator \"pcbnew\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal)) (setup (pad_to_mask_clearance 0)) (net 0 \"\")\n\t$held\n)\n")?)
+            let before = kicad_doc.render(s.docs[0].src)?
+            let spec = make_pcb_doc_spec("f$version.kicad_pcb", "f$version", "/work")
+            let file = std.bytes.Bytes.new()
+            put_text(mut file, 1, "new.step")
+            put_uint(mut file, 2, 3)
+            put_part(mut file, 3, std.bytes.of_str("YWJj"))
+            let files = std.bytes.Bytes.new()
+            put_message(mut files, 1, file)
+            let asked = std.bytes.Bytes.new()
+            put_message(mut asked, 1, spec.clone())
+            put_message(mut asked, 2, files)
+            for kind in ["AddEmbeddedFiles", "SetEmbeddedFiles"] {
+                let .Some(r) = dispatch_project_doc(mut s, pdoc_call("kiapi.board.commands.$kind"), asked.view_of()) else { assert false; return }
+                assert (r.code == OK) == holds && r.words.contains("cannot hold files") != holds
+                assert ((kicad_doc.render(s.docs[0].src)?) == before) != holds
+            }
+            let none = std.bytes.Bytes.new()
+            put_message(mut none, 1, spec.clone())
+            let .Some(r) = dispatch_project_doc(mut s, pdoc_call("kiapi.board.commands.SetEmbeddedFiles"), none.view_of()) else { assert false; return }
+            assert r.code == OK && !(kicad_doc.render(s.docs[0].src)?).contains("embedded_files")
+        }
+    }
+}
+
+priv fn vias_asked(version: i64, setup: str, bits: [u64]) -> str {
+    let vp = std.bytes.Bytes.new()
+    for b in bits { put_uint(mut vp, b, 1) }
+    match with_via_protection(kicad_sexpr.tree(setup) ?? kicad_sexpr.atom("bad"), version, vp.view_of()) {
+        .Ok(x) => x.pretty().replace("\t", "").replace("\n", " ").replace(" )", ")").trim().clone(),
+        .Err(why) => why,
+    }
+}
+
+test "the via protection of a board is written in the words of its format" {
+    let plain = "(setup (pad_to_mask_clearance 0))"
+    for v in [20221018i64, 20240108] {
+        assert vias_asked(v, plain, [1, 2]) == plain
+        assert vias_asked(v, "(setup (pad_to_mask_clearance 0) (tenting (front yes) (back no)) (capping yes))", [1, 2]) == plain
+        assert vias_asked(v, plain, [1]).contains("cannot hold bare vias")
+        assert vias_asked(v, plain, [1, 2, 7]).contains("cannot hold capping of vias")
+        assert vias_asked(v, "(setup (pcbplotparams (viasonmask true)))", []) == "(setup (pcbplotparams (viasonmask true)))"
+    }
+    assert vias_asked(20241229, plain, [1, 2]) == "(setup (pad_to_mask_clearance 0) (tenting front back))"
+    assert vias_asked(20241229, plain, [2]) == "(setup (pad_to_mask_clearance 0) (tenting back))"
+    assert vias_asked(20241229, "(setup (tenting front back))", []) == "(setup (tenting none))"
+    assert vias_asked(20241229, plain, [1, 2, 4, 8]).contains("cannot hold covering of vias, filling of vias")
+    assert vias_asked(20260206, "(setup)", [1, 7]) == "(setup (tenting (front yes) (back no)) (covering (front no) (back no)) (plugging (front no) (back no)) (capping yes) (filling no))"
+}

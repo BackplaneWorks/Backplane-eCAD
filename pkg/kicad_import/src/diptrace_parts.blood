@@ -124,7 +124,7 @@ fn Dip.part_head(mut r: Dip, edge: u64, mut c: DipPart, mut wrong: Vec<str>) -> 
     for i in 0..4u64 { flags.push(r.byte()?) }
     for f in flags {
         if f <= 10 { continue }
-        if f >= 128 && (c.path.contains("\\") || c.path.contains("/") || c.path.contains(":")) { wrong.push("DipTrace: invalid component flag byte $f at boundary ${dip_hex(edge)}"); fail broken("") }
+        if f >= 128 && (c.path.contains("\\") || c.path.contains("/") || c.path.contains(":")) { wrong.push("DipTrace: invalid component flag byte $f at boundary ${dip_hex(edge)}"); fail unread("a part has a mark that is not known") }
         return false
     }
     c.back = flags[1] == 1

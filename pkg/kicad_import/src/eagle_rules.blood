@@ -75,6 +75,8 @@ fn Eagle.read_layers(mut e: Eagle, t: Tag) fails { Broken } {
         if !e.names.contains(n) { e.names.insert(n, name.clone()); all.push((n, name)) }
         if n >= 1 && n <= 16 && active { copper.push(n) }
     }
+    // By Eagle's numbers, on purpose: KiCad goes by the order of the file, and so puts bottom copper
+    // on an inner layer where Bottom is not listed last.
     copper.sort()
     for i in 0..copper.len() {
         let k = if i == 0 { F_CU } else if i + 1 == copper.len() { B_CU } else { 2 * i.to_i64() + 2 }
@@ -188,6 +190,12 @@ fn Tag.hoop(t: Tag) -> Vec<Ring> fails { Broken } {
     let (at, radius, width) = (t.place()?, t.length("radius")?, t.length("width")?)
     let out: Vec<Ring> = [round_ring(at, radius + width / 2)]
     if width > 0 { out.push(round_ring(at, radius - width / 2)) }
+    // A zone has no corner twice in a row, but its last may be its first again.
+    for i in 0..out.len() {
+        let left: Vec<kicad_plot.P> = []
+        for n in out[i].nodes { if left.is_empty() || !alike(left[left.len() - 1], n.p) { left.push(n.p) } }
+        out[i] = ring_of(left)
+    }
     out
 }
 
@@ -197,6 +205,8 @@ fn Tag.stroke(t: Tag, layer: i64) -> Drawn fails { Broken } {
     if width <= 0 { width = usual_width(layer) }
     let curve = t.real("curve")? ?? return line(a, b, width, layer)
     let c = arc_middle(a, b, curve)?
+    // Further out than KiCad's numbers go it has something else.
+    if size_of(c.x) > 2147483647 || size_of(c.y) > 2147483647 { fail unread("a number in it is too large") }
     let end = kicad_plot.spin_about(a, c, curve)
     let (from, to) = if curve > 0.0 { (end, a) } else { (a, end) }
     let m = kicad_plot.spin_about(from, c, -sweep_of(from, to, c) / 2.0)

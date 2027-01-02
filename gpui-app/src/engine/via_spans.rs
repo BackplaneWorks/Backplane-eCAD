@@ -197,7 +197,7 @@ impl Doc {
             return Ok(known);
         }
         let mut info = kicad_ffi_Info::default();
-        status("board version", unsafe { api().kb_doc_info(self.h, &mut info) })?;
+        status("board version", waited(|| unsafe { api().kb_doc_info(self.h, &mut info) }))?;
         self.version.set(Some(info.file_version));
         Ok(info.file_version)
     }

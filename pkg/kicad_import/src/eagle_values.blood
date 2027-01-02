@@ -25,7 +25,7 @@ fn eagle_length(s: str) -> i64 fails { Broken } {
     if minus || s.byte(i) == '+' { i += 1 }
     let from = i
     let whole: i64 = 0
-    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { whole = whole * 10 + (s.byte(i) - '0').to_i64(); i += 1; if whole > 2147483647 { fail broken("") } }
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { whole = whole * 10 + (s.byte(i) - '0').to_i64(); i += 1; if whole > 2147483647 { fail unread("a number in it is too large") } }
     if i == from { fail misread("Invalid coordinate") }
     let v = if minus { -whole * unit } else { whole * unit }
     if i < s.len() && s.byte(i) == '.' {
@@ -141,7 +141,8 @@ fn Tag.corners(t: Tag) -> Vec<kicad_plot.P> fails { Broken } {
         let b = all[(i + 1) % all.len()].0
         let c = arc_middle(a, b, curve)?
         let angle = radians(curve)
-        let end = std.f64.atan2((b.y - c.y).to_f64(), (b.x - c.x).to_f64())
+        // Whether there is one more corner hangs on the last bit.
+        let end = kicad_geom.exact.atan2((b.y - c.y).to_f64(), (b.x - c.x).to_f64())
         let radius = apart(c, a)
         if nearest(radius) == 0 { radius = 1.0 }
         let step = angle / steps_around(nearest(radius), FINE, curve).to_f64()
@@ -222,6 +223,22 @@ fn eagle_words(s: str) -> str {
     out.into_str_lossy()
 }
 
+/// The address in the link that begins at `from`, and where the link ends. The address runs on to the next quote, past the end of the tag too.
+fn link_in(t: str, from: u64) -> Option<(u64, u64, u64)> {
+    let at = from + 3
+    while at + 6 <= t.len() && t.byte(at) != '>' {
+        if is_blank(t.byte(at - 1)) && t.byte(at) == 'h' && std.bytes.of_str(t)[at..at + 6] == std.bytes.of_str("href=\"") {
+            let stop = at + 6
+            while stop < t.len() && t.byte(stop) != '"' { stop += 1 }
+            let end = stop
+            while end < t.len() && t.byte(end) != '>' { end += 1 }
+            if end < t.len() { return .Some((at + 6, stop, end + 1)) }
+        }
+        at += 1
+    }
+    .None
+}
+
 /// A description without its marks.
 fn description_text(s: str) -> str {
     let t = unescaped(s).replace("\n", " ").replace("\r", "")
@@ -229,15 +246,7 @@ fn description_text(s: str) -> str {
     let i: u64 = 0
     while i < t.len() {
         if t.byte(i) == '<' && i + 2 < t.len() && t.byte(i + 1) == 'a' && is_blank(t.byte(i + 2)) {
-            let end = i
-            while end < t.len() && t.byte(end) != '>' { end += 1 }
-            let tag = t[i..end].clone()
-            let at = tag.find("href=\"") catch { _ => 0u64 }
-            if end < t.len() && at > 0 && is_blank(tag.byte(at - 1)) {
-                let stop = at + 6
-                while stop < tag.len() && tag.byte(stop) != '"' { stop += 1 }
-                if stop < tag.len() { linked.push_str(tag[at + 6..stop]); linked.push_byte(' '); i = end + 1; continue }
-            }
+            if link_in(t, i) is .Some(l) { linked.push_str(t[l.0..l.1]); linked.push_byte(' '); i = l.2; continue }
         }
         linked.push_byte(t.byte(i))
         i += 1

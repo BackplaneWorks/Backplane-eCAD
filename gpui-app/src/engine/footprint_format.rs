@@ -221,6 +221,7 @@ pub(super) fn holds(n: &Sexpr, parent: &str, to: i64) -> R<()> {
     let has = |k: &str| n.get(k).is_some();
     let shape = key.starts_with("fp_") || key.starts_with("gr_");
     let news = [
+        (20240202, "A table", key == "table"),
         (20240609, "Tenting", key == "pad" && has("tenting")),
         (20240706, "A file", key == "embedded_files" && n.items().len() > 1),
         (20250210, "A knocked-out text box", matches!(key, "fp_text_box" | "gr_text_box") && value("knockout") == "yes"),
@@ -246,7 +247,7 @@ pub(super) fn holds(n: &Sexpr, parent: &str, to: i64) -> R<()> {
         (20261031, "A non-component pad", key == "pad" && n.arg(1) == "non_component"),
     ];
     if let Some(n) = news.iter().find(|n| to < n.0 && n.2) {
-        return Err(newer(n.1, key == "generated"));
+        return Err(newer(n.1, key == "generated" || parent == "kicad_pcb"));
     }
     n.items().iter().filter(|c| matches!(c, Sexpr::List(_))).try_for_each(|c| holds(c, key, to))
 }
@@ -281,14 +282,16 @@ pub(super) fn lighten(n: &mut Sexpr, to: i64) {
     n.items_mut().retain(|c| c.key() != "attr" || c.items().len() > 1);
 }
 
+/// The first of these names, in order, and how many more there are.
+pub(super) fn named(mut all: Vec<String>) -> String {
+    all.sort_by_key(|n| crate::editors::library::natural(n));
+    let more = all.len().saturating_sub(8);
+    all.truncate(8);
+    if more > 0 { format!("{} and {more} more", all.join(", ")) } else { all.join(", ") }
+}
+
 /// What to tell about a repaired board: parts whose zones and points may be elsewhere, and parts that stayed as they were.
 pub(super) fn to_look_at(doubtful: Vec<String>, left: Vec<String>) -> Option<String> {
-    let named = |mut all: Vec<String>| {
-        all.sort_by_key(|n| crate::editors::library::natural(n));
-        let more = all.len().saturating_sub(8);
-        all.truncate(8);
-        if more > 0 { format!("{} and {more} more", all.join(", ")) } else { all.join(", ") }
-    };
     let mut told = vec![];
     if !doubtful.is_empty() {
         told.push(format!("Check the keepout areas, zones and points of {}: they can be in the wrong place. Update these footprints from the library to put them right", named(doubtful)));

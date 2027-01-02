@@ -34,7 +34,10 @@ fn is_inner(layer: i64) -> bool { layer >= IN1_CU && layer % 2 == 0 }
 pub struct Layers { low: u64, high: u64 }
 
 const NO_LAYERS: Layers = Layers { low: 0, high: 0 }
-const ALL_COPPER: Layers = Layers { low: 0x5555555555555555, high: 1 }
+/// What KiCad means by all copper: 32 layers, the inner ones down to In30.Cu.
+const ALL_COPPER: Layers = Layers { low: 0x5555555555555555, high: 0 }
+/// Every layer of copper that has a number.
+const ANY_COPPER: Layers = Layers { low: 0x5555555555555555, high: 0x5555555555555555 }
 
 fn layers_of(ids: [i64]) -> Layers {
     let out = NO_LAYERS
@@ -64,10 +67,14 @@ fn Layers.list(s: Layers) -> Vec<i64> {
 fn Layers.count(s: Layers) -> u64 { s.list().len() }
 
 /// The copper of a board of `n` layers, front to back.
+/// KiCad has numbers for this many and no more: it never ends on a board with more.
+const TOO_MANY_LAYERS: str = "The board has more than 64 copper layers, which KiCad boards cannot have."
+
 /// In30.Cu, the last inner layer in KiCad's masks of copper.
 const DEEPEST: i64 = 62
 
 fn copper_of(n: i64) -> Vec<i64> {
+    if n < 1 { return [] }
     let out: Vec<i64> = [F_CU]
     for i in 1..n - 1 { out.push(2 * i + 2) }
     if n > 1 { out.push(B_CU) }
@@ -82,7 +89,7 @@ pub fn layer_text(id: i64) -> str {
     match id {
         1 => "F.Mask", 3 => "B.Mask", 5 => "F.SilkS", 7 => "B.SilkS", 9 => "F.Adhes", 11 => "B.Adhes", 13 => "F.Paste", 15 => "B.Paste",
         17 => "Dwgs.User", 19 => "Cmts.User", 21 => "Eco1.User", 23 => "Eco2.User", 25 => "Edge.Cuts", 27 => "Margin",
-        29 => "B.CrtYd", 31 => "F.CrtYd", 33 => "B.Fab", 35 => "F.Fab", 37 => "Rescue", _ => "",
+        29 => "B.CrtYd", 31 => "F.CrtYd", 33 => "B.Fab", 35 => "F.Fab", 37 => "Rescue", LOST => "UNDEFINED", _ => "",
     }
 }
 
@@ -96,6 +103,10 @@ pub enum Form { Line, Box, Arc, Circle, Poly, Curve }
 pub struct Drawn {
     layer: i64 = -1, form: Form, a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P, c: Option<kicad_plot.P> = .None, width: i64 = 0, filled: bool = false, pen: u64 = 0
     rings: Vec<Ring> = [], net: u64 = 0, widened: bool = false, rim: i64 = 0, stamp: u64 = 0, lines: u64 = 0, locked: bool = false
+    /// 1 for an ellipse that has no size, 2 for an arc of one.
+    hollow: u64 = 0
+    /// Outlines that are not saved, but count for the room it takes.
+    others: Vec<Ring> = []
 }
 
 fn line(a: kicad_plot.P, b: kicad_plot.P, width: i64, layer: i64) -> Drawn { Drawn { layer, form: Form.Line, a, m: a, b, width } }
@@ -137,7 +148,7 @@ pub struct Zone {
     clear: i64 = 500000, thin: i64 = 250000, gap: i64 = 500000, spoke: i64 = 500000
     hatched: bool = false, hatch: i64 = 0, hatch_gap: i64 = 0, hatch_turn: f64 = 0.0, hatch_least: f64 = 0.3
     rule: bool = false, no_vias: bool = false, no_tracks: bool = false, no_pour: bool = false, no_pads: bool = false, no_parts: bool = false
-    filled: bool = false, fills: Vec<(i64, kicad_plot.PolySet)> = [], islands: i64 = 0, least: i64 = 0, edge: bool = true, all_lines: bool = false, as_drawn: bool = false, bent: bool = false, rounds: Vec<Node> = [], name: str = "", stamp: u64 = 0
+    filled: bool = false, fills: Vec<(i64, kicad_plot.PolySet)> = [], islands: i64 = 0, least: i64 = 0, edge: bool = true, all_lines: bool = false, as_drawn: bool = false, bent: bool = false, rounds: Vec<Node> = [], inked: Vec<Ring> = [], name: str = "", stamp: u64 = 0
     /// How its corners are taken off: 0 not, 1 cut, 2 rounded, and by how much.
     ease: u64 = 0, ease_by: i64 = 0
     custom_props: Vec<(str, str)> = []
@@ -187,7 +198,13 @@ pub struct Foot {
     shapes: Vec<Shape3> = [], files: Vec<(str, u64)> = [], stack: Vec<i64> = [], turned_over: bool = false
     /// What was said of pictures in it that cannot be read.
     refused: Vec<str> = []
-    own_frame: bool = false, baked: bool = false, about: str = "", more: Vec<(str, Words)> = [], groups: Vec<Group> = [], ties: Vec<str> = [], stamp: u64 = 0
+    /// Whether nothing moved it since its parts got their places. KiCad turns what was moved over the board and back, which can shift a place by a nanometre. Texts it turns so in any case.
+    at_rest: bool = false
+    /// The first of `drawn` as the footprint had them before it was put down again, which KiCad keeps to the nanometre.
+    kept: Vec<Drawn> = []
+    own_frame: bool = false, baked: bool = false, about: str = "", more: Vec<(str, Words)> = [], groups: Vec<Group> = []
+    /// Groups of more than drawings, where 8 is a field, 0 the reference and 1 the value, and 9 a pad.
+    clusters: Vec<Cluster> = [], ties: Vec<str> = [], stamp: u64 = 0
     /// Whether KiCad follows the arcs of its outlines in the footprint's own coordinates, and not in the board's.
     arcs_at_home: bool = false
     /// `kinds` are its attributes when they are other than the flags above say.
@@ -216,6 +233,9 @@ pub struct Dimension {
 /// A layer of copper and what lies under it: how thick each sheet is, what it is of, and how it behaves.
 pub struct Ply { copper: i64, core: bool = false, under: Vec<(i64, str, f64, f64)> = [] }
 
+/// The nearest whole number that KiCad's 32 bits hold.
+fn fit_number(v: f64) -> i64 { if v != v { return 0 }; nearest(std.f64.max(-2147483648.0, std.f64.min(v, 2147483647.0))) }
+
 /// The footprint's own coordinates of a point on the board.
 fn Foot.inside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     // KiCad goes by the place on the board once, where a turned point falls between two nanometres.
@@ -225,7 +245,7 @@ fn Foot.inside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
 
 fn Foot.seen_from(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     let v = kicad_plot.spin(kicad_plot.PF { x: (p.x - f.at.x).to_f64(), y: (p.y - f.at.y).to_f64() }, -f.angle)
-    pt(nearest(v.x), nearest(v.y))
+    pt(fit_number(v.x), fit_number(v.y))
 }
 
 /// Where a text box from `at` of the size `room` begins as its part sees it: its sides stay upright and only its middle turns.
@@ -239,7 +259,7 @@ fn Foot.box_angle(f: Foot, angle: f64) -> f64 { turned(angle) - (if f.angle > 18
 
 fn Foot.outside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     let v = kicad_plot.spin(kicad_plot.PF { x: p.x.to_f64(), y: p.y.to_f64() }, f.angle)
-    pt(nearest(v.x + f.at.x.to_f64()), nearest(v.y + f.at.y.to_f64()))
+    pt(fit_number(v.x + f.at.x.to_f64()), fit_number(v.y + f.at.y.to_f64()))
 }
 
 /// The angle of a point seen from another, 0 up to a whole turn, as KiCad measures it.
@@ -282,11 +302,14 @@ fn Drawn.turn(mut d: Drawn, about: kicad_plot.P, angle: f64) {
     d.m = kicad_plot.spin_about(d.m, about, angle)
     d.b = kicad_plot.spin_about(d.b, about, angle)
     if d.c is .Some(c) { d.c = .Some(kicad_plot.spin_about(c, about, angle)) }
-    for r in 0..d.rings.len() {
-        for i in 0..d.rings[r].nodes.len() {
-            let n = d.rings[r].nodes[i]
-            d.rings[r].nodes[i] = Node { p: kicad_plot.spin_about(n.p, about, angle), m: kicad_plot.spin_about(n.m, about, angle), e: kicad_plot.spin_about(n.e, about, angle), round: n.round }
-        }
+    for r in 0..d.rings.len() { d.rings[r].spin(about, angle) }
+    for r in 0..d.others.len() { d.others[r].spin(about, angle) }
+}
+
+fn Ring.spin(mut r: Ring, about: kicad_plot.P, angle: f64) {
+    for i in 0..r.nodes.len() {
+        let n = r.nodes[i]
+        r.nodes[i] = Node { p: kicad_plot.spin_about(n.p, about, angle), m: kicad_plot.spin_about(n.m, about, angle), e: kicad_plot.spin_about(n.e, about, angle), round: n.round }
     }
 }
 
@@ -304,6 +327,7 @@ fn Drawn.shift(mut d: Drawn, by: kicad_plot.P) {
     d.a = plus(d.a, by); d.m = plus(d.m, by); d.b = plus(d.b, by)
     if d.c is .Some(c) { d.c = .Some(plus(c, by)) }
     for r in 0..d.rings.len() { d.rings[r].shift(by) }
+    for r in 0..d.others.len() { d.others[r].shift(by) }
 }
 
 fn Ring.shift(mut r: Ring, by: kicad_plot.P) {

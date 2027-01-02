@@ -202,6 +202,14 @@ pub fn resolve_target_doc(mut s: Server, root_idx: u64, doc_spec: [u8]) -> u64 n
     sheet_document(mut s, root_idx, target_path)?
 }
 
+/// The format of a new sheet: that of KiCad 9, or an older one when the sheet above it has that, as its KiCad opens no newer one.
+priv fn child_format(d: Open) -> u64 {
+    let text = kicad_doc.render(d.src) catch { _ => return 20250114 }
+    let nodes = kicad_sexpr.parse(text) catch { _ => return 20250114 }
+    let v = sheet_target(text, nodes)
+    if v == 0 { 20250114 } else { v }
+}
+
 /// Prepare empty screens only for explicit sheet creations. A dropped or
 /// rejected transaction never publishes these documents or writes a file.
 priv fn prepare_children(d: Open, root_path: str, edits: [kicad_doc.Edit], mut pending: Vec<Open>) needs { std.sys.Fs, std.sys.Random } fails { Failed } {
@@ -226,7 +234,7 @@ priv fn prepare_children(d: Open, root_path: str, edits: [kicad_doc.Edit], mut p
         if !target.ends_with(".kicad_sch") || !target.starts_with("$folder/") {
             fail Failed { why: "new Sheetfile must be a .kicad_sch below $folder" }
         }
-        let body = "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"${fresh_id()}\") (paper \"A4\") (lib_symbols))\n"
+        let body = "(kicad_sch (version ${child_format(d)}) (generator \"eeschema\") (uuid \"${fresh_id()}\") (paper \"A4\") (lib_symbols))\n"
         let child = open_text(DOC_SCH, target, (0, 0), move body)?
         child.saved = 18446744073709551615
         pending.push(move child)
@@ -437,10 +445,13 @@ pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8], alo
     // Children can live in subdirectories. A shared directory alone does
     // not establish membership in a schematic hierarchy.
     let pending: Vec<u64> = []
+    // Unchanged sheets that no save can put right. They are told, and do not keep the others from being saved.
+    let stuck: Vec<u64> = []
     for i in 0..s.docs.len() {
-        if i != target_idx && s.docs[i].kind == DOC_SCH && modified(s.docs[i]) { pending.push(i) }
+        if i == target_idx || s.docs[i].kind != DOC_SCH { continue }
+        if modified(s.docs[i]) { pending.push(i) } else if !not_written(s.docs[i]).is_empty() { stuck.push(i) }
     }
-    if pending.is_empty() { return save_document(mut s.docs[target_idx]) }
+    if pending.is_empty() && stuck.is_empty() { return save_document(mut s.docs[target_idx]) }
     let sheets = hierarchy_entries(s.docs[target_idx], s.docs.view_of()) catch { Failed { why } => return refuse(BAD, why) }
     let paths: Set<str> = Set.new()
     for entry in sheets { let _ = paths.insert(entry.file_path.clone()) }
@@ -449,17 +460,37 @@ pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8], alo
         if paths.contains(normalize_path(s.docs[i].path)) { targets.push(i) }
     }
     targets.push(target_idx)
-    // Reject known external edits before writing the first file.
+    stuck.push(target_idx)
+    let warnings = ""
+    for i in stuck {
+        if modified(s.docs[i]) || (i != target_idx && !paths.contains(normalize_path(s.docs[i].path))) { continue }
+        let why = not_written(s.docs[i])
+        if why.is_empty() { continue }
+        if !warnings.is_empty() { warnings.push("\n") }
+        warnings.push("${s.docs[i].path} was not written: $why")
+    }
+    if !warnings.is_empty() && !targets.any({ i => modified(s.docs[i]) }) { return refuse(BAD, "$warnings Nothing was saved.") }
+    // Check every changed sheet before the first write, one rendered file at a time.
     for i in targets {
-        if modified(s.docs[i]) && stamp(s.docs[i].path) != s.docs[i].stamp {
-            return refuse(BUSY, "${s.docs[i].path} changed on disk since it was opened here; nothing was saved")
+        if !modified(s.docs[i]) { continue }
+        let file = s.docs[i].path.clone()
+        if stamp(file) != s.docs[i].stamp {
+            return refuse(BUSY, "$file changed on disk since it was opened here; nothing was saved")
         }
+        let sheet = kicad_doc.render(s.docs[i].src) catch { kicad_sexpr.Bad { at } => return refuse(INTERNAL, "$file is malformed at byte $at; nothing was saved") }
+        let why = older_sheet_error(sheet)
+        if !why.is_empty() { return refuse(BAD, "$file: $why Nothing was saved.") }
     }
     for i in targets {
+        if !modified(s.docs[i]) { continue }
         let r = save_document(mut s.docs[i])
         if r.code != OK { return r }
+        if !r.warning.is_empty() {
+            if !warnings.is_empty() { warnings.push("\n") }
+            warnings.push("${s.docs[i].path}: ${r.warning}")
+        }
     }
-    done()
+    done(warnings)
 }
 
 /// Whether a document has changes that are not saved. A schematic has while any of its open sheets does, unless the

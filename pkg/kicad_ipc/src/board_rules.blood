@@ -582,6 +582,44 @@ priv fn br_setup_sides(move setup: kicad_sexpr.Tree, key: str, front: bool, back
     br_setup_set(move setup, key, .List([kicad_sexpr.atom(key), move f, move b]))
 }
 
+/// Boards say since this format which sides of vias are tented: `(tenting front back)` or `(tenting none)`.
+priv const TENTED_SIDES: i64 = 20240609
+/// Since this one they say all protections of vias, each as `(plugging (front yes) (back no))`.
+priv const VIA_PROTECTIONS: i64 = 20250228
+
+priv fn via_asks(vp: [u8], field: u64) -> bool { uint(vp, field) != 0 }
+
+/// The setup of a board of format `version` with the via protection `vp` in the words of that format, which are the only ones that
+/// its KiCad reads. Why not, when the format cannot say it.
+priv fn with_via_protection(setup: kicad_sexpr.Tree, version: i64, vp: [u8]) -> Result<kicad_sexpr.Tree, str> {
+    if version <= 0 || version >= VIA_PROTECTIONS {
+        let all = br_setup_sides(setup.clone(), "tenting", via_asks(vp, 1), via_asks(vp, 2))
+        all = br_setup_sides(move all, "covering", via_asks(vp, 3), via_asks(vp, 4))
+        all = br_setup_sides(move all, "plugging", via_asks(vp, 5), via_asks(vp, 6))
+        all = br_setup_atom(move all, "capping", if via_asks(vp, 7) { "yes" } else { "no" })
+        return .Ok(br_setup_atom(move all, "filling", if via_asks(vp, 8) { "yes" } else { "no" }))
+    }
+    let missing: Vec<str> = []
+    for (n, name) in [(3u64, "covering"), (5, "plugging"), (7, "capping"), (8, "filling")] {
+        if via_asks(vp, n) || n < 7 && via_asks(vp, n + 1) { missing.push("$name of vias") }
+    }
+    // What an earlier version of ours wrote into such boards goes, too.
+    let out = setup.without(["tenting", "covering", "plugging", "capping", "filling"])
+    if version < TENTED_SIDES {
+        // The plot settings say it for all vias at once.
+        let now = true
+        if setup.find("pcbplotparams") is .Some(plot) { if plot.find("viasonmask") is .Some(x) { now = !tree_yes(x) } }
+        if via_asks(vp, 1) != now || via_asks(vp, 2) != now { missing.push(if now { "bare vias" } else { "tented vias" }) }
+    }
+    if !missing.is_empty() { return .Err("the board has format $version, which cannot hold ${std.text.join(missing, ", ")}. Save it in a newer format first") }
+    if version < TENTED_SIDES { return .Ok(move out) }
+    let sides: Vec<str> = []
+    if via_asks(vp, 1) { sides.push("front") }
+    if via_asks(vp, 2) { sides.push("back") }
+    if sides.is_empty() { sides.push("none") }
+    .Ok(br_setup_set(move out, "tenting", kicad_sexpr.atoms("tenting", sides)))
+}
+
 priv fn br_drc_exclusion_to_json(raw: [u8], names: Map<str, u64>) -> std.json.Value {
     let out = std.json.object()
     if has(raw, 1) {
@@ -755,11 +793,10 @@ priv fn handle_set_board_design_rules(mut s: Server, c: Call, body: [u8]) -> Rep
     // 5. via_protection
     if has(rules, 5) {
         let vp = part(rules, 5)
-        setup = br_setup_sides(move setup, "tenting", uint(vp, 1) != 0, uint(vp, 2) != 0)
-        setup = br_setup_sides(move setup, "covering", uint(vp, 3) != 0, uint(vp, 4) != 0)
-        setup = br_setup_sides(move setup, "plugging", uint(vp, 5) != 0, uint(vp, 6) != 0)
-        setup = br_setup_atom(move setup, "capping", if uint(vp, 7) != 0 { "yes" } else { "no" })
-        setup = br_setup_atom(move setup, "filling", if uint(vp, 8) != 0 { "yes" } else { "no" })
+        setup = match with_via_protection(setup, s.docs[idx].version, vp) {
+            .Ok(t) => move t,
+            .Err(why) => return refuse(BAD, why),
+        }
         setup_changed = true
     }
 

@@ -162,7 +162,13 @@ pub fn PolySet.grown(s: PolySet, by: i64, corners: Corners, error: i64, spike: f
         for i in 0..poly.len() { paths.push(wound(poly[i], i == 0)) }
         o.add(paths)
     }
-    from_nests(o.nested(by.to_f64()))
+    let out = from_nests(o.nested(by.to_f64()))
+    // What grows past the ends of 32 bits comes back in at the other one.
+    for i in 0..out.polys.len() { for k in 0..out.polys[i].len() { for n in 0..out.polys[i][k].len() {
+        let p = out.polys[i][k][n]
+        if p.x > 2147483647 || p.x < -2147483648 || p.y > 2147483647 || p.y < -2147483648 { out.polys[i][k][n] = P { x: ((p.x & 4294967295) ^ 2147483648) - 2147483648, y: ((p.y & 4294967295) ^ 2147483648) - 2147483648 } }
+    } } }
+    out
 }
 
 // Whether a point lies inside any outline, by where a ray to its right crosses the sides.
@@ -194,6 +200,14 @@ fn along(a: P, b: P, c: P, d: P) -> bool {
     let x = e.x - s.x
     let y = e.y - s.y
     if x == 0 && y == 0 { return false }
+    if gap2(s, e) > 1e18 || gap2(s, u) > 1e18 || gap2(s, v) > 1e18 {
+        // Too long for whole numbers to hold the squares.
+        let (p, q) = (x.to_f64(), y.to_f64())
+        let one = p * (u.y - s.y).to_f64() - q * (u.x - s.x).to_f64()
+        let two = p * (v.y - s.y).to_f64() - q * (v.x - s.x).to_f64()
+        let most = 100.5 * (p * p + q * q)
+        return one * one < most && two * two < most
+    }
     let long = (x * x + y * y).to_f64()
     let off = (x * (u.y - s.y) - y * (u.x - s.x)).to_f64()
     if off * off / long >= 100.5 { return false }

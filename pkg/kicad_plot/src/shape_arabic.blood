@@ -1,0 +1,215 @@
+/// Letters that change with their neighbours: Arabic, Syriac and others (hb-ot-shaper-arabic.cc and hb-ot-shaper-arabic-fallback.hh of
+/// HarfBuzz 12.3.2, Old MIT license).
+namespace kicad_plot
+
+priv const SHAPES: [str; 7] = ["isol", "fina", "fin2", "fin3", "medi", "med2", "init"]
+const NO_SHAPE: u64 = 7
+const STRETCH_FIXED: u64 = 8
+const STRETCH_MANY: u64 = 9
+
+/// By what came before and how a letter joins: what becomes of the letter before, of this one, and what comes next.
+priv const CHAIN: [[(u64, u64, u64); 6]; 7] = [
+    [(7u64, 7u64, 0u64), (7, 0, 2), (7, 0, 1), (7, 0, 2), (7, 0, 1), (7, 0, 6)]
+    [(7, 7, 0), (7, 0, 2), (7, 0, 1), (7, 0, 2), (7, 2, 5), (7, 0, 6)]
+    [(7, 7, 0), (7, 0, 2), (6, 1, 1), (6, 1, 3), (6, 1, 4), (6, 1, 6)]
+    [(7, 7, 0), (7, 0, 2), (4, 1, 1), (4, 1, 3), (4, 1, 4), (4, 1, 6)]
+    [(7, 7, 0), (7, 0, 2), (5, 0, 1), (5, 0, 2), (5, 2, 5), (5, 0, 6)]
+    [(7, 7, 0), (7, 0, 2), (0, 0, 1), (0, 0, 2), (0, 2, 5), (0, 0, 6)]
+    [(7, 7, 0), (7, 0, 2), (7, 0, 1), (7, 0, 2), (7, 3, 5), (7, 0, 6)]
+]
+
+fn ShapePlan.ask_arabic(mut p: ShapePlan, has_rclt: bool) {
+    let arabic = p.script == "Arab"
+    p.add("stch", FOR_ALL)
+    p.pause(ACT_STRETCH)
+    p.add("ccmp", FOR_ALL | NOT_ZWJ)
+    p.add("locl", FOR_ALL | NOT_ZWJ)
+    p.pause(ACT_NONE)
+    for k in 0..7u64 {
+        p.add(SHAPES[k], NOT_ZWJ | (if arabic && k != 2 && k != 3 && k != 5 { SPARE } else { 0 }))
+        p.pause(ACT_NONE)
+    }
+    p.pause(ACT_NONE)
+    p.add("rlig", FOR_ALL | NOT_ZWJ | SPARE)
+    if arabic { p.pause(ACT_ARABIC) }
+    p.add("calt", FOR_ALL | NOT_ZWJ)
+    if !has_rclt { p.pause(ACT_NONE) }
+    p.add("liga", FOR_ALL | NOT_ZWJ)
+    p.add("clig", FOR_ALL | NOT_ZWJ)
+    p.add("mset", FOR_ALL | NOT_ZWJ)
+}
+
+fn joins_how(s: Letter) -> u64 {
+    if run_with(CHAIN_RUNS, 14, s.c) is .Some(at) { return shape_hex(CHAIN_RUNS, at + 12) }
+    if s.kind == KIND_MARK || s.kind == KIND_ENCLOSING_MARK || s.kind == KIND_FORMAT { 7 } else { 0 }
+}
+
+/// Picks for each letter the shape it has among its neighbours.
+fn mask_arabic(p: ShapePlan, mut r: LetterRow) {
+    let (state, before): (u64, Option<u64>) = (0, .None)
+    for i in 0..r.at.len() {
+        let how = joins_how(r.at[i])
+        r.at[i].act = NO_SHAPE
+        if how == 7 { continue }
+        let (past, now, next) = CHAIN[state][how]
+        if before is .Some(k) { if past != NO_SHAPE { r.at[k].act = past } }
+        r.at[i].act = now
+        before = .Some(i)
+        state = next
+    }
+    if p.script == "Mong" { for i in 1..r.at.len() { if r.at[i].c >= 0x180B && r.at[i].c <= 0x180D || r.at[i].c == 0x180F { r.at[i].act = r.at[i - 1].act } } }
+    let masks: Vec<u64> = []
+    for n in SHAPES { masks.push(p.mask_of(n)) }
+    for i in 0..r.at.len() { if r.at[i].act < NO_SHAPE { r.at[i].mask |= masks[r.at[i].act] } }
+}
+
+/// Signs that come right after the letter, before the others of their kind.
+priv const CLOSE_SIGNS: [u64; 14] = [0x654u64, 0x655, 0x658, 0x6DC, 0x6E3, 0x6E7, 0x6E8, 0x8CA, 0x8CB, 0x8CD, 0x8CE, 0x8CF, 0x8D3, 0x8F3]
+
+fn is_close_sign(c: u64) -> bool { for s in CLOSE_SIGNS { if s == c { return true } }; false }
+
+fn reorder_arabic(mut r: LetterRow, from: u64, end: u64) {
+    let (start, i) = (from, from)
+    for class in [220u64, 230] {
+        while i < end && r.at[i].class < class { i += 1 }
+        if i == end { return }
+        if r.at[i].class > class { continue }
+        let j = i
+        while j < end && r.at[j].class == class && is_close_sign(r.at[j].c) { j += 1 }
+        if i == j { continue }
+        r.merge(start, j)
+        for k in i..j {
+            r.lift(k, start)
+            r.at[start].class = if class == 220 { 25 } else { 26 }
+            start += 1
+        }
+        i = j
+    }
+}
+
+/// Letters that the stretching feature made many of.
+fn note_stretch(p: ShapePlan, mut r: LetterRow) {
+    if p.mask_of("stch") == 0 { return }
+    for i in 0..r.at.len() { if r.at[i].props & WAS_SPLIT != 0 { r.at[i].act = if r.at[i].part % 2 != 0 { STRETCH_MANY } else { STRETCH_FIXED } } }
+}
+
+fn four_hex(d: str, at: u64) -> u64 { shape_hex(d, at) * 256 + shape_hex(d, at + 2) }
+
+/// For fonts without features for Arabic: the letters that Unicode has for each shape.
+fn Shaping.arabic_by_chars(mut l: Shaping, f: FontFile, p: ShapePlan, mut r: LetterRow) {
+    if p.script != "Arab" { return }
+    for n in ["isol", "fina", "medi", "init"] { if p.feature(n) is .Some(t) { if t.in_gsub is .Some(_) || t.in_gpos is .Some(_) { return } } }
+    l.zwnj = true; l.zwj = true; l.per_syllable = false
+    let any = false
+    for k in 0..4u64 {
+        let mask = p.mask_of(["init", "medi", "fina", "isol"][k])
+        if mask == 0 { continue }
+        let swap: Map<u64, u64> = Map.new()
+        for n in 0..ARABIC_FORMS.len() / 16 {
+            let to = four_hex(ARABIC_FORMS, n * 16 + 4 * k)
+            let (a, b) = (f.glyph_of(0x621 + n), if to == 0 { 0 } else { f.glyph_of(to) })
+            if a != 0 && b != 0 && a != b && swap.lookup(a) is .None { swap.insert(a, b) }
+        }
+        if swap.is_empty() { continue }
+        any = true
+        r.start()
+        while r.i < r.at.len() {
+            if r.at[r.i].mask & mask != 0 && l.sees(f, r.at[r.i], 8) { if swap.lookup(r.at[r.i].g) is .Some(g) { l.become(f, mut r, g, 0, false, false) } }
+            r.next()
+        }
+        r.finish()
+    }
+    let mask = p.mask_of("rlig")
+    if mask == 0 { return }
+    for k in 0..3u64 {
+        let rules = [ARABIC_THREES, ARABIC_PAIRS, ARABIC_MARKS][k]
+        let flags: u64 = if k == 2 { 0 } else { 8 }
+        // The letters of each ligature, and what they become.
+        let sets: Vec<[u64; 4]> = []
+        for n in 0..rules.len() / 16 {
+            let g: [u64; 4] = [0, 0, 0, 0]
+            let good = true
+            for i in 0..4u64 {
+                let c = four_hex(rules, n * 16 + 4 * i)
+                if i == 2 && k != 0 { continue }
+                g[i] = f.glyph_of(c)
+                if g[i] == 0 { good = false }
+            }
+            if good { sets.push(g) }
+        }
+        if sets.is_empty() { continue }
+        any = true
+        l.mask = mask
+        r.start()
+        while r.i < r.at.len() {
+            let done = false
+            if r.at[r.i].mask & mask != 0 && l.sees(f, r.at[r.i], flags) {
+                for g in sets {
+                    if g[0] != r.at[r.i].g { continue }
+                    l.own = [g[1], g[2]]
+                    l.flags = flags
+                    let count: u64 = if k == 0 { 3 } else { 2 }
+                    if l.match_input(f, r, count, OWN_LIST, Kin { how: 0, at: 0 }) is .Some(m) {
+                        l.ligate(f, mut r, count, m.0, g[3], m.1)
+                        done = true
+                        break
+                    }
+                }
+            }
+            if !done { r.next() }
+        }
+        r.finish()
+    }
+    // Windows has rules of its own for fonts with letters in the order of its code page 1256.
+    if !any && std.os.windows() && f.glyph_of(0x627) == 199 && f.glyph_of(0x644) == 225 && f.glyph_of(0x649) == 236 && f.glyph_of(0x64A) == 237 && f.glyph_of(0x652) == 250 { l.failed = true }
+}
+
+fn is_word_kind(k: u64) -> bool { k == 2 || k == 3 || k == 6 || k == 7 || k >= 10 && k <= 15 || k >= 23 && k <= 26 }
+
+/// Stretches what stands over or under a word to the width of that word.
+fn FontFile.stretch(f: FontFile, mut r: LetterRow, asked: i64, loose: bool) {
+    let any = false
+    for s in r.at { if s.act == STRETCH_FIXED || s.act == STRETCH_MANY { any = true } }
+    if !any { return }
+    if !r.leftward { r.turn() }
+    let out: Vec<Letter> = []
+    let i = r.at.len()
+    while i > 0 {
+        if r.at[i - 1].act < STRETCH_FIXED { i -= 1; out.push(r.at[i].clone()); continue }
+        let (all, fixed, many, count) = (0i64, 0i64, 0i64, 0i64)
+        let end = i
+        while i > 0 && r.at[i - 1].act >= STRETCH_FIXED {
+            i -= 1
+            let wide = f.step_of(r.at[i].g, asked, loose)
+            if r.at[i].act == STRETCH_FIXED { fixed += wide } else { many += wide; count += 1 }
+        }
+        let start = i
+        let k = i
+        while k > 0 && r.at[k - 1].act < STRETCH_FIXED && (r.at[k - 1].is_mute() || is_word_kind(r.at[k - 1].kind)) { k -= 1; all += r.at[k].wide }
+        let (left, copies, lap) = (all - fixed, 0i64, 0i64)
+        if left > many && many > 0 { copies = left / many - 1 }
+        let short = left - many * (copies + 1)
+        if short > 0 && count > 0 {
+            copies += 1
+            let over = (copies + 1) * many - left
+            if over > 0 { lap = over / (copies * count); left = 0 }
+        }
+        let x = left / 2
+        k = end
+        while k > start {
+            k -= 1
+            let wide = f.step_of(r.at[k].g, asked, loose)
+            let times = if r.at[k].act == STRETCH_MANY { 1 + copies } else { 1 }
+            r.at[k].wide = 0
+            for n in 0..times {
+                if r.leftward { x -= wide; if n > 0 { x += lap } }
+                r.at[k].right = x
+                out.push(r.at[k].clone())
+                if !r.leftward { x += wide; if n > 0 { x -= lap } }
+            }
+        }
+    }
+    r.at = move out
+    r.turn()
+    if !r.leftward { r.turn() }
+}

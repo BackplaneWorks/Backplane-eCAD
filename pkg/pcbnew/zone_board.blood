@@ -2384,10 +2384,14 @@ pub fn drops_after_edit(before: pcbnew.board.Board, after: pcbnew.board.Board, p
         anchors.push(move on)
     }
     let gone: Map<str, u64> = Map.new()
+    let gone_ids: Set<str> = Set.new()
     for k in 0..old.len() {
         let stale = false
         for j in anchors[k] { if tracks.contains(a.items[j].uuid) || places.contains(a.items[j].uuid) { stale = true } }
         if stale {
+            // One that the edit has written itself is still known by its id, whatever its net is called now.
+            let id = a.items[old[k]].uuid
+            if !id.is_empty() { let _ = gone_ids.insert(id.lower()); continue }
             let key = drop_key(a, old[k])
             gone.insert(key.clone(), (gone.lookup(key) ?? 0) + 1)
         }
@@ -2395,6 +2399,7 @@ pub fn drops_after_edit(before: pcbnew.board.Board, after: pcbnew.board.Board, p
     let now = drop_items(b)
     let kept: Vec<bool> = []
     for d in now {
+        if !b.items[d].uuid.is_empty() { kept.push(!gone_ids.contains(b.items[d].uuid.lower())); continue }
         let key = drop_key(b, d)
         let left = gone.lookup(key) ?? 0
         if left > 0 { gone.insert(key, left - 1) }

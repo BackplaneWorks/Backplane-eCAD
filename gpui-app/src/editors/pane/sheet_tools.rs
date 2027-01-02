@@ -184,7 +184,8 @@ impl KicadBloodPane {
         if file.exists() || !self.hierarchy.new_files.iter().any(|f| f == file) {
             return Ok(());
         }
-        project::make_schematic(file)?;
+        let of = self.open_trees().find_map(|t| above(t, t.nodes.iter().find(|n| is_file(&n.file, file))?)).map(Path::to_owned);
+        project::make_schematic(file, of.as_deref())?;
         self.hierarchy.new_files.retain(|f| f != file);
         self.reread_tree()
     }

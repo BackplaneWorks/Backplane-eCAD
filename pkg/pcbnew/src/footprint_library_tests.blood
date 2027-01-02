@@ -96,3 +96,61 @@ test "saving follows the tables and never replaces by accident" {
         assert save(r).error.contains("not found on board")
     }
 }
+
+// A dimension, a barcode, a picture and a table on a footprint at (10, 20), turned by 90 degrees.
+priv fn drawn(version: str, side: str) -> str {
+    let s = "(footprint \"L:R\" (layer \"$side.Cu\") (uuid \"u1\") (at 10 20 90) "
+    if version == "20261031" { s = s.replace("(at 10 20 90)", "(transform (translate 10 20) (rotate 90) (scale 1 1))") }
+    s.push("(dimension (type aligned) (layer \"$side.Fab\") (uuid \"d\") (pts (xy 11 20) (xy 11 16)) (height 1) (format (prefix \"\") (suffix \"\") (units 2) (units_format 1) (precision 1)) ")
+    s.push("(style (thickness 0.1) (arrow_length 1) (text_position_mode 2) (extension_height 0.5) (extension_offset 0.5)) ")
+    s.push("(gr_text \"?\" (at 12 20 90) (layer \"$side.Fab\") (uuid \"dt\") (effects (font (size 1 1) (thickness 0.15))))) ")
+    s.push("(barcode (at 11 18 120) (layer \"$side.SilkS\") (size 3 3) (text \"A\") (uuid \"b\")) ")
+    s.push("(image (at 11 18) (layer \"Dwgs.User\") (scale 2) (data \"QUJD\") (uuid \"i\")) ")
+    s.push("(table (column_count 3) (uuid \"t\") (layer \"$side.Fab\") (column_widths 1 2 3) (row_heights 1) (cells ")
+    for c in [("a", "0", "3", "2"), ("b", "1", "3", "0"), ("c", "3", "6", "1")] {
+        s.push("(table_cell \"${c.0}\" (start ${c.1} 0) (end ${c.2} 1) (span ${c.3} 1) (layer \"$side.Fab\") (uuid \"${c.0}\") (effects (font (size 1 1)))) ")
+    }
+    s.push(")))")
+    s
+}
+
+priv fn places(t: kicad_sexpr.Tree, kind: str, name: str) -> str {
+    let out = ""
+    let p = (t.find(kind) ?? t).find(name) ?? t
+    for i in 1..p.items().len() { out.push("${p.arg(i - 1)} ") }
+    out
+}
+
+test "what stands in board coordinates comes into the footprint's own" {
+    let t = only(entry(drawn("20260206", "F"), 20260206, "10.0", "N", .None)?)
+    let d = t.find("dimension") ?? t
+    let pts = d.find("pts") ?? t
+    assert pts.items()[1].arg(0) == "0" && pts.items()[1].arg(1) == "1" && pts.items()[2].arg(0) == "4" && pts.items()[2].arg(1) == "1"
+    assert d.value("height", 0) == "1" && places(d, "gr_text", "at") == "0 2 0 " && (d.find("gr_text") ?? t).arg(0) == "4.0 mm"
+    assert places(t, "barcode", "at") == "2 1 30 " && places(t, "image", "at") == "2 1 " && ((t.find("image") ?? t).find("rotate")).is_none()
+    assert places(t, "table", "column_widths") == "1 2 3 "
+}
+
+test "the text of a dimension has its own place in the newer formats" {
+    let whole = only(entry(drawn("20261031", "F"), 20261031, "10.99", "N", .None)?)
+    let t = whole.find("footprint") ?? whole
+    assert places(t.find("dimension") ?? t, "gr_text", "at") == "12 20 0 "
+}
+
+test "what is drawn on the back comes to the front" {
+    let asked = false
+    entry(drawn("20260206", "B"), 20260206, "10.0", "N", .None) catch { Refused.Unsupported { what } => { asked = what == "picture"; "" }, _ => "" }
+    assert asked
+    let t = only(entry_with(drawn("20260206", "B"), 20260206, "10.0", "N", .None, |p: str| if p == "QUJD" { .Some(Over { packed: "REVG", grown: 1.5 }) } else { .None })?)
+    let d = t.find("dimension") ?? t
+    let pts = d.find("pts") ?? t
+    assert pts.items()[1].arg(1) == "-1" && pts.items()[2].arg(0) == "4" && d.value("height", 0) == "-1" && d.value("layer", 0) == "F.Fab"
+    assert places(d, "gr_text", "at") == "0 -2 0 " && ((d.find("gr_text") ?? t).find("effects") ?? t).value("justify", 0) == "mirror"
+    assert places(t, "barcode", "at") == "2 -1 150 " && places(t, "barcode", "layer") == "F.SilkS "
+    assert places(t, "image", "at") == "2 -1 " && ((t.find("image") ?? t).find("rotate")).is_none() && places(t, "image", "data") == "REVG " && places(t, "image", "scale") == "3 "
+    assert places(t, "table", "column_widths") == "3 2 1 "
+    // A merged cell stays in front of the one it covers.
+    let order = ""
+    for c in ((t.find("table") ?? t).find("cells") ?? t).items() { order.push(c.arg(0)) }
+    assert order == "cab"
+}

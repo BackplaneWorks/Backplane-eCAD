@@ -59,9 +59,11 @@ const EPC_OWNED_POINT: u8 = 5
 const EPC_SHAPE: u8 = 6
 const EPC_OWNED_SHAPE: u8 = 7
 const EPC_MEMBER: u8 = 8
+/// Designs, projects and what a project lists. They stand in no design, but KiCad reads them wherever they are named.
+const EPC_OUTER: u8 = 9
 
+/// Further down only KiCad reads, but for the corners of an old outline, which stand in each other.
 const EPC_DEEPEST: u64 = 6000
-/// With the corners of an old outline, which stand in each other, KiCad goes down to here.
 const EPC_LONGEST: u64 = 100000
 const EPC_NEWEST: i64 = 30001
 const EPC_ALWAYS: i64 = 0x7fffffff
@@ -105,13 +107,40 @@ fn epc_kin(class: str) -> u8 {
         | "CPinNameInstance" | "CPinNumberInstance" | "CSymbolName" | "CSymbolNameOrigin"
         | "CSymbolInstance" | "CComponentInstance" | "CPadInstance" | "CCopperInstance" | "CNet" | "CNetName" | "CNode" | "CConnection" | "CConnectPoint"
         | "CJunction" | "CCopperTerminal" | "CVia" | "CBusTerminal" | "CBus" | "CBoard" | "CSheet" | "CNameChange" => EPC_ITEM,
+        "CPcbDesign" | "CScmDesign" | "CProject" | "CProjectItem" => EPC_OUTER,
         _ => 0,
     }
 }
 
+/// The bytes of an archive. After a read past the end every other gives nothing; `at` and `want` tell of the first.
+struct EpcBytes { d: Vec<u8>, pos: u64 = 0, bad: bool = false, at: u64 = 0, want: u64 = 0 }
+
+fn EpcBytes.left(r: EpcBytes) -> u64 { r.d.len() - r.pos }
+
+/// Whether `n` more bytes are there.
+fn EpcBytes.has(mut r: EpcBytes, n: u64) -> bool {
+    if r.bad { return false }
+    if r.left() >= n { return true }
+    r.bad = true
+    r.at = r.pos
+    r.want = n
+    false
+}
+
+fn EpcBytes.uint(mut r: EpcBytes, n: u64) -> u64 {
+    if !r.has(n) { return 0 }
+    r.pos += n
+    little(r.d, r.pos - n, n)
+}
+
+fn EpcBytes.byte(mut r: EpcBytes) -> u64 { r.uint(1) }
+fn EpcBytes.word(mut r: EpcBytes) -> u64 { r.uint(2) }
+fn EpcBytes.long(mut r: EpcBytes) -> i64 { let v = r.uint(4).to_i64(); if v >= 0x80000000 { v - 0x100000000 } else { v } }
+fn EpcBytes.skip(mut r: EpcBytes, n: u64) { if r.has(n) { r.pos += n } }
+
 /// The design a file holds, with its objects.
 struct Epc {
-    r: Reader
+    r: EpcBytes
     all: Vec<EpcItem> = []
     /// What a number in the file stands for: the class, its schema, and the object, 0 for the class itself.
     load: Vec<(str, u64, u64)> = []
@@ -122,6 +151,17 @@ struct Epc {
     version: i64 = 0
     product: i64 = 1
     deep: u64 = 0
+    /// The objects whose fields are being read, the innermost last: what class and where each starts.
+    within: Vec<(str, u64)> = []
+    /// A board, with what only boards have.
+    pcb: bool = false
+    top: EpcTop = EpcTop {}
+}
+
+/// What a design has: most are lists.
+struct EpcTop {
+    version: i64 = 0
+    product: i64 = 1
     coppers: u64 = 0
     symbols: u64 = 0
     nets: u64 = 0
@@ -130,8 +170,6 @@ struct Epc {
     buses: u64 = 0
     text_style: u64 = 0
     upright: bool = false
-    /// A board, with what only boards have.
-    pcb: bool = false
     areas: u64 = 0
     boards: u64 = 0
     layers: u64 = 0
@@ -146,41 +184,55 @@ struct Epc {
     settings: Vec<i64> = []
 }
 
-/// Whether Easy-PC's file type is that of a schematic.
-pub fn is_easypc_sch(data: [u8]) -> bool {
-    if !is_compound(data) { return false }
-    let c = open_compound(data.to_vec()) catch { _ => return false }
-    epc_file_type(c) == "Schematic Design"
-}
-
 /// Whether it is a project that can be read here.
 pub fn is_easypc_project(data: [u8]) -> bool { let _ = read_epc_project(data.to_vec()) catch { _ => return false }; true }
-
-fn epc_file_type(c: Compound) -> str {
-    let raw = c.stream("\u{5}FileType") ?? return ""
-    let n: u64 = 0
-    while n < raw.len() && raw[n] != '\n' { n += 1 }
-    narrow(raw[0..n])
-}
 
 const EPC_HIGH: [u64; 32] = [0x20ac, 0, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0, 0x17d, 0,
     0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0, 0x17e, 0x178]
 
-/// Windows-1252. Bytes without a letter there are left to KiCad.
-fn epc_ansi(d: [u8]) -> str fails { Broken } {
+/// Windows-1252. With a byte that has no letter there KiCad keeps nothing.
+fn epc_ansi(d: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(d.len())
     for b in d {
         let u = b.to_u64()
-        if u >= 0x80 && u < 0xa0 { u = EPC_HIGH[u - 0x80] }
-        if u == 0 { fail broken("") }
+        if u >= 0x80 && u < 0xa0 { u = EPC_HIGH[u - 0x80]; if u == 0 { return "" } }
         put_letter(mut out, u)
     }
     out.into_str_lossy()
 }
 
+/// Two bytes a letter, zeros too. With half a pair KiCad keeps nothing.
+fn epc_wide(d: [u8]) -> str {
+    if broken_wide(d, 0, d.len()) { return "" }
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let k: u64 = 0
+    while k + 1 < d.len() {
+        let u = little(d, k, 2)
+        k += 2
+        if u >= 0xd800 && u < 0xdc00 { u = 0x10000 + ((u - 0xd800) << 10) + (little(d, k, 2) - 0xdc00); k += 2 }
+        put_letter(mut out, u)
+    }
+    out.into_str_lossy()
+}
+
+/// What KiCad's messages show of a word: all before the first zero.
+fn epc_said(s: str) -> str {
+    for k in 0..s.len() { if s.byte(k) == 0 { return s[0..k].clone() } }
+    s.clone()
+}
+
 // ---- the stream
 
-fn Epc.ok(e: Epc) fails { Broken } { if e.r.bad { fail broken("") } }
+/// What is wrong, in KiCad's words, with the object it is in.
+fn Epc.wrong(e: Epc, what: str) -> Broken {
+    if e.within.is_empty() { return broken(what) }
+    let (class, from) = e.within[e.within.len() - 1].clone()
+    broken("$class at offset 0x${epc_hex(from)}: $what")
+}
+
+fn Epc.ok(e: Epc) fails { Broken } {
+    if e.r.bad { fail e.wrong("Easy-PC archive ends at offset ${e.r.at}, ${e.r.want - (e.r.d.len() - e.r.at)} bytes short of a ${e.r.want} byte read.") }
+}
 
 fn Epc.flag(mut e: Epc) -> bool { if e.byte_flags { e.r.byte() != 0 } else { e.r.uint(4) != 0 } }
 fn Epc.yes(mut e: Epc) -> bool { e.r.byte() != 0 }
@@ -204,12 +256,10 @@ fn Epc.word(mut e: Epc) -> str fails { Broken } {
         if n == 0xffff { n = e.r.uint(4) }
     }
     let bytes = if wide { 2 * n } else { n }
-    if e.r.bad || e.r.left() < bytes { fail broken("") }
     let at = e.r.pos
-    e.r.pos += bytes
-    if !wide { return epc_ansi(e.r.d[at..at + bytes])? }
-    for k in 0..n { if little(e.r.d, at + 2 * k, 2) == 0 { fail broken("") } }
-    wide_text(e.r.d, at, bytes)
+    e.r.skip(bytes)
+    e.ok()?
+    if wide { epc_wide(e.r.d[at..at + bytes]) } else { epc_ansi(e.r.d[at..at + bytes]) }
 }
 
 fn Epc.words(mut e: Epc, n: u64) fails { Broken } { for _ in 0..n { let _ = e.word()? } }
@@ -232,7 +282,7 @@ fn Epc.skip(mut e: Epc, fields: str) fails { Broken } {
                 's' => { let _ = e.word()? },
                 'o' => { let _ = e.object()? },
                 'a' => e.counted(4),
-                _ => fail broken(""),
+                _ => fail unread("it has an item that is not known"),
             }
         }
     }
@@ -244,17 +294,28 @@ fn Epc.rows(mut e: Epc, v: i64, rows: [(i64, i64, str)]) fails { Broken } {
     for row in rows { if v >= row.0 && v <= row.1 { e.skip(row.2)? } }
 }
 
+/// Skips `first` bytes, and `more` for every version that `v` is above.
+fn Epc.gaps(mut e: Epc, v: i64, first: u64, more: [(i64, u64)]) {
+    e.r.skip(first)
+    for (than, n) in more { if v > than { e.r.skip(n) } }
+}
+
 fn Epc.object(mut e: Epc) -> u64 fails { Broken } {
-    let from = e.r.pos
     let (k, fresh) = e.named_next()?
-    if !fresh { return k }
-    e.all[k].from = from
+    if fresh { e.loaded(k)? }
+    k
+}
+
+/// Reads the fields of an object the file has just named.
+fn Epc.loaded(mut e: Epc, k: u64) fails { Broken } {
     let before = e.schema
     e.schema = e.all[k].schema
     e.fill(k, false)?
     e.schema = before
-    k
 }
+
+/// The object is not of a class that may be there.
+fn Epc.stranger(e: Epc, k: u64) -> Broken { e.wrong("Easy-PC object '${e.all[k].class}' at offset ${e.all[k].from} is not of the class required there.") }
 
 fn epc_hex(n: u64) -> str {
     let digit = "0123456789ABCDEF"[n % 16..n % 16 + 1]
@@ -263,6 +324,7 @@ fn epc_hex(n: u64) -> str {
 
 /// The object the file names next, and whether its fields follow now.
 fn Epc.named_next(mut e: Epc) -> (u64, bool) fails { Broken } {
+    let from = e.r.pos
     let short = e.r.word()
     let tag = short
     let class = ""
@@ -271,24 +333,28 @@ fn Epc.named_next(mut e: Epc) -> (u64, bool) fails { Broken } {
     if short == 0xffff {
         schema = e.r.word()
         let n = e.r.word()
-        if n >= 64 || e.r.bad || e.r.left() < n { fail broken("") }
-        class = narrow(e.r.d[e.r.pos..e.r.pos + n])
-        e.r.pos += n
-        if epc_kin(class) == 0 { fail broken("") }
+        if n >= 64 { fail e.wrong("Easy-PC class name of $n bytes at offset $from.") }
+        let at = e.r.pos
+        e.r.skip(n)
+        e.ok()?
+        class = std.text.from_utf8_slice(e.r.d[at..at + n]) ?? ""
+        if epc_kin(class) == 0 { fail e.wrong("Unsupported Easy-PC object '${epc_said(class)}' at offset $from.") }
         e.load.push((class.clone(), schema, 0))
     } else if tag & 0x80000000 != 0 {
         let at = tag & 0x7fffffff
-        if at == 0 || at >= e.load.len() || e.load[at].2 != 0 { fail broken("") }
+        e.ok()?
+        if at == 0 || at >= e.load.len() || e.load[at].2 != 0 { fail e.wrong("Easy-PC class reference to slot $at at offset $from is not a class.") }
         class = e.load[at].0.clone()
         schema = e.load[at].1
     } else {
         e.ok()?
         if tag == 0 { return (0, false) }
-        if tag >= e.load.len() || e.load[tag].2 == 0 { fail broken("") }
+        if tag >= e.load.len() || e.load[tag].2 == 0 { fail e.wrong("Easy-PC object reference to slot $tag at offset $from is not an object.") }
         return (e.load[tag].2, false)
     }
-    e.ok()?
+    if e.within.len() + 1 > EPC_LONGEST { fail e.wrong("Easy-PC archive nests deeper than $EPC_LONGEST objects at offset $from.") }
     let k = e.made(class, schema)
+    e.all[k].from = from
     // The object has its number before its fields come, which may name it.
     e.load.push((class.clone(), schema, k))
     (k, true)
@@ -302,6 +368,7 @@ fn Epc.made(mut e: Epc, class: str, schema: u64) -> u64 {
 /// An object inside another one, without a number.
 fn Epc.inside(mut e: Epc, class: str, owned: bool) -> u64 fails { Broken } {
     let k = e.made(class, 0)
+    e.all[k].from = e.r.pos
     e.fill(k, owned)?
     k
 }
@@ -309,7 +376,7 @@ fn Epc.inside(mut e: Epc, class: str, owned: bool) -> u64 fails { Broken } {
 /// An object that must be of class `class`, or none.
 fn Epc.only(mut e: Epc, class: str) -> u64 fails { Broken } {
     let k = e.object()?
-    if k != 0 && e.all[k].class != class { fail broken("") }
+    if k != 0 && e.all[k].class != class { fail e.stranger(k) }
     k
 }
 
@@ -329,7 +396,8 @@ fn Epc.run(mut e: Epc) -> Vec<u64> fails { Broken } {
 /// The version that says which fields object `k` has.
 fn Epc.format(e: Epc, k: u64) -> i64 fails { Broken } {
     let at = k
-    for _ in 0..1024 {
+    let items: u64 = 0
+    while true {
         let kind = e.all[at].class.clone()
         match kind { "CSymbol" | "CScmComponent" | "CPcbComponent" => return e.all[at].format, _ => {} }
         let up = e.all[at].parent
@@ -338,6 +406,8 @@ fn Epc.format(e: Epc, k: u64) -> i64 fails { Broken } {
             EPC_ITEM => {
                 if up == 0 { return e.version }
                 if above != EPC_ITEM && above != EPC_OWNED_POINT && above != EPC_OWNED_SHAPE { return e.reading }
+                if items > 1024 { fail e.wrong("Easy-PC ${e.all[at].class} at offset ${e.all[at].from} has a cyclic parent chain.") }
+                items += 1
             },
             EPC_LIST => {
                 if up == 0 { return e.version }
@@ -355,23 +425,27 @@ fn Epc.format(e: Epc, k: u64) -> i64 fails { Broken } {
         }
         at = up
     }
-    fail broken("")
+    0
 }
 
 /// The version an item brings along; it holds for what comes after it.
 fn Epc.versioned(mut e: Epc, k: u64) fails { Broken } {
-    let v = if e.schema < 2 { 0i64 } else { e.long() }
-    if v > EPC_NEWEST { fail broken("") }
+    let v = if e.schema < 2 { 0i64 } else { e.newest()? }
     e.all[k].format = v
     e.reading = v
     e.byte_flags = v > 7999
     e.item(k)?
     if e.all[k].format == 0 {
-        v = e.long()
-        if v > EPC_NEWEST { fail broken("") }
+        v = e.newest()?
         e.all[k].format = v
         e.reading = v
     }
+}
+
+fn Epc.newest(mut e: Epc) -> i64 fails { Broken } {
+    let v = e.long()
+    if v > EPC_NEWEST { fail e.wrong("Easy-PC item format $v at offset ${e.r.pos} is too new.") }
+    v
 }
 
 fn Epc.item(mut e: Epc, k: u64) fails { Broken } {
@@ -386,8 +460,11 @@ fn Epc.item(mut e: Epc, k: u64) fails { Broken } {
 // ---- the classes
 
 fn Epc.fill(mut e: Epc, k: u64, owned: bool) fails { Broken } {
+    e.ok()?
+    if e.within.len() + 1 > EPC_LONGEST { fail e.wrong("Easy-PC archive nests deeper than $EPC_LONGEST objects at offset ${e.r.pos}.") }
     e.deep += 1
-    if e.deep > EPC_DEEPEST { fail broken("") }
+    if e.deep > EPC_DEEPEST { fail unread("its items contain each other too deeply") }
+    e.within.push((e.all[k].class.clone(), e.all[k].from))
     match e.all[k].kin {
         EPC_LIST => e.list(k)?,
         EPC_ARRAY => {
@@ -399,6 +476,11 @@ fn Epc.fill(mut e: Epc, k: u64, owned: bool) fails { Broken } {
         EPC_SHAPE => { let v = e.shape_format; e.outline(k, v)? },
         EPC_OWNED_SHAPE => e.owned_shape(k)?,
         EPC_MEMBER => e.member(k, owned)?,
+        EPC_OUTER => match e.all[k].class {
+            "CProjectItem" => e.project_item(k)?,
+            "CProject" => { let _ = e.project()? },
+            _ => { let had = e.top.clone(); e.design()?; e.top = had },
+        },
         _ => {
             match e.all[k].class {
                 "CSymbol" => e.symbol(k)?,
@@ -409,6 +491,7 @@ fn Epc.fill(mut e: Epc, k: u64, owned: bool) fails { Broken } {
         },
     }
     e.ok()?
+    let _ = (try e.within.pop()).ok()
     e.deep -= 1
 }
 
@@ -460,11 +543,14 @@ fn Epc.point(mut e: Epc, k: u64) fails { Broken } {
         if e.shape_format < 3 {
             e.all[at].linked = true
             let (o, fresh) = e.named_next()?
-            if o != 0 && !e.is_point(o) { fail broken("") }
+            if o != 0 && !e.is_point(o) {
+                if fresh { e.loaded(o)? }
+                fail e.stranger(o)
+            }
             e.all[at].next = o
             if fresh {
                 open.push((at, e.schema))
-                if e.deep + open.len() > EPC_LONGEST { fail broken("") }
+                e.within.push((e.all[o].class.clone(), e.all[o].from))
                 e.schema = e.all[o].schema
                 at = o
                 continue
@@ -476,6 +562,7 @@ fn Epc.point(mut e: Epc, k: u64) fails { Broken } {
             if e.all[at].class == "CTrackSegment" { let o = e.object()?; e.all[at].style = o; let _ = e.flag() }
             e.ok()?
             let (up, schema) = open.pop() ?? return
+            let _ = (try e.within.pop()).ok()
             at = up
             e.schema = schema
         }
@@ -543,7 +630,7 @@ fn Epc.member(mut e: Epc, k: u64, owned: bool) fails { Broken } {
         "CRoutingParameters" => if v >= 3000 { e.counted(8) } else { e.skip(if v >= 0x839 { "i6 b6 i4" } else { "i6" })? },
         "CPlacementParameters" => if v > 0x1f41 { e.pieces(4) } else { e.skip("b4 i4")? },
         "CManufactureData" => if v >= 10000 { let n = e.count(); e.words(n)?; e.counted(4) },
-        "CCheckParameters" => e.counted(8),
+        "CCheckParameters" => for _ in 0..e.count() { e.r.skip(4); e.r.skip(4); e.ok()? },
         "CDesignColours" => {
             if v > 17999 {
                 e.pieces(8)
@@ -553,7 +640,7 @@ fn Epc.member(mut e: Epc, k: u64, owned: bool) fails { Broken } {
         },
         _ => {
             e.pieces(4)
-            if v > 8999 { let _ = e.word()?; for _ in 0..e.count() { let n = e.long(); e.ok()?; e.settings.push(n) } }
+            if v > 8999 { let _ = e.word()?; for _ in 0..e.count() { let n = e.long(); e.ok()?; e.top.settings.push(n) } }
             e.rows(v, [(13000, EPC_ALWAYS, "1"), (14000, EPC_ALWAYS, "s"), (0x36b2, EPC_ALWAYS, "s"), (17000, EPC_ALWAYS, "s")])?
             if v > 17999 { e.skip(EPC_THERMAL)? }
             if v >= 22000 { e.r.skip(4) }
@@ -567,8 +654,8 @@ fn Epc.member(mut e: Epc, k: u64, owned: bool) fails { Broken } {
     }
 }
 
-fn Epc.setting(e: Epc, k: u64) -> i64 { if k < e.settings.len() { e.settings[k] } else { 0 } }
-fn Epc.set_setting(mut e: Epc, k: u64, n: i64) { while e.settings.len() <= k { e.settings.push(0) }; e.settings[k] = n }
+fn Epc.setting(e: Epc, k: u64) -> i64 { if k < e.top.settings.len() { e.top.settings[k] } else { 0 } }
+fn Epc.set_setting(mut e: Epc, k: u64, n: i64) { while e.top.settings.len() <= k { e.top.settings.push(0) }; e.top.settings[k] = n }
 
 fn Epc.colours(mut e: Epc, v: i64) fails { Broken } {
     e.rows(v, [(0, EPC_ALWAYS, "i2 b i6"), (9000, EPC_ALWAYS, "i"), (0, EPC_ALWAYS, "b i b i b i5 b i b8"), (0, 0x837, "b"), (0x838, EPC_ALWAYS, "b2"),
@@ -607,7 +694,7 @@ fn Epc.wiring(mut e: Epc, k: u64) -> bool fails { Broken } {
                 let own = e.object()?
                 e.all[k].style = own
             }
-            e.r.skip(8 + (if v > 15000 { 4 } else { 0 }) + (if v > 22999 { 4 } else { 0 }) + (if v > 23999 { 12 } else { 0 }))
+            e.gaps(v, 8, [(15000, 4), (22999, 4), (23999, 12)])
         },
         "CCopperInstance" => e.skip("o")?,
         "CNet" => {
@@ -713,7 +800,7 @@ fn Epc.symbol_instance(mut e: Epc, k: u64, v: i64) fails { Broken } {
     if v < 3000 { return }
     e.all[k].shown = e.flag()
     let _ = e.flag()
-    e.r.skip((if v > 17999 { 8 } else { 0 }) + (if v > 23999 { 4 } else { 0 }))
+    e.gaps(v, 0, [(17999, 8), (23999, 4)])
 }
 
 fn Epc.is_text(e: Epc, k: u64) -> bool {
@@ -827,12 +914,12 @@ fn Epc.styling(mut e: Epc, k: u64) -> bool fails { Broken } {
             if v > 8999 { nums[3] = if e.flag() { 1 } else { 0 }; nums[4] = e.long() }
             if v > 12000 {
                 for i in 5..8u64 { nums[i] = e.long() }
-                if e.yes() && nums[5] != 0 { fail broken(if e.pcb && !e.r.bad { "CPadStyle at offset 0x${epc_hex(e.all[k].from)}: Unsupported Easy-PC turned slot in pad style '$name'." } else { "" }) }
+                if e.yes() && nums[5] != 0 { e.ok()?; fail e.wrong("Unsupported Easy-PC turned slot in pad style '${epc_said(name)}'.") }
             }
             e.all[k].name = name
             e.all[k].nums = nums
             e.all[k].pads = own
-            e.r.skip((if v > 17999 { 4 } else { 0 }) + (if v > 23999 { 4 } else { 0 }))
+            e.gaps(v, 0, [(17999, 4), (23999, 4)])
         },
         "CPadStyleException" => {
             let layer = e.object()?
@@ -841,7 +928,7 @@ fn Epc.styling(mut e: Epc, k: u64) -> bool fails { Broken } {
             if v > 10000 { nums[3] = e.long() }
             e.all[k].label = layer
             e.all[k].nums = nums
-            e.r.skip((if v > 17999 { 4 } else { 0 }) + (if v > 23999 { 4 } else { 0 }))
+            e.gaps(v, 0, [(17999, 4), (23999, 4)])
         },
         "CLayerType" => {
             let name = e.word()?
@@ -857,7 +944,7 @@ fn Epc.styling(mut e: Epc, k: u64) -> bool fails { Broken } {
         "CLayer" => e.layer(k, v)?,
         "CLayerSpan" => {
             e.layer(k, v)?
-            for _ in 0..2u64 { let o = e.object()?; if o != 0 && e.all[o].class != "CLayer" && e.all[o].class != "CLayerSpan" { fail broken("") } }
+            for _ in 0..2u64 { let o = e.object()?; if o != 0 && e.all[o].class != "CLayer" && e.all[o].class != "CLayerSpan" { fail e.stranger(o) } }
         },
         "CNetClass" => {
             let name = e.word()?
@@ -974,7 +1061,7 @@ fn Epc.other(mut e: Epc, k: u64) fails { Broken } {
                 e.all[k].pads = copper
                 if v > 11000 { e.all[k].size = e.long() }
                 if v > 8999 {
-                    e.r.skip(if v >= 12008 { 5 } else { 4 })
+                    e.gaps(v, 4, [(12007, 1)])
                     if v > 12999 { let name = e.word()?; e.all[k].name = name }
                 }
             }
@@ -1100,7 +1187,7 @@ fn Epc.other(mut e: Epc, k: u64) fails { Broken } {
             e.all[k].pads = board
             e.all[k].shape = sheet
         },
-        _ => fail broken(""),
+        _ => fail unread("it has an item that is not known"),
     }
 }
 
@@ -1124,6 +1211,7 @@ fn Epc.symbol(mut e: Epc, k: u64) fails { Broken } {
         // The place of an old symbol's name is the one for its values.
         let origin = e.made("CSymbolNameOrigin", 0)
         if v > 2999 { e.load.push(("CSymbolNameOrigin", 0, origin)) }
+        e.all[origin].from = e.r.pos
         e.fill(origin, false)?
         let place = e.made("CValuePosition", 0)
         e.all[place].x = e.all[origin].x
@@ -1164,7 +1252,7 @@ fn Epc.scm_part(mut e: Epc, k: u64) fails { Broken } {
     e.all[k].more = about
     if v > 4999 { e.r.skip(4) }
     if v > 15001 { let _ = e.word()?; e.r.skip(1) }
-    e.r.skip((if v > 16999 { 4 } else { 0 }) + (if v > 21999 { 1 } else { 0 }))
+    e.gaps(v, 0, [(16999, 4), (21999, 1)])
     e.all[k].format = EPC_NEWEST
 }
 
@@ -1183,51 +1271,52 @@ fn Epc.pcb_part(mut e: Epc, k: u64) fails { Broken } {
     e.all[k].format = EPC_NEWEST
 }
 
-/// The whole design, up to the last byte of the stream.
-fn read_epc(move data: Vec<u8>, pcb: bool = false) -> Epc fails { Broken } {
-    let e = Epc { r: Reader { d: data }, pcb }
-    e.all.push(EpcItem { class: "" })
-    e.load.push(("", 0, 0))
+fn Epc.design(mut e: Epc) fails { Broken } {
+    e.top = EpcTop {}
     for _ in 0..e.r.uint(4) { let _ = e.object()? }
+    let at = e.r.pos
     let v = e.long()
-    if v > EPC_NEWEST && !(v >= 30000 && v < 31000) { fail broken("") }
+    if v > EPC_NEWEST && !(v >= 30000 && v < 31000) { fail e.wrong("Easy-PC design format $v at offset $at is too new.") }
     e.version = v
     e.byte_flags = v > 7999
-    if v >= 0x1f44 { e.product = e.long() }
+    let product = if v >= 0x1f44 { e.long() } else { 1 }
+    e.product = product
+    e.top.version = v
+    e.top.product = product
     e.skip(if v < 0x834 { "i4 b i" } else { "i4" })?
-    e.areas = e.object()?
-    e.boards = e.object()?
-    e.coppers = e.object()?
+    e.top.areas = e.object()?
+    e.top.boards = e.object()?
+    e.top.coppers = e.object()?
     if v > 2999 { e.skip("o")? }
-    e.layers = e.object()?
+    e.top.layers = e.object()?
     if v > 0x2713 { e.skip("o")? }
-    e.classes = e.object()?
-    e.symbols = e.object()?
-    e.nets = e.object()?
-    e.pads = e.object()?
+    e.top.classes = e.object()?
+    e.top.symbols = e.object()?
+    e.top.nets = e.object()?
+    e.top.pads = e.object()?
     e.skip("o")?
-    e.texts = e.object()?
+    e.top.texts = e.object()?
     e.skip("o")?
-    e.spacings = e.object()?
+    e.top.spacings = e.object()?
     e.skip("o3")?
-    e.parts = e.object()?
+    e.top.parts = e.object()?
     e.skip("o")?
     let set = e.only("CDefaults")?
-    e.defaults = set
-    if set != 0 { e.text_style = e.all[set].style }
+    e.top.defaults = set
+    if set != 0 { e.top.text_style = e.all[set].style }
     e.skip("o3")?
-    e.buses = e.object()?
+    e.top.buses = e.object()?
     e.skip("o")?
     e.skip(if v < 0x835 { "i3 o2" } else { "i o2" })?
-    e.isolation = e.long()
+    e.top.isolation = e.long()
     if v > 3999 { e.r.skip(8) }
-    e.relief = e.long()
+    e.top.relief = e.long()
     if v > 15000 { e.r.skip(4) }
-    if v > 0x3e81 { e.slanted = e.yes() }
+    if v > 0x3e81 { e.top.slanted = e.yes() }
     e.r.skip(4)
     if v > 0x7d5 { e.skip("b i2")? }
-    if v > 0x835 { e.groups = e.object()? }
-    if v > 2999 { e.skip("s b o")?; e.upright = e.flag() }
+    if v > 0x835 { e.top.groups = e.object()? }
+    if v > 2999 { e.skip("s b o")?; e.top.upright = e.flag() }
     if v >= 0x2713 { e.skip("o")? }
     e.rows(v, [(12000, EPC_ALWAYS, "o"), (16000, EPC_ALWAYS, "o2"), (17000, EPC_ALWAYS, "o"), (22000, EPC_ALWAYS, "o"), (0x6d62, EPC_ALWAYS, "s"),
         (29001, EPC_ALWAYS, "o"), (30000, EPC_ALWAYS, "o"), (0x7531, EPC_ALWAYS, "o"), (0x36b1, EPC_ALWAYS, "o")])?
@@ -1245,59 +1334,66 @@ fn read_epc(move data: Vec<u8>, pcb: bool = false) -> Epc fails { Broken } {
     }
     if v > 22999 { let _ = e.inside("CComponentRules", false)? }
     if v > 23999 { let _ = e.inside("CComponentColours", false)? }
-    if e.r.bad || e.r.left() != 0 { fail broken("") }
-    // A net without a class has the first one.
-    let classes = e.items(e.classes)
-    if !classes.is_empty() { for net in e.of(e.nets, "CNet") { if e.all[net].label == 0 { e.all[net].label = classes[0] } } }
+    e.ok()?
     // Old schematics say nothing about it and turn every text to be read.
-    e.upright = e.upright || v <= 2999 || e.product == 0xcf153 || e.product == 0xe002e || e.product == 0x311f3
+    e.top.upright = e.top.upright || v <= 2999 || product == 0xcf153 || product == 0xe002e || product == 0x311f3
+    // A net without a class has the first one.
+    let classes = e.items(e.top.classes)
+    if !classes.is_empty() { for net in e.of(e.top.nets, "CNet") { if e.all[net].label == 0 { e.all[net].label = classes[0] } } }
+}
+
+/// The whole design, up to the last byte of the stream.
+fn read_epc(move data: Vec<u8>, pcb: bool = false) -> Epc fails { Broken } {
+    let e = Epc { r: EpcBytes { d: data }, pcb, within: [(if pcb { "CPcbDesign" } else { "CScmDesign" }, 0)] }
+    e.all.push(EpcItem { class: "" })
+    e.load.push(("", 0, 0))
+    e.design()?
+    e.version = e.top.version
+    e.product = e.top.product
+    if e.r.left() != 0 { fail broken("Easy-PC design ends at offset ${e.r.pos} of ${e.r.d.len()}.") }
     e
 }
 
-/// The schematics of a project, as the file names them.
-fn read_epc_project(move data: Vec<u8>) -> Vec<str> fails { Broken } {
-    let e = Epc { r: Reader { d: data } }
-    if e.r.uint(4) != 0 { fail broken("") }
+fn Epc.project_item(mut e: Epc, k: u64) fails { Broken } {
+    let v = e.reading
+    e.r.skip(4)
+    let name = e.word()?
+    let _ = e.word()?
+    if v > 2 { e.r.skip(5) }
+    if v == 4 { e.r.skip(4) }
+    if v > 3 { let _ = e.word()? }
+    if v > 4 { let _ = e.word()? }
+    e.all[k].name = name
+}
+
+/// A project, and the names of its schematics.
+fn Epc.project(mut e: Epc) -> Vec<str> fails { Broken } {
+    let held = e.r.uint(4)
+    if held != 0 { fail e.wrong("Easy-PC project holds $held OLE items.") }
     let v = e.long()
-    if v < 0 || v > 6 { fail broken("") }
+    if v < 0 || v > 6 { fail e.wrong("Easy-PC project format $v is not supported.") }
+    e.reading = v
     let out: Vec<str> = []
-    let load: Vec<(bool, str)> = [(false, "")]
     for list in 0..(if v > 0 { 3u64 } else { 2 }) {
-        for _ in 0..e.count() {
-            let tag = e.r.word()
-            if tag == 0 { e.ok()?; continue }
-            if tag == 0xffff {
-                e.r.skip(2)
-                let n = e.r.word()
-                if n >= 64 || e.r.bad || e.r.left() < n || narrow(e.r.d[e.r.pos..e.r.pos + n]) != "CProjectItem" { fail broken("") }
-                e.r.pos += n
-                load.push((true, ""))
-            } else if tag & 0x8000 != 0 {
-                let at = tag & 0x7fff
-                if at >= load.len() || !load[at].0 { fail broken("") }
-            } else {
-                if tag >= load.len() || load[tag].0 { fail broken("") }
-                if list == 1 { out.push(load[tag].1.clone()) }
-                continue
-            }
-            e.r.skip(4)
-            let name = e.word()?
-            let _ = e.word()?
-            if v > 2 { e.r.skip(5) }
-            if v == 4 { e.r.skip(4) }
-            if v > 3 { let _ = e.word()? }
-            if v > 4 { let _ = e.word()? }
-            e.ok()?
-            load.push((false, name.clone()))
-            if list == 1 { out.push(move name) }
-        }
+        for _ in 0..e.count() { let k = e.only("CProjectItem")?; if list == 1 && k != 0 { out.push(e.all[k].name.clone()) } }
     }
     if v >= 6 {
         e.words(11)?
         let n = e.long()
         while n > 0 { e.words(2)?; n -= 1 }
     }
-    if e.r.bad || e.r.left() != 0 { fail broken("") }
+    e.ok()?
+    out
+}
+
+/// The schematics of a project, as the file names them.
+fn read_epc_project(move data: Vec<u8>) -> Vec<str> fails { Broken } {
+    let e = Epc { r: EpcBytes { d: data }, within: [("CProject", 0)] }
+    e.all.push(EpcItem { class: "" })
+    e.load.push(("", 0, 0))
+    let out = e.project()?
+    e.ok()?
+    if e.r.left() != 0 { fail broken("Easy-PC project ends at offset ${e.r.pos} of ${e.r.d.len()}.") }
     out
 }
 

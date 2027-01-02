@@ -1,0 +1,31 @@
+namespace kicad_import
+
+// Footprints of gEDA / Lepton PCB, one in each file of a folder. This follows KiCad's reader (GPCB_FPL_CACHE::parseFOOTPRINT).
+
+/// The footprint in a file, which has the name of the file.
+pub fn read_geda_footprint(move d: Vec<u8>, name: str) -> Item fails { Broken } {
+    let g = Geda { t: GedaText { data: move d }, b: library_board(), nets: Map.new(), name: name.clone() }
+    if !g.t.line()? { fail broken("$name: empty file") }
+    let w = g.t.words()?
+    if w.is_empty() { fail unread("it does not start with an element") }
+    if !called(w[0], "Element") { fail broken("Unknown token '${w[0]}'") }
+    let n = w.len()
+    if n < 10 || n > 14 { fail broken("Element token contains $n parameters.") }
+    if w[1] == "(" { g.unit = MIL_UNIT }
+    let long = n > 10
+    let k: u64 = if long { 3 } else { 2 }
+    let f = Foot { lib: "", name: name.clone(), back: false, at: pt(0, 0), angle: 0.0, own_frame: true, about: w[k].clone()
+        reference: geda_words(w[k + 1], "REF**", F_SILK), value: geda_words(if long { w[5] } else { "" }, "VAL**", F_FAB) }
+    g.element_parts(mut f, true)?
+    f.place_fields()?
+    g.b.library_item(f, name, pt(0, 0), [], true)
+}
+
+test "a gEDA footprint, and one with a pad that lacks a word" {
+    let text = "Element[\"\" \"Two pads\" \"\" \"\" 1000 1000 0 0 0 100 \"\"]\n(\n Pad[0 0 0 1000 3000 2000 4000 \"\" \"1\" \"square\"]\n ElementLine[-100 0 100 0 1000]\n)\n"
+    let x = read_geda_footprint(std.bytes.of_str(text), "two")?
+    assert x.name == "two" && x.text.contains("(descr \"Two pads\")") && x.text.contains("(pad \"1\" smd rect") && x.text.contains("\"REF**\"") && x.text.contains("\"VAL**\"")
+    let why = ""
+    if (try read_geda_footprint(std.bytes.of_str(text.replace(" 100 0 1000]", " 100 0]")), "two")) is .Err(b) { why = b.what.clone() }
+    assert why == "ElementLine token contains 7 parameters."
+}

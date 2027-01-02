@@ -47,7 +47,7 @@ fn Board.open(mut b: Board, file: Compound, maker: u64, which: u64, needed: bool
 
 fn Reader.whole(r: Reader, stream: str) fails { Broken } { if r.left() != 0 { fail broken("$stream stream is not fully parsed") } }
 
-/// A board as Altium's programs keep it, on KiCad's sheet. A failure without words is something only KiCad reads.
+/// A board as Altium's programs keep it, on KiCad's sheet. What `unread` fails with is left to KiCad where there is one.
 /// `map` says which of KiCad's layers a layer of the file goes to.
 pub fn read_altium(file: Compound, maker: u64, mut pens: Pens, map: Vec<(str, str)> = []) -> Board needs { std.sys.Fs } fails { Broken } {
     let b = Board.new()
@@ -101,8 +101,14 @@ pub fn read_altium(file: Compound, maker: u64, mut pens: Pens, map: Vec<(str, st
     if b.open(file, maker, 14, true)? is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_region(read_area(mut r, true)?, i)?; i += 1 }; r.whole("ShapeBasedRegions6")? }
     if b.open(file, maker, 12, true)? is .Some(r) { while r.left() >= 4 { b.add_fill(read_area(mut r, false)?)? }; r.whole("Regions6")? }
     b.finish()?
+    if b.layer_names.is_empty() { b.name_layers() }
     let met: Set<str> = Set.new()
     for l in b.layer_names { met.insert(l.0.clone()) }
     if met.len() > 0 { for m in map { if !met.contains(m.0) { b.late.push("Layer map entry '${m.0}' does not match any source layer in the imported file; it will be ignored") } } }
+    // On a board without copper no zone or pad is the same as another, and KiCad counts the first of each part once more.
+    if b.copper == 0 {
+        let seen: Set<str> = Set.new()
+        for f in b.foots { if seen.insert(f.name.clone()) { b.known.push(f.clone()) } }
+    }
     b
 }

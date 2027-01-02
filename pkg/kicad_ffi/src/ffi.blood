@@ -40,6 +40,9 @@ pub const E_CLAIMED: i32 = -14
 /// Undo would take back a later edit by another actor; see kb_conflict.
 @export("KB_E_DEPENDENCY")
 pub const E_DEPENDENCY: i32 = -15
+/// The board has more than 32 copper layers, more than KiCad has.
+@export("KB_E_LAYERS")
+pub const E_LAYERS: i32 = -16
 
 @repr(C) @derive(Copy)
 pub struct Info {
@@ -119,6 +122,8 @@ priv fn text_may_have_drops(text: str) -> bool {
 }
 
 priv fn start(move text: str, preseed_router: bool, move structure: str, mut doc: u64) -> i32 {
+    // Without them its checks and fills would be wrong, and nothing would say so.
+    if !pcbnew.board.layer_past_30(text).is_empty() { return E_LAYERS }
     let may_have_drops = text_may_have_drops(text)
     // One parse and one copy of the text serve both: on large boards most of
     // the time goes to memory, not to reading tokens.
@@ -367,7 +372,8 @@ pub fn c_save(doc: u64, path: [u8]) -> i32 {
     let (lease, s) = move held
     let code = {
         match text_of(s) {
-            .Some(t) => {
+            .Some(whole) => {
+                let t = kicad_ipc.without_table_ids(whole) ?? whole
                 let done = provide { std.sys.SystemFs } {
                     try {
                         std.sys.Fs.write_atomic(p, t)?
@@ -788,6 +794,7 @@ pub fn c_definition(name: [u8], mut uuid_hi: u64, mut uuid_lo: u64) -> i32 {
 
 /// Stable item id for "paper" and "title_block" on boards and schematics,
 /// "general", "layers" and "setup" on boards, or "sheet_instances" on schematics.
+/// "eco_nets" holds the numbered nets added to a board of KiCad 9 or older.
 /// Read with kb_item_sexpr and replace through kb_tx_put. Other names return
 /// KB_E_INVALID. On failure both halves are zero.
 @export("kb_section_id")
@@ -795,7 +802,7 @@ pub fn c_section(name: [u8], mut uuid_hi: u64, mut uuid_lo: u64) -> i32 {
     uuid_hi = 0
     uuid_lo = 0
     let .Some(n) = utf8(name) else { return E_UTF8 }
-    if n != "general" && n != "layers" && n != "setup" && n != "paper" && n != "title_block" && n != "sheet_instances" && n != "teardrops" && n != "embedded_files" && n != "embedded_fonts" && n != "net_chains" && n != "variants" { return E_INVALID }
+    if n != "general" && n != "layers" && n != "setup" && n != "paper" && n != "title_block" && n != "sheet_instances" && n != "teardrops" && n != "embedded_files" && n != "embedded_fonts" && n != "net_chains" && n != "variants" && n != "eco_nets" { return E_INVALID }
     unpack_id(kicad_doc.section_id(n), mut uuid_hi, mut uuid_lo)
 }
 
@@ -964,6 +971,9 @@ test "kb_section_id accepts sheet_instances alongside existing sections" {
     let drops: [u8] = "teardrops"
     assert c_section(drops, mut hi, mut lo) == OK
     assert kicad_scene.uuid_text(hi, lo) == kicad_doc.section_id("teardrops")
+    let nets: [u8] = "eco_nets"
+    assert c_section(nets, mut hi, mut lo) == OK
+    assert kicad_scene.uuid_text(hi, lo) == kicad_doc.section_id("eco_nets")
     let bad: [u8] = "not_a_section"
     assert c_section(bad, mut hi, mut lo) == E_INVALID
     assert hi == 0 && lo == 0
@@ -1020,4 +1030,11 @@ test "kb_tx_rotate turns free gr_rect and dimension at arbitrary angles and keep
     assert c_begin(sdoc, actor, label, mut tx) == OK
     assert c_rotate(sdoc, tx, 0x2000000000004000, 0x8000000000000002, 30_000_000, 0, 0) == E_INVALID
     assert c_close(sdoc) == OK
+}
+
+test "the editor does not open a board with more than 32 copper layers" {
+    let deep = "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (64 \"In31.Cu\" signal) (2 \"B.Cu\" signal)))"
+    let doc: u64 = 0
+    assert c_open_bytes(std.bytes.of_str(deep), mut doc) == E_LAYERS && doc == 0
+    assert c_open_bytes(std.bytes.of_str(deep.replace("In31", "In30")), mut doc) == OK
 }

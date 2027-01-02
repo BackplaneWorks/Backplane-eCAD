@@ -25,8 +25,41 @@ def spots(d):
     """Where small numbers of three bytes and lengths of four stand."""
     return [m.start() for m in re.finditer(rb'\x0f[\x41-\x43]', d)], [m.start() for m in re.finditer(rb'[\x3a-\x3c][\x00-\xff]{3}', d)]
 
+def layered(d, n):
+    """The board with more inner layers of copper, until it has `n`; none for files of the oldest head."""
+    def get(p): return int.from_bytes(d[p:p + 3], 'big') - 1000000
+    p = 1 + d[0]
+    if d[0] == 11: return None
+    old = get(p) <= 37
+    def past(p): return p + 3 + get(p) if old else p + 2 + 2 * int.from_bytes(d[p:p + 2], 'big')
+    p = past(p + 3 + 4 + 3 + 3) + 1 + 16
+    p = p + 3 + 9 * get(p) + 1 + 34
+    at, p, rows = p, p + 3, []
+    for _ in range(get(at)):
+        end = past(p + 7) + 14
+        rows.append(d[p:end]); p = end
+    if len(rows) < 2: return None
+    text = lambda t: int3(len(t)) + t.encode() if old else struct.pack('>H', len(t)) + t.encode('utf-16-be')
+    more = [rows[0][:1] + int3(100 + i) + rows[0][4:7] + text(f'More {i}') + rows[0][-14:] for i in range(n - len(rows))]
+    return d[:at] + int3(n) + rows[0] + b''.join(rows[1:-1] + more) + rows[-1] + d[p:]
+
 if SEED == 1:
+    # KiCad has numbers for 64 layers of copper, and never ends on a board with more.
+    for k in ('rotate', *sorted(boards)[:3]):
+        for n in (4, 31, 32, 33, 34, 63, 64):
+            if layered(boards[k], n): put(f'layers_{n}_{k}.dip', layered(boards[k], n))
     for k, d in boards.items(): put(k + '.dip', d)
+    # Halves of letters, two low ones, none at all, and a whole letter of two halves.
+    halves = {'high': b'\xd8\x01', 'low': b'\xdc\x05', 'pair': b'\xd8\x3d\xde\x00', 'two_low': b'\xdc\x05\xdc\x06', 'two_high': b'\xd8\x05\xd8\x06', 'nil': b'\0\0', 'end': None}
+    d = boards['logic_probe']
+    for w in ('R16', 'Top', 'SO-16', 'PROBE_DIN', 'Bottom'):
+        t = w.encode('utf-16-be'); at = d.index(struct.pack('>H', len(w)) + t) + 2
+        for n, x in halves.items():
+            # KiCad's report of such a layer ends in an exception.
+            if n == 'two_low' and w in ('Top', 'Bottom'): continue
+            text = t[:-2] + b'\xd8\x02' if x is None else (x + t)[:len(t)]
+            put(f'half_{n}_{w}.dip', d[:at] + text + d[at + len(t):])
+            if w == 'PROBE_DIN': put(f'halves_{n}_{w}.dip', (d[:at] + text + d[at + len(t):]).replace('PROBE_AIN'.encode('utf-16-be'), text[:-2] + b'\0X'))
     d = boards['rotate']
     put('short.dip', d[:8]); put('head.dip', d[:60]); put('other.dip', b'\x07DTBOARE' + d[8:]); put('old.dip', b'\x0bDTBOARD1.x7' + d[8:]); put('nil.dip', b'')
 r = random.Random(SEED)

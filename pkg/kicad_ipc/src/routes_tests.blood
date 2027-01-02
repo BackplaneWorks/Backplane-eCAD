@@ -275,3 +275,12 @@ test "a row of the grid is shut wherever an edge is within reach" {
         }
     }
 }
+
+test "the server does not open a board with more than 32 copper layers" {
+    let deep = "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (64 \"In31.Cu\" signal) (2 \"B.Cu\" signal)))"
+    provide { std.sys.Random.Live } {
+        let told = ""
+        let _ = open_text(DOC_PCB, "/tmp/deep.kicad_pcb", (0, 0), deep.clone()) catch { Failed { why } => { told = why; open_text(DOC_PCB, "/tmp/flat.kicad_pcb", (0, 0), deep.replace("In31", "In30"))? } }
+        assert told.contains("/tmp/deep.kicad_pcb: unsupported board with the copper layer In31.Cu")
+    }
+}

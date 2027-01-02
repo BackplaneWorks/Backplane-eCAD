@@ -30,18 +30,18 @@ test "P-CAD aliases choose the package pin for each gate" {
     let source = r#"ACCEL_ASCII "test"
 (library "L"
  (symbolDef "S" (pin (pinNum 1) (pt 0 0) (pinLength 100)))
- (compDef "C" (compHeader (refDesPrefix "U"))
+ (compDef "C" (compHeader (numParts 2) (refDesPrefix "U"))
    (compPin "2" (partNum 1) (symPinNum 1) (pinType Input))
    (compPin "7" (partNum 2) (symPinNum 1) (pinType Output))
-   (attachedSymbol (partNum 1) (symbolName "S"))
-   (attachedSymbol (partNum 2) (symbolName "S")))
+   (attachedSymbol (partNum 1) (altType Normal) (symbolName "S"))
+   (attachedSymbol (partNum 2) (altType Normal) (symbolName "S")))
  (compAlias "ALT C"))
 (netlist "N" (compInst "U1" (compRef "ALT")))
 (schematicDesign "T" (sheet "Main"
  (symbol (refDesRef "U1") (partNum 1) (pt 100 100))
  (symbol (refDesRef "U1") (partNum 2) (pt 200 100) (isFlipped True))))"#
     let d = read_pcad_sch(std.bytes.of_str(source),"test.sch","test") catch { _ => SchDesign.new() }
-    assert d.sheets.len() == 1 && d.looks.contains("test-import-syms:C")
+    assert d.sheets.len() == 1 && d.looks.contains("test-pcad-import:C")
     assert d.sheets[0].items[1].value("pin",0) == "2"
     assert d.sheets[0].items[2].value("unit",0) == "2" && d.sheets[0].items[2].pretty().contains("(pin \"7\"") && d.sheets[0].items[2].value("mirror",0) == "y"
 }
@@ -94,7 +94,7 @@ test "P-CAD bus_entry defaults toward-Y on unknown orient and title_block omits 
     assert has_tb && has_be
 
     // designInfo directly under schematicDesign (outside schDesignHeader) is still collected,
-    // and compInst with missing compRef warns instead of falling back to symbolDef.
+    // and an entry of the netlist that names no component leaves the drawing the symbol names, as in KiCad 17.5.
     let s2 = r#"ACCEL_ASCII "test"
 (library "L" (symbolDef "S" (pin (pinNum 1) (pt 0 0) (pinLength 100))))
 (netlist "N" (compInst "U1" (originalName "S")))
@@ -103,5 +103,40 @@ test "P-CAD bus_entry defaults toward-Y on unknown orient and title_block omits 
  (sheet "Main" (symbol (symbolRef "S") (refDesRef "U1") (pt 100 100))))"#
     let d2 = read_pcad_sch(std.bytes.of_str(s2),"test.sch","test")?
     assert d2.sheets[0].items.any({ x => x.is("title_block") && x.pretty().contains("(title \"Direct\")") })
-    assert d2.warnings.any({ w => w == "Symbol definition 'S' for 'U1' not found." })
+    assert d2.warnings.is_empty() && d2.looks.contains("test-pcad-import:S")
+    let d3 = read_pcad_sch(std.bytes.of_str(s2.replace("(symbolRef \"S\")", "(symbolRef \"T\")")),"test.sch","test")?
+    assert d3.warnings.any({ w => w == "Symbol definition 'T' for 'U1' not found." })
+}
+
+/// The symbols of a library of P-CAD's with the definitions in `inside`, or none when it is refused.
+fn test_pcad_symbols(inside: str) -> Vec<(str, str)> {
+    let source = "ACCEL_ASCII \"x\"\n(asciiHeader (fileUnits mil))\n(library \"L\"\n$inside)"
+    read_pcad_symbols("x.lia", std.bytes.of_str(source)) catch { _ => [] }
+}
+
+test "P-CAD library: a symbol per component and per drawing that no component takes, by name" {
+    let found = test_pcad_symbols(r#"(symbolDef "G" (pin (pinNum 1) (pt 0 0) (rotation 180) (pinLength 200)))
+      (symbolDef "ALONE" (originalName "a lone") (line (pt 0 0) (pt 10 0)))
+      (compDef "C1" (originalName "7400") (compHeader (numParts 2) (refDesPrefix "U")) (compPin "3" (partNum 2) (symPinNum 1) (pinType Output))
+        (attachedSymbol (partNum 1) (altType Normal) (symbolName "G")) (attachedSymbol (partNum 2) (altType Normal) (symbolName "G")) (attachedPattern (patternName "DIP14")))
+      (compDef "C2" (originalName "7400") (compHeader (numParts 1)) (attachedSymbol (partNum 1) (symbolName "G")))"#)
+    assert found.len() == 3
+    assert found[0].0 == "7400" && found[1].0 == "7400_2" && found[2].0 == "a_lone"
+    assert found[0].1.contains("(symbol \"7400_2_0\"") && found[0].1.contains("(number \"3\"") && found[0].1.contains("DIP14")
+    // A drawing that does not say it is the normal one is none.
+    assert !found[1].1.contains("(pin ")
+}
+
+test "P-CAD library: letters take the size of their style, lines at least ten mils" {
+    let found = test_pcad_symbols(r#"(textStyleDef "S" (font (fontType Stroke) (fontHeight 50)) (font (fontType TrueType) (fontHeight 125) (fontWeight 700)) (textStyleDisplayTType True))
+      (symbolDef "A" (line (pt 0 0) (pt 100 0) (width 0)) (text (pt 1 2) "words" (textStyleRef "S") (rotation 90)))"#)
+    assert found.len() == 1
+    let text = found[0].1.clone()
+    assert text.contains("(size 1.8542 1.8542)") && text.contains("(bold yes)") && text.contains("(width 0.254)") && text.contains("(at 0.0254 0.0508 900)")
+}
+
+test "P-CAD pins by number, 9 before 10" {
+    let names: Vec<str> = ["A10", "30", "b1", "A9", "4", "a1"]
+    names.sort_by({ a, b => pc_order(a).cmp(pc_order(b)) })
+    assert names == ["4", "30", "A9", "A10", "a1", "b1"]
 }

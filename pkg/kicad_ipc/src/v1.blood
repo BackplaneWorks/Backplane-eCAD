@@ -225,6 +225,15 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         "kiapi.backplane.GetCapabilities" => return capabilities(s),
         "kiapi.backplane.DescribeApi" | "kiapi.backplane.SearchApi" | "kiapi.backplane.DescribeTypes" => return discover(mut s, c.kind, body),
         "kiapi.backplane.Shutdown" => {
+            // A hub stops the server that was used least to make room for another, and keeps one that refuses. What is edited and
+            // not written would be lost, and a save right after it would find nothing to write in the next server.
+            if uint(body, 1) == 0 {
+                let held = held_back(s)
+                if !held.is_empty() {
+                    s.leaving = true
+                    return refuse(BUSY, "$held has changes that are not saved; nothing was stopped")
+                }
+            }
             s.stop = true
             return good("kiapi.backplane.ShutdownResponse", std.bytes.Bytes.new())
         }
@@ -435,6 +444,12 @@ priv fn find_doc_spec(s: Server, spec: [u8]) -> Option<u64> {
     find_doc(s, kind, file)
 }
 
+/// The file of a document with edits that are not written, that wait for a claim to end, or that are being made. A repair on opening is none: it comes again.
+pub fn held_back(s: Server) -> str {
+    for d in s.docs { if !d.txs.is_empty() || kicad_doc.pending_count(d.src.doc) > 0 || kicad_doc.sequence(d.src.doc) != d.saved { return d.file.clone() } }
+    ""
+}
+
 priv fn modified(d: Open) -> bool { d.markers_dirty || kicad_doc.sequence(d.src.doc) != d.saved }
 
 priv fn version_message() -> std.bytes.Bytes {
@@ -461,13 +476,13 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 52] = [
+pub const CAPABILITIES: [str; 58] = [
     "api-server", "api-descriptor", "api-introspection", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
     "api-field-fixes", "api-handler-order", "task-gate-reads", "drc-zone-guard", "export-v10", "global-tables-seeded",
     "symbol-from-libid", "schematic-sheets", "schematic-sheets-live", "schematic-instance-refs", "save-one-sheet", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
     "rules-merge", "rules-insert-position", "sketch-route", "sketch-route-width", "sketch-route-2", "optimize-tracks",
     "routing-plan", "plan-keys", "plan-view-api", "replicate-layout",
-    "footprint-library", "library-authoring", "sch-workflow", "pcb-sync-3d",
+    "footprint-library", "library-authoring", "library-copy-symbols", "library-save-board-footprint", "library-save-board-drawings", "library-save-definition", "footprint-place-from-library", "footprint-update-from-library", "sch-workflow", "pcb-sync-3d",
     "board-structure", "rigid-flex", "assembly", "multiboard", "openems",
     "v2-drc", "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export", "v2-selection",
 ]
@@ -663,8 +678,19 @@ priv fn open_documents(s: Server, c: Call, kind: u64) -> Reply needs { std.sys.F
     good("kiapi.common.commands.GetOpenDocumentsResponse", move o)
 }
 
+/// Why an unchanged document is no good in its own KiCad and a save does not help: an earlier version wrote an item into it that its
+/// format does not have. Nothing for every file of a released KiCad.
+priv fn not_written(d: Open) -> str {
+    if d.version > (if d.kind == DOC_SCH { 20250114i64 } else { NINE }) { return "" }
+    let file = kicad_doc.render(d.src) catch { _ => return "" }
+    if d.kind == DOC_SCH { older_sheet_error(file) } else { older_board_error(file) }
+}
+
 priv fn save_document(mut d: Open) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
-    if !modified(d) { return done() }
+    if !modified(d) {
+        let why = not_written(d)
+        return if why.is_empty() { done() } else if d.kind == DOC_SCH { refuse(INTERNAL, "$why Nothing was saved.") } else { refuse(INTERNAL, "$why; nothing was saved") }
+    }
     // Another program may have saved the file meanwhile; its work wins.
     if stamp(d.path) != d.stamp {
         return refuse(BUSY, "${d.path} changed on disk since it was opened here; nothing was saved. Save a copy, or revert to read it again")
@@ -674,6 +700,7 @@ priv fn save_document(mut d: Open) -> Reply needs { std.sys.Fs, std.tasks.Tasks 
     d.stamp = stamp(path)
     d.saved = kicad_doc.sequence(d.src.doc)
     d.markers_dirty = false
+    d.left_out = ""
     done(warning)
 }
 
@@ -1477,7 +1504,7 @@ priv fn flip_items(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs
         }
         let text_old = old ?? ""
         if opening(text_old) == "(footprint" {
-            let .Some(updated) = fp_flip_sexpr(in_library(text_old, d.version), direction) else {
+            let .Some(updated) = fp_flip_sexpr(in_library(text_old, d.version), direction, d.version) else {
                 row.code = 7
                 row.words = "failed to flip footprint $id"
                 rows.push(move row)

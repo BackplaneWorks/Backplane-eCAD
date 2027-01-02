@@ -389,6 +389,10 @@ impl Doc {
         if t.parent != KB_NONE || !matches!(t.kind, KB_ITEM_GRAPHIC | KB_ITEM_TEXT) || t.prim_count != 0 && t.kind != KB_ITEM_TEXT {
             return Ok(None);
         }
+        // One without an id cannot be read yet. It gets one right after this, see `new_ids`.
+        if (t.uuid_hi, t.uuid_lo) == (0, 0) {
+            return Ok(None);
+        }
         let source = self.source(*t)?;
         Ok(["(drill_map", "(drill_chart", "(stackup_table"].iter().any(|k| source.starts_with(k)).then_some(source))
     }

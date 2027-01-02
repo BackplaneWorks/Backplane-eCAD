@@ -1,0 +1,327 @@
+// A symbol in the words of an older library format, for a library that has to stay readable by the KiCad it is used with.
+// What the format has no word for is refused, and so is anything that would read back as another symbol.
+namespace eeschema.symbol_older
+
+pub enum Unfit { Newer { what: str } }
+
+const V6: i64 = 20211014
+const V7: i64 = 20220914
+const V8: i64 = 20231120
+const V9: i64 = 20241209
+const V10: i64 = 20251024
+
+/// The first format with each word, tried with KiCad 7.0, 8.0, 9.0 and 10.0. What came in between two releases counts from the later one.
+const WORDS: [(str, i64); 77] = [
+    ("symbol", V6), ("property", V6), ("at", V6), ("effects", V6), ("font", V6), ("size", V6), ("thickness", V6), ("justify", V6), ("in_bom", V6), ("on_board", V6),
+    ("pin_numbers", V6), ("pin_names", V6), ("offset", V6), ("hide", V6), ("bold", V6), ("italic", V6), ("rectangle", V6), ("polyline", V6), ("arc", V6), ("circle", V6), ("bezier", V6),
+    ("pts", V6), ("xy", V6), ("start", V6), ("mid", V6), ("end", V6), ("center", V6), ("radius", V6), ("stroke", V6), ("width", V6), ("type", V6), ("fill", V6), ("text", V6), ("pin", V6),
+    ("length", V6), ("name", V6), ("number", V6), ("alternate", V6), ("power", V6), ("angles", V6),
+    ("face", V7), ("color", V7), ("line_spacing", V7), ("href", V7), ("show_name", V7), ("do_not_autoplace", V7), ("text_box", V7), ("unit_name", V7),
+    ("exclude_from_sim", V8), ("margins", V9), ("embedded_fonts", V9), ("embedded_files", V9), ("file", V9), ("data", V9), ("checksum", V9),
+    ("body_styles", 20250827), ("in_pos_files", V10), ("duplicate_pin_numbers_are_jumpers", V10), ("jumper_pin_groups", V10),
+    ("ellipse", 20260508), ("major_radius", 20260508), ("minor_radius", 20260508), ("rotation_angle", 20260508), ("ellipse_arc", 20260508), ("start_angle", 20260508), ("end_angle", 20260508),
+    ("associated_footprints", 20260629), ("pin_maps", 20260629), ("footprint", 20260629), ("map", 20260629), ("pin_map", 20260629), ("entry", 20260629),
+    ("start_shape", 20260710), ("end_shape", 20260710), ("custom_property", 20261106), ("number_display", 20261123), ("stack_icon_on_name", 20261123),
+]
+
+/// Words that say what is so without them.
+const PLAIN: [(str, str); 11] = [("exclude_from_sim", "no"), ("in_pos_files", "yes"), ("duplicate_pin_numbers_are_jumpers", "no"), ("embedded_fonts", "no"), ("show_name", "no"),
+    ("do_not_autoplace", "no"), ("number_display", "all"), ("stack_icon_on_name", "no"), ("hide", "no"), ("bold", "no"), ("italic", "no")]
+
+fn newer(what: str) -> Unfit { Unfit.Newer { what: what.clone() } }
+
+/// `body`, which is in the current format, as a library of format `version` has it.
+pub fn fitted(body: kicad_sexpr.Tree, version: i64) -> kicad_sexpr.Tree fails { Unfit } {
+    let whole = with_plain_description(one_spelling(body), version)?
+    if version < V6 { fail newer("a library from before KiCad 6 takes no new symbols") }
+    let out = reworded(whole, "", version)?
+    if version >= eeschema.symbol_format.VERSION { return whole }
+    // KiCad has to find the same symbol in it.
+    if one_spelling(eeschema.symbol_format.current(out, version)).pretty() != whole.pretty() { fail newer("it would be another symbol in that format") }
+    out
+}
+
+/// What KiCad writes into a symbol library and then cannot read, or "". One such symbol makes it refuse the whole library.
+/// Tried with KiCad 10.99.0-bp.17.5: every other item there is reads back with its custom properties.
+pub fn unreadable(t: kicad_sexpr.Tree) -> str {
+    if (t.head() == "polyline" || t.head() == "rectangle") && t.find("custom_property").is_some() { return "KiCad cannot read custom properties on a ${t.head()}" }
+    for x in t.items() {
+        if x is .List(_) {
+            let what = unreadable(x)
+            if !what.is_empty() { return what }
+        }
+    }
+    ""
+}
+
+/// A symbol with every word spelled as KiCad spells it today and nothing said that goes without saying.
+fn one_spelling(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let word = t.head()
+    if word.is_empty() { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let hidden = false
+    let at: u64 = 0
+    for x in t.items() {
+        at += 1
+        if x is .Atom(_) {
+            let bare = at > 1 && (word == "pin" || word == "pin_numbers" || word == "pin_names" || word == "effects" || word == "property") && x.raw() == "hide"
+                || word == "font" && (x.raw() == "bold" || x.raw() == "italic")
+            out.push(if bare { kicad_sexpr.atoms(x.raw(), ["yes"]) } else { x.clone() })
+            continue
+        }
+        if word == "property" && x.head() == "id" { continue }
+        let y = one_spelling(x)
+        if y.items().len() == 1 && PLAIN.any({ p => p.0 == y.head() }) { y = kicad_sexpr.atoms(y.head(), ["yes"]) }
+        if y.items().len() == 1 && y.head() == "power" { y = kicad_sexpr.atoms("power", ["global"]) }
+        if PLAIN.any({ p => p.0 == y.head() && p.1 == y.arg(0) }) { continue }
+        if word == "property" && y.head() == "effects" && y.find("hide").is_some() { hidden = true; y = y.without(["hide"]) }
+        if word == "property" && y.head() == "hide" { hidden = true; continue }
+        out.push(y)
+    }
+    if !hidden { return .List(move out) }
+    let i = place_of(out, "effects")
+    .List(with_at(out, i, kicad_sexpr.atoms("hide", ["yes"])))
+}
+
+/// The first thing a description says besides its words, its place and the size of its letters.
+fn beyond(t: kicad_sexpr.Tree) -> Option<str> {
+    let place = 0u64
+    for x in t.items() {
+        place += 1
+        if x is .Atom(_) { if x.raw() == "private" { return .Some("private") }; if place > 3 { return .Some(x.raw().clone()) }; continue }
+        if x.head() == "at" || x.head() == "hide" { continue }
+        if x.head() != "effects" { return .Some("(${x.head()})") }
+        for y in x.parts() {
+            if y.raw() == "effects" || y.head() == "justify" { continue }
+            if y.head() != "font" { return .Some("(${y.head()})") }
+            for z in y.parts() { if z.raw() != "font" && !["size", "thickness", "bold", "italic"].any({ w => w == z.head() }) { return .Some("(${z.head()})") } }
+        }
+    }
+    .None
+}
+
+fn with_at(items: [kicad_sexpr.Tree], at: u64, new: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in 0..items.len() {
+        if i == at { out.push(new.clone()) }
+        out.push(items[i].clone())
+    }
+    if at >= items.len() { out.push(new.clone()) }
+    out
+}
+
+fn place_of(items: [kicad_sexpr.Tree], word: str) -> u64 {
+    for i in 0..items.len() { if items[i].head() == word { return i } }
+    items.len()
+}
+
+// Before 20230620 the description was no field: only its words are kept, and a symbol without one has none. Where it stood and how
+// large goes with that, as in KiCad; whatever else it says has no place there and is refused.
+fn with_plain_description(t: kicad_sexpr.Tree, version: i64) -> kicad_sexpr.Tree fails { Unfit } {
+    let .Some(i) = t.items().find_index({ x => x.head() == "property" && eeschema.symbol_format.property_name(x) == "Description" }) else { return t.clone() }
+    if version >= 20230620 { return t.clone() }
+    if t.items()[i + 1..t.items().len()].any({ x => x.head() == "property" && eeschema.symbol_format.property_name(x) == "Description" }) { fail newer("it has two descriptions") }
+    let was = t.items()[i].clone()
+    let told = eeschema.symbol_format.property_text(was)
+    if !told.is_empty() && was.find("hide").is_none() { fail newer("a description that is shown needs format 20230620 or later") }
+    if beyond(was) is .Some(what) { fail newer("a description with $what needs format 20230620 or later") }
+    let items: Vec<kicad_sexpr.Tree> = []
+    for k in 0..t.items().len() { if k != i { items.push(t.items()[k].clone()) } }
+    let out: kicad_sexpr.Tree = .List(move items)
+    if told.is_empty() { return out }
+    let p = kicad_sexpr.tree("(property \"Description\" ${kicad_sexpr.quote(told)} (at 0 0 0) (hide yes) (effects (font (size 1.27 1.27))))") ?? was
+    eeschema.symbol_format.put_property(out, p)
+}
+
+const NEVER: i64 = 99999999
+
+fn shown(t: kicad_sexpr.Tree) -> str {
+    let items = t.items()
+    "(${t.head()}${if items.len() > 1 && items[1] is .Atom(_) { " ${items[1].raw()}" } else { "" }})"
+}
+
+/// The first format with the word `t` starts with, and what it says itself. `parent` is the word it stands in.
+fn first_format(t: kicad_sexpr.Tree, parent: str) -> i64 {
+    let word = t.head()
+    // A group of pins in (jumper_pin_groups ...) starts with a pin, not with a word.
+    if parent == "jumper_pin_groups" { return V10 }
+    let first = NEVER
+    for w in WORDS { if w.0 == word { first = w.1 } }
+    if first == NEVER { return first }
+    if word == "radius" && parent == "rectangle" { first = V10 }
+    let items = t.items()
+    if items.len() > 1 && items[1].raw() == "private" && word != "symbol" { first = std.num.max(first, if word == "property" { V9 } else { V7 }) }
+    if word == "type" && parent == "fill" && ["hatch", "reverse_hatch", "cross_hatch"].any({ x => x == t.arg(0) }) { first = V10 }
+    if word == "type" && parent == "fill" && t.arg(0) == "color" { first = V7 }
+    if word == "type" && parent == "stroke" && t.arg(0) == "dash_dot_dot" { first = V7 }
+    if word == "power" && t.arg(0) == "local" { first = V10 }
+    first
+}
+
+/// Whether every word of a symbol is one that the KiCad of its format reads, in that spelling. A format between two releases
+/// counts as the later one.
+pub fn belongs(t: kicad_sexpr.Tree, version: i64) -> bool {
+    let until = version
+    for v in [V10, V9, V8, V7, V6] { if version <= v { until = v } }
+    spelled(t, "", until)
+}
+
+fn spelled(t: kicad_sexpr.Tree, parent: str, version: i64) -> bool {
+    let word = t.head()
+    if word.is_empty() { return true }
+    if !(word == "id" && parent == "property") {
+        let first = first_format(t, parent)
+        if (word == "hide" || word == "bold" || word == "italic") && t.items().len() > 1 {
+            first = if parent == "property" { V10 } else if word == "hide" && parent != "effects" { V9 } else { V8 }
+        }
+        if word == "power" && t.items().len() > 1 { first = V10 }
+        if version < first { return false }
+    }
+    for x in t.items() { if x is .List(_) { if !spelled(x, word, version) { return false } } }
+    true
+}
+
+/// `t`, in one spelling, in the words of `version`. `parent` is the word it stands in.
+fn reworded(t: kicad_sexpr.Tree, parent: str, version: i64) -> kicad_sexpr.Tree fails { Unfit } {
+    let word = t.head()
+    if word.is_empty() { return t.clone() }
+    let first = first_format(t, parent)
+    let items = t.items()
+    if first == NEVER { fail newer("KiCad has no word for ${shown(t)}") }
+    // Several pins in one number are a list only since 20250901.
+    if word == "number" && t.arg(0).contains("[") { first = if t.arg(0).contains("\\") { 20260622 } else { V10 } }
+    if version < 20250318 && ((word == "name" || word == "number") && t.arg(0) == "~" || word == "property" && eeschema.symbol_format.property_text(t) == "~") {
+        fail newer("$word \"~\" is an empty text before format 20250318")
+    }
+    if word == "body_styles" && t.items().len() == 2 && t.arg(0) == "demorgan" && items[1].raw() == "demorgan" { first = V6 }
+    if version < first { fail newer("${shown(t)} needs format $first or later") }
+
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items {
+        let y = reworded(x, word, version)?
+        if x.head() == "body_styles" && version < 20250827 { continue }
+        if x.head() == "power" && version < V10 { y = kicad_sexpr.atoms("power", []) }
+        if x.head() == "hide" {
+            if word == "property" && version < V10 { continue }
+            if word != "property" && version < V9 { y = kicad_sexpr.atom("hide") }
+        }
+        if (x.head() == "bold" || x.head() == "italic") && version < V8 { y = kicad_sexpr.atom(x.head()) }
+        if (x.head() == "show_name" || x.head() == "do_not_autoplace") && version < V10 { y = kicad_sexpr.atoms(x.head(), []) }
+        if word == "property" && x.head() == "effects" && version < V10 && t.find("hide").is_some() {
+            let looks = y.items()
+            looks.push(if version < V8 { kicad_sexpr.atom("hide") } else { kicad_sexpr.atoms("hide", ["yes"]) })
+            y = .List(move looks)
+        }
+        // The pen of bold text used to be saved as thick as it draws.
+        if word == "font" && x.head() == "thickness" && version < 20260826 && t.find("bold").is_some() && t.find("face").is_none() {
+            let pen = kicad_sexpr.fixed(x.arg(0), 4) ?? 0
+            if pen > 1 { y = kicad_sexpr.atoms("thickness", [kicad_sexpr.unfixed(std.f64.round(pen.to_f64() * 1.6).to_i64(), 4)]) }
+        }
+        out.push(y)
+    }
+    if word == "property" && t.find("hide").is_some() && version < V10 && t.find("effects").is_none() {
+        out.push(kicad_sexpr.tree(if version < V8 { "(effects (font (size 1.27 1.27)) hide)" } else { "(effects (font (size 1.27 1.27)) (hide yes))" }) ?? t.clone())
+    }
+    if word == "property" && version < 20230620 && eeschema.symbol_format.property_name(t) == "Description" {
+        out[1] = kicad_sexpr.quoted("ki_description")
+    }
+    if word == "symbol" && parent.is_empty() && version < V7 {
+        // KiCad 6 numbers the fields.
+        let next: u64 = 4
+        for i in 0..out.len() {
+            if out[i].head() != "property" { continue }
+            let own = place_in(["Reference", "Value", "Footprint", "Datasheet"], eeschema.symbol_format.property_name(out[i]))
+            out[i] = .List(with_at(out[i].items(), 3, kicad_sexpr.atoms("id", ["${if own < 4 { own } else { next }}"])))
+            if own == 4 { next += 1 }
+        }
+    }
+    .List(move out)
+}
+
+fn place_in(names: [str], name: str) -> u64 {
+    for i in 0..names.len() { if names[i] == name { return i } }
+    names.len()
+}
+
+fn sample(more: str, looks: str, drawn: str, pin: str) -> kicad_sexpr.Tree fails { kicad_sexpr.Bad } {
+    kicad_sexpr.tree("(symbol \"A\" $more (exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (duplicate_pin_numbers_are_jumpers no) (property \"Reference\" \"R\" (at 0 0 0) $looks) (property \"Value\" \"A\" (at 0 0 0) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27)))) (property \"Description\" \"what\" (at 0 0 0) (hide yes) (effects (font (size 1.27 1.27)))) (property \"Own\" \"x\" (at 0 0 0) (effects (font (size 1.27 1.27)))) (symbol \"A_0_1\" $drawn) (symbol \"A_1_1\" (pin passive line (at 0 0 0) (length 1) $pin (name \"\" (effects (font (size 1.27 1.27)))) (number \"1\" (effects (font (size 1.27 1.27)))))) (embedded_fonts no))")?
+}
+
+test "a symbol is the same one in the words of KiCad 6 to 10" {
+    let plain = "(effects (font (size 1.27 1.27)))"
+    let t = sample("(power global) (pin_numbers (hide yes)) (pin_names (offset 0) (hide yes))", "(hide yes) (effects (font (size 1 1) (thickness 0.2) (bold yes)))", "(rectangle (start 0 0) (end 1 1) (stroke (width 0) (type default)) (fill (type none)))", "(hide yes)")?
+    let old = fitted(t, V7)?.pretty().replace("\n", " ").replace("\t", "")
+    for w in ["(power)", "(pin_numbers hide)", "(thickness 0.32) bold", ") hide)", "\"ki_description\" \"what\"", "(length 1) hide"] { if !old.contains(w) { assert w == old } }
+    for w in ["exclude_from_sim", "in_pos_files", "embedded_fonts", "show_name", "(hide", "global", "\"Description\"", "(id "] { if old.contains(w) { assert w == old } }
+    assert fitted(t, V6)?.pretty().contains("(id 4)")
+    let eight = fitted(t, V8)?.pretty().replace("\n", " ").replace("\t", "")
+    assert eight.contains("(pin_numbers hide)") && eight.contains("(bold yes)") && eight.contains("(hide yes)") && eight.contains("\"Description\"")
+    let ten = fitted(t, V10)?.pretty()
+    assert ten.contains("(power global)") && ten.contains("(thickness 0.32)")
+    for v in [V6, V7, V8, V9, V10, 20260826] { assert one_spelling(eeschema.symbol_format.current(fitted(t, v)?, v)).pretty() == with_plain_description(one_spelling(t), v)?.pretty() }
+}
+
+test "what an older format cannot hold is refused with the word" {
+    let plain = "(effects (font (size 1.27 1.27)))"
+    let line = "(stroke (width 0) (type default)) (fill (type none))"
+    let cases = [
+        ("", plain.clone(), "(ellipse (center 0 0) (major_radius 2) (minor_radius 1) (rotation_angle 0) $line)", "", V10, "(ellipse"),
+        ("", plain.clone(), "(rectangle (start 0 0) (end 1 1) (radius 0.2) $line)", "", V9, "(radius 0.2)"),
+        ("", plain.clone(), "(rectangle (start 0 0) (end 1 1) (stroke (width 0) (type default)) (fill (type hatch)))", "", V9, "(type hatch)"),
+        ("(power local)", plain.clone(), "", "", V9, "(power local)"),
+        ("(body_styles \"a\" \"b\")", plain.clone(), "", "", V9, "(body_styles"),
+        ("(body_styles demorgan)", plain.clone(), "", "", V9, "another symbol"),
+        ("(jumper_pin_groups (\"1\" \"2\"))", plain.clone(), "", "", V9, "(jumper_pin_groups"),
+        ("", "(show_name yes) $plain", "", "", V6, "(show_name yes)"),
+        ("", "$plain (custom_property \"a\" \"b\")", "", "", V10, "(custom_property"),
+        ("", plain.clone(), "", "(number_display first)", V10, "(number_display first)"),
+        ("(some_day yes)", plain.clone(), "", "", V10, "(some_day yes)"),
+        ("", plain.clone(), "(arc (start 1 0) (mid 0 -1) (end 0 1) $line)", "", V7, "another symbol"),
+        ("", plain.clone(), "", "(name \"~\")", V9, "name \"~\" is an empty text"),
+        ("", plain.clone(), "", "", 20200126, "before KiCad 6"),
+    ]
+    for c in cases {
+        let t = sample(c.0, c.1, c.2, c.3)?
+        let why = try { let _ = fitted(t, c.4)?; "" } catch { Unfit.Newer { what } => what.clone() }
+        if !why.contains(c.5) { assert c.5 == why }
+        if c.0.starts_with("(jumper") { assert fitted(t, V10)?.pretty().contains("\"2\"") }
+        let now = try { let _ = fitted(t, eeschema.symbol_format.VERSION)?; "" } catch { Unfit.Newer { what } => what.clone() }
+        assert now == (if c.0 == "(some_day yes)" { "KiCad has no word for (some_day yes)" } else { "" })
+    }
+}
+
+test "a description loses nothing but its place in the words of KiCad 6 and 7" {
+    let looks = "(effects (font (size 1 1)) (justify left))"
+    let cases = [
+        ("\"Description\" \"what\" (at 1 2 0) (hide yes) $looks", ""), ("\"Description\" \"\" (at 1 2 0) $looks", ""),
+        ("\"Description\" \"what\" (at 1 2 0) $looks", "is shown"), ("\"Description\" \"\" (at 1 2 0) (show_name yes) $looks", "(show_name)"),
+        ("\"Description\" \"what\" (at 1 2 0) (do_not_autoplace yes) (hide yes) $looks", "(do_not_autoplace)"),
+        ("\"Description\" \"what\" (at 1 2 0) (hide yes) $looks (custom_property \"a\" \"b\")", "(custom_property)"),
+        ("\"Description\" \"~\" (at 1 2 0) (hide yes) $looks", "is an empty text"), ("\"Description\" \"~\" (at 1 2 0) (hide yes) $looks (custom_property \"a\" \"b\")", "(custom_property)"),
+        ("private \"Description\" \"what\" (at 1 2 0) (hide yes) $looks", "private"),
+        ("\"Description\" \"\" (at 1 2 0) (hide yes) (effects (font (face \"Arial\") (size 1 1)))", "(face)"),
+        ("\"Description\" \"\" (at 1 2 0) (hide yes) (effects (font (size 1 1)) (href \"https://example.com\"))", "(href)"),
+    ]
+    for c in cases {
+        let t = kicad_sexpr.tree("(symbol \"A\" (in_bom yes) (property ${c.0}) (symbol \"A_0_1\"))")?
+        for v in [V6, V7] {
+            let why = try { let _ = fitted(t, v)?; "" } catch { Unfit.Newer { what } => what.clone() }
+            if c.1.is_empty() { assert why == "" } else { assert why.contains(c.1) }
+        }
+        if !c.1.contains("custom") && !c.1.contains("private") && !c.1.contains("empty") { assert fitted(t, V8)?.is("symbol") }
+    }
+}
+
+test "the words of a symbol belong to its format" {
+    let cases = [
+        ("(symbol \"A\" (pin_names hide) (power) (property \"Value\" \"~\" (id 1) (at 0 0 0) (effects (font (size 1 1) bold) hide)))", V6, true),
+        ("(symbol \"A\" (pin_names (hide yes)))", V8, false), ("(symbol \"A\" (pin_names (hide yes)))", 20241004, true),
+        ("(symbol \"A\" (property \"Value\" \"x\" (effects (font (size 1 1)) (hide yes))))", V7, false),
+        ("(symbol \"A\" (property \"Value\" \"x\" (effects (font (size 1 1)) (hide yes))))", V8, true),
+        ("(symbol \"A\" (symbol \"A_0_1\" (ellipse (center 0 0))))", V10, false), ("(symbol \"A\" (symbol \"A_0_1\" (ellipse (center 0 0))))", 20260508, true),
+        ("(symbol \"A\" (pin_maps (pin_map \"m\" (entry \"1\" \"2\"))) (associated_footprints (footprint \"L:F\" (map \"m\"))))", 20260629, true),
+        ("(symbol \"A\" (jumper_pin_groups (\"1\" \"2\")))", V10, true), ("(symbol \"A\" (symbol \"A_1_1\" (pin input line (number \"[1,2]\"))))", V6, true),
+        ("(symbol \"A\" (some_day yes))", eeschema.symbol_format.VERSION, false),
+    ]
+    for c in cases { assert belongs(kicad_sexpr.tree(c.0)?, c.1) == c.2 }
+}

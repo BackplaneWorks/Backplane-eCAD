@@ -75,6 +75,9 @@ def run(server, board, existing_only=False):
                         return Counter({k: v for k, v in report.items() if k.startswith(
                             (b"Add net ", b"Reconnect", b"Connect", b"Removed unused net "))})
                     x, y = net_lines(x), net_lines(y)
+                # KiCad writes its newest format; ours keeps the board's, and says what that cannot hold.
+                if int(re.search(rb"\(version (\d+)", original)[1]) < 20260828:
+                    x, y = (Counter({k: v for k, v in r.items() if b"'exclude from simulation' attribute" not in k}) for r in (x, y))
                 assert a == b and x == y, (a, b, (x-y).most_common(3), (y-x).most_common(3))
                 if dry:
                     assert snapshot() == before
@@ -89,10 +92,20 @@ def run(server, board, existing_only=False):
                 assert applied.count(new) == oracle.count(new) == before.count(old) == 16
             if numbered:
                 for saved in (applied, one(ref.ask(C + "SaveDocumentToString", ref.doc)[3], 2)):
-                    assert not re.search(rb'\(net \d+', saved)
+                    # Ours keeps the numbers and the format of an older board; KiCad writes names only.
+                    used = set(re.findall(rb'\(net (\d+)[ )]', saved)); said = re.findall(rb'\n\t\(net (\d+) "([^"]*)"\)', saved); names = dict(said)
+                    if saved is applied:
+                        assert said and len(said) == len(names) and used == set(names), (len(said), used ^ set(names))
+                        assert re.search(rb"\(version \d+", saved)[0] == re.search(rb"\(version \d+", original)[0]
+                    else:
+                        assert not used
                     for part, target in ((b"P5", b"unconnected-(P5-Pad1)" if existing_only else b"NEW_NET"), (b"P6", b"GND")):
                         fp, = [f for f in saved.split(b"(footprint ") if b'"Reference" "' + part + b'"' in f]
-                        assert b'(net "' + target + b'")' in fp
+                        if saved is applied:
+                            code, = set(re.findall(rb'\(net (\d+) "' + re.escape(target) + rb'"\)', fp))
+                            assert names[code] == target
+                        else:
+                            assert b'(net "' + target + b'")' in fp
                 assert local.ask(C + "SaveDocument", local.doc)[0] == "AS_OK"
                 assert Path(local.path).read_bytes() == applied
             if board.stem == "fm1_main":
@@ -115,7 +128,38 @@ def run(server, board, existing_only=False):
             ref.p.wait(20)
 
 
+def units(server):
+    """A part whose footprint names its second unit, and a symbol that is not for the board."""
+    ident = "00000000-0000-4000-8000-00000000000%d"
+    with tempfile.TemporaryDirectory() as root:
+        board = Path(root) / "units.kicad_pcb"
+        board.write_text(f"""(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4")
+ (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (35 "F.Fab" user))
+ (footprint "L:P" (layer "F.Cu") (uuid "{ident % 1}") (at 50 50) (path "/{ident % 3}") (property "Reference" "U2" (at 0 0) (layer "F.SilkS")) (property "Value" "V" (at 0 1) (layer "F.Fab")) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))))\n""")
+        net = f"""(export (version "E") (components
+ (comp (ref "U2") (value "V") (footprint "L:P") (sheetpath (names "/") (tstamps "/")) (tstamps "{ident % 2}" "{ident % 3}"))
+ (comp (ref "U9") (value "V") (footprint "L:P") (property (name "exclude_from_board")) (sheetpath (names "/") (tstamps "/")) (tstamps "{ident % 4}")))
+ (nets (net (code "1") (name "N") (node (ref "U2") (pin "1")))))"""
+        got = []
+        for tag, command in (("ki", [RUNTIME + "/bin/kicad-cli", "api-server"]), ("bp", [server])):
+            s = Side(tag, command, root, board)
+            try:
+                (Path(s.dir) / "board.net").write_text(net)
+                status, msg, _, out = s.ask(C + "OpenDocument", b"\x08\x03" + ld(2, s.path))
+                assert status == "AS_OK", msg
+                doc = ld(1, one(out, 1))
+                st, msg, _, out = s.ask(B + "ImportNetlist", doc + ld(2, "board.net") + b"\x20\x01")
+                assert st == "AS_OK", msg
+                saved = one(s.ask(C + "SaveDocumentToString", doc)[3], 2).decode()
+                got.append(([one(out, i, 0) for i in (1, 2, 3)], saved.count("(footprint "), re.findall(r'\(path "([^"]*)"\)', saved)))
+            finally:
+                s.close() if hasattr(s, "close") and tag == "bp" else (s.c.send("kiapi.backplane.Shutdown", b"\x08\x01"), s.p.wait(20))
+        assert got[0] == got[1] == ([0, 0, 0], 1, ["/" + ident % 2]), got
+        print("units: a part is found by any of its units, and one not for the board stays away")
+
+
 if __name__ == "__main__":
+    units(sys.argv[1])
     fcc = Path(sys.argv[2])
     demos = Path(os.environ.get("KICAD_DEMOS", Path(RUNTIME) / "share/kicad/demos"))
     run(sys.argv[1], demos / "ecc83/ecc83-pp.kicad_pcb", existing_only=True)

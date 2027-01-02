@@ -6,6 +6,15 @@ fn node(text: &str) -> Sexpr {
 }
 
 #[test]
+fn a_missing_bracket_ends_no_list_early() {
+    let of = |text: &'static str| children(text.as_bytes()).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>();
+    let via = "(via (teardrops (curved_edges no)filter_ratio 0.9) (enabled yes)) (net 1))";
+    assert_eq!(of("(kicad_pcb (via (teardrops (curved_edges no)filter_ratio 0.9) (enabled yes)) (net 1)) (zone \"(\"))"), [via, "(zone \"(\")"]);
+    // Anywhere else it is a word.
+    assert_eq!(of("(kicad_pcb (custom (x)filter_ratio 1) (zone))"), ["(custom (x)filter_ratio 1)", "(zone)"]);
+}
+
+#[test]
 fn settings_are_written_as_kicad_does() {
     let mut via = node(r#"(via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "a"))"#);
     assert_eq!(properties(&via), [("Teardrops".into(), "no".into())]);

@@ -693,7 +693,7 @@ fn read_type1(d: [u8]) -> FontFile fails { Unsupported } {
     let standard = STANDARD_NAMES.split(" ")
     for code in 0..256 { c.accents.push(if by_name.lookup(standard[standard_sid(code.to_i64())]) is .Some(g) { g.to_i64() } else { -1 }) }
     c.parts.push(part)
-    let f = FontFile { d: b.view_of().to_vec(), tables: Map.new(), upem: old.part.upem, flags: 0, wide_places: false, glyphs: count, advances: count, map: cmap, map_kind: 12, up: 0, down: 0, vary: [], cff: [] }
+    let f = FontFile { size: b.len(), d: b.view_of().to_vec(), tables: Map.new(), upem: old.part.upem, flags: 0, wide_places: false, glyphs: count, advances: count, map: cmap, map_kind: 12, up: 0, down: 0, vary: [], cff: [] }
     f.tables.insert(tag_of("hhea"), (hhea, 36))
     f.tables.insert(tag_of("hmtx"), (hmtx, 4 * count))
     f.up = f.i16(hhea + 4)

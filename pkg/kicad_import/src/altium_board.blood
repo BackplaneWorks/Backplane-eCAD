@@ -40,6 +40,8 @@ pub struct ProSettings {
 pub struct Board {
     layers: Map<u64, i64>, given: Map<str, str>, chosen: Set<str>, late: Vec<str>, known: Vec<Foot>, dru: str = "", tiers: Vec<Tier>, stack: Vec<u64>, copper: i64 = 2, enabled: Layers, names: Map<i64, str>, kinds: Map<i64, str>
     layer_names: Vec<(str, i64)>, spots: Map<i64, u64>
+    /// Whether the file tells of a stack, even one without copper.
+    stacked: bool = false
     origin: kicad_plot.P, thick: i64 = 0, outline: Ring, cutouts: Vec<Ring>, jogs: u64 = 0, jog_most: f64 = 0.0
     nets: Vec<str>, net_of: Vec<u64>, rules: Vec<Rule>, openings: Map<u64, Vec<Opening>>, models: Vec<Model>
     foots: Vec<Foot>, parts: u64 = 0, drawn: Vec<Drawn>, words: Vec<Words>, images: Vec<RefImage> = [], dimensions: Vec<Dimension>, vias: Vec<Via>, tracks: Vec<Track>, zones: Vec<Zone>
@@ -48,8 +50,10 @@ pub struct Board {
     mask: i64 = 0, paste: i64 = 0, tunings: Vec<Tuning>, groups: Vec<Group> = [], grid_too: bool = true, tinted: bool = false, said: Vec<str> = [], bundles: Vec<Bundle> = [], clusters: Vec<Cluster> = [], page: Option<(f64, f64)> = .None, plies: Vec<Ply> = []
     /// `paper` is KiCad's word for the sheet when it is not A4, `title` what its title block says. `bare` when only the enabled layers are listed.
     /// `plot` are settings for plotting other than the usual ones, `grid` the origin of the grid when it is one of its own.
-    paper: str = "", title: Vec<(str, str)> = [], bare: bool = false, plot: Vec<(str, str)> = [], tents: bool = true, mask_least: i64 = 0, share: f64 = 0.0, grid: Option<kicad_plot.P> = .None, targets: Vec<Target> = []
+    paper: str = "", title: Vec<(str, str)> = [], bare: bool = false, counted: bool = false, plot: Vec<(str, str)> = [], tents: bool = true, mask_least: i64 = 0, share: f64 = 0.0, grid: Option<kicad_plot.P> = .None, targets: Vec<Target> = []
     pro: ProSettings = ProSettings {}
+    /// Ids that the file had in full, for the things whose `stamp` is a place in here.
+    ids: Vec<str> = []
 }
 
 fn Board.new() -> Board {
@@ -151,17 +155,23 @@ fn of_top(name: str) -> bool {
 fn Board.set_layers(mut b: Board, r: BoardRecord) fails { Broken } {
     b.origin = r.origin
     let id = A_TOP
-    while id != 0 && id < r.tiers.len() && b.stack.len() < 64 {
+    let met: Set<u64> = Set.new()
+    while id != 0 && id < r.tiers.len() {
+        // KiCad follows such a list for ever.
+        if !met.insert(id) { fail broken("The layers of this board's stack lead back to each other, so they have no end.") }
         b.stack.push(id)
         id = std.num.max(r.tiers[id - 1].next, 0).to_u64()
     }
     // KiCad adds an unused copper layer (and locked 0-thickness dielectric) before B.Cu when the count is odd.
-    if b.stack.is_empty() || b.stack.len() > 60 { fail broken("") }
-    let last = r.tiers[b.stack[b.stack.len() - 1] - 1].next
+    // KiCad has room for 64 copper layers and runs out of memory when there are more.
+    if b.stack.len() > 64 { fail broken("This board has ${b.stack.len()} copper layers. Only boards with up to 64 can be imported.") }
+    let last = if b.stack.is_empty() { 0i64 } else { r.tiers[b.stack[b.stack.len() - 1] - 1].next }
     let odd = b.stack.len() % 2 != 0
     if last != 0 && !odd { fail broken("Board6 stream, unexpected id while parsing last stackup layer") }
     b.copper = if odd { b.stack.len().to_i64() + 1 } else { b.stack.len().to_i64() }
     let kicad = copper_of(b.copper)
+    b.stacked = true
+    if b.copper == 0 { b.enabled = b.enabled.less(ANY_COPPER) }
     for k in kicad { b.enabled.put(k) }
     b.tiers = r.tiers.clone()
     if last != 0 {
@@ -434,17 +444,28 @@ fn resized(v: kicad_plot.P, long: i64) -> kicad_plot.P {
     if long < 0 { pt(-to.x, -to.y) } else { to }
 }
 
+/// A number with its decimals. One that takes more room than KiCad gives a number is nothing at all.
+fn fixed_or_none(v: f64, digits: u64) -> str {
+    let most: u64 = 134217728
+    if digits > most || (digits > 1000 && digits + kicad_plot.fixed_text(v, 1).len() > most) { return "" }
+    kicad_plot.fixed_text(v, digits)
+}
+
+test "a number too long for KiCad is none" {
+    assert fixed_or_none(0.5, 300000000) == "" && fixed_or_none(0.5, 134217726) == "" && fixed_or_none(0.5, 2000).len() == 2002 && fixed_or_none(12.5, 1) == "12.5"
+}
+
 /// What a dimension reads, and where.
 fn Dimension.settle(mut d: Dimension) {
     if d.kind >= 2 { return }
-    let v = minus(d.b, d.a)
+    let v = wrapped(minus(d.b, d.a))
     let long = nearest(length(v))
     let size = long.to_f64()
     let value = match d.unit { 0 => size / 25400000.0, 1 => size / 25400.0, _ => size / 1000000.0 }
     let digits = d.precision
     if digits >= 6 { digits = match d.unit { 0 => digits - 4, 1 => std.num.max(0, digits - 7), _ => digits - 5 } }
     let unit = if d.unit_text == 0 { "" } else { match d.unit { 0 => " in", 1 => " mils", _ => " mm" } }
-    d.words.text = "${d.prefix}${kicad_plot.fixed_text(value, digits.to_u64())}$unit${d.suffix}"
+    d.words.text = "${d.prefix}${if digits < 0 { "%.0${digits}f" } else { fixed_or_none(value, digits.to_u64()) }}$unit${d.suffix}"
     if d.kind == 1 {
         if !d.along { return }
         let to = minus(d.words.at, plus(d.b, resized(v, d.leader)))
@@ -453,12 +474,12 @@ fn Dimension.settle(mut d: Dimension) {
         d.words.angle = nearest(angle).to_f64()
         return
     }
-    let out = if d.height > 0 { pt(-v.y, v.x) } else { pt(v.y, -v.x) }
-    let start = plus(d.a, resized(out, size_of(d.height)))
-    let half = pt(v.x / 2, v.y / 2)
+    let out = wrapped(if d.height > 0 { pt(-v.y, v.x) } else { pt(v.y, -v.x) })
+    let start = wrapped(plus(d.a, resized(out, size_of(d.height))))
+    let half = pt(nearest(v.x.to_f64() / 2.0), nearest(v.y.to_f64() / 2.0))
     let turn = if half.x == 0 { if half.y < 0 { 90.0 } else if half.y > 0 { -90.0 } else { 0.0 } } else if half.x < 0 { -90.0 } else { 90.0 }
     let off = kicad_plot.spin_about(half, pt(0, 0), turn)
-    d.words.at = plus(start, plus(half, resized(off, pen_of(d.words) + d.words.high)))
+    d.words.at = wrapped(plus(start, plus(half, resized(off, pen_of(d.words) + d.words.high))))
     let angle = turned(360.0 - bearing_of(half))
     if angle > 90.0 && angle <= 270.0 { angle -= 180.0 }
     d.words.angle = angle
@@ -504,4 +525,27 @@ test "Altium odd copper layer stacks add an unused copper layer and locked diele
     b3.set_layers(BoardRecord { origin: pt(0, 0), layers: 3, tiers: [t1b, t2, t3, t4], corners: [], lost: 0 })?
     assert b3.copper == 4 && b3.layer(1) == F_CU && b3.layer(2) == 4 && b3.layer(3) == B_CU
     assert b3.names.lookup(6) == .Some("[unused]") && b3.names.lookup(B_CU) == .Some("L3")
+}
+
+test "Altium stacks without an end or with too many copper layers are refused in words, empty ones have no copper" {
+    let plain = Tier { id: 1, name: "L", next: 0, prev: 0, copper: 18000, constant: 4.0, thick: 1000, material: "FR4", tangent: 0.02, used: true, kind: 0 }
+    let chain: Vec<Tier> = []
+    for i in 0..70u64 { let t = plain.clone(); t.id = i + 1; t.next = if i < 64 { i.to_i64() + 2 } else { 0 }; chain.push(t) }
+    let why = stack_refusal(chain)
+    assert why.contains("65 copper layers")
+    chain[63].next = 0
+    assert stack_refusal(chain).is_empty()
+    chain[1].next = 1
+    assert stack_refusal(chain).contains("no end")
+    let b = Board.new()
+    b.set_layers(BoardRecord { origin: pt(0, 0), layers: 0, tiers: [], corners: [], lost: 0 })?
+    let out = b.text("", [])
+    assert b.copper == 0 && !out.contains(".Cu\"") && out.contains("(stackup")
+}
+
+// What is said of a stack that is refused.
+priv fn stack_refusal(tiers: Vec<Tier>) -> str {
+    let b = Board.new()
+    b.set_layers(BoardRecord { origin: pt(0, 0), layers: 0, tiers: tiers.clone(), corners: [], lost: 0 }) catch { e => return e.what.clone() }
+    ""
 }

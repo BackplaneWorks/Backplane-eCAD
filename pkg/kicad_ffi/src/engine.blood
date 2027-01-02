@@ -198,6 +198,8 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
     if pcbnew.footprint_library.dispatch(op, input)? is .Some(res) {
         return .Some(move res)
     }
+    if op == "board.put_right" { return .Some(kicad_ipc.put_right(input)) }
+    if op == "board.older_words" { return .Some(kicad_ipc.in_older_words(input)) }
     if pcbnew.structure.dispatch(op, input)? is .Some(res) {
         return .Some(move res)
     }
@@ -210,7 +212,7 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
     if pcbnew.pcb_sync.dispatch(op, input) is .Some(res) {
         return .Some(move res)
     }
-    if pcbnew.replicate.dispatch(op, input)? is .Some(res) {
+    if pcbnew.replicate.dispatch(op, input, |packed: str| kicad_ipc.picture_over(packed))? is .Some(res) {
         return .Some(move res)
     }
     if eeschema.hierarchy.dispatch(op, input) is .Some(res) {
@@ -418,8 +420,9 @@ priv fn drop_section_edit(before: str, doc: kicad_doc.Document, drops: [str], co
     .Some(kicad_doc.raw(id, text))
 }
 
-priv fn append_drop_result(before: str, staged: kicad_doc.Document, version: i64, change: pcbnew.zone_io.DropEdit, mut out: Vec<kicad_doc.Edit>) -> bool {
-    let codes = if version < 20251028 { board_net_codes(before) } else { Map.new() }
+/// `after` is the board with the edit, whose list has the numbers of new nets, too.
+priv fn append_drop_result(before: str, after: str, staged: kicad_doc.Document, version: i64, change: pcbnew.zone_io.DropEdit, mut out: Vec<kicad_doc.Edit>) -> bool {
+    let codes = if version < 20251028 { board_net_codes(after) } else { Map.new() }
     for n in change.nets {
         let ne = kicad_doc.route_net_edit(staged, n.uuid.lower(), n.net, codes) catch { _ => return false }
         out.push(move ne)
@@ -471,7 +474,7 @@ priv fn stage_teardrops(mut s: Session, input: str, mut out: [u8], mut needed: u
                 let after = kicad_doc.render_for_drop_update(staged, s.source) catch { _ => return E_PARSE }
                 let made = pcbnew.zone_io.drops_after_edit(before, after, req.project, req.dru, touched) catch { _ => return E_PARSE }
                 if made is .Some(change) {
-                    if !append_drop_result(before, staged.doc, s.scene.version, change, mut extra) { return E_PARSE }
+                    if !append_drop_result(before, after, staged.doc, s.scene.version, change, mut extra) { return E_PARSE }
                 }
             }
         }

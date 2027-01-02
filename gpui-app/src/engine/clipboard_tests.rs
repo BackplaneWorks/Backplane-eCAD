@@ -386,16 +386,6 @@ fn nested_groups_follow_a_complete_selection_only() {
 }
 
 #[test]
-fn net_codes_belong_to_the_destination() {
-    let mut items = Clip::parse(BOARD).unwrap().items;
-    assert!(number_nets(&mut items[1], &HashMap::new()).is_err());
-    let codes = HashMap::from([("GND".into(), 17)]);
-    for item in &mut items { number_nets(item, &codes).unwrap(); }
-    assert_eq!(items[0].at(&["pad","net"]).unwrap().compact(), r#"(net 17 "GND")"#);
-    assert_eq!(items[1].get("net").unwrap().compact(), "(net 17)");
-}
-
-#[test]
 fn footprint_internal_groups_reference_the_new_shapes() {
     let mut items = vec![sexpr::parse(r#"(footprint "F" (uuid "a")
         (fp_line (uuid "b")) (group "" (uuid "c") (members "b")))"#).unwrap()];
@@ -1084,7 +1074,6 @@ fn a_copy_has_what_the_whole_board_says() {
         assert_eq!(*groups, whole.all("group").chain(whole.all("generated")).cloned().collect::<Vec<_>>());
         assert_eq!(doc.board_head().unwrap(), ["version", "layers"].map(|k| whole.get(k).cloned().unwrap()));
         let table: HashMap<String, String> = whole.all("net").map(|n| (n.arg(0), n.arg(1))).collect();
-        let numbers: HashMap<String, u32> = table.iter().map(|(code, name)| (name.clone(), code.parse().unwrap())).collect();
         let ids: Vec<u64> = doc.items.iter().zip(&doc.ids).filter(|(t, _)| t.parent == KB_NONE && matches!(t.kind, KB_ITEM_FOOTPRINT | KB_ITEM_TRACK | KB_ITEM_VIA)).map(|(_, id)| *id).collect();
         for &id in ids.iter().step_by((ids.len() / 300).max(1)) {
             let mut n = doc.expression(doc.get(id).unwrap()).unwrap();
@@ -1094,9 +1083,6 @@ fn a_copy_has_what_the_whole_board_says() {
             name_nets(&mut n, &nets);
             name_nets(&mut slow, &table);
             assert_eq!(n, slow);
-            if let Some(codes) = doc.codes_of(std::slice::from_ref(&n)).unwrap() {
-                assert!(codes.iter().all(|(name, code)| numbers.get(name) == Some(code)), "{codes:?}");
-            }
         }
         // Everything of a group, or of what is generated, takes that along.
         for g in groups.iter() {

@@ -184,6 +184,12 @@ impl KicadBloodPane {
         let (mut soon, mut read, mut ask) = (false, vec![], vec![]);
         let now = Instant::now();
         for (_, sheet) in self.watched() {
+            if !sheet.doc.know_touched_soon() {
+                soon = true;
+                // Not as if it had been dealt with.
+                if let Some(file) = had.remove(sheet.doc.path()) { kept.insert(sheet.doc.path().to_owned(), file); }
+                continue;
+            }
             let Some(stamp) = sheet.doc.outside() else { continue };
             let path = sheet.doc.path().to_owned();
             let mut file = had.remove(&path).unwrap_or_else(|| Outside::new(stamp));
@@ -597,6 +603,13 @@ impl KicadBloodPane {
         kept
     }
 
+    /// Writes the document over the file that the person was asked about, or asks again when that was changed since.
+    fn overwrite(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.keep_yours(path, cx) {
+            self.save_file_behind(path.to_owned(), cx);
+        }
+    }
+
     /// Another pane has read the file again, and for this one, too, if it was here then: this one shows
     /// that, and gives up `was`.
     fn follow_reread(&mut self, path: &Path, was: u64, read: Option<Read>, cx: &mut Context<Self>) {
@@ -654,10 +667,16 @@ impl KicadBloodPane {
             div().id(id).flex_none().px_2().py(px(2.)).border_1().border_color(theme.line()).text_color(color).cursor_pointer().hover(move |d| d.bg(theme.hover())).child(label)
         };
         let (reload, keep) = (path.clone(), path);
+        let drawing = self.sheets.contains_key(&self.mode());
         Some(
             div().id("file-changed").occlude().w_full().flex().flex_wrap().items_center().gap_2().px_2().py_1()
                 .bg(theme.raise()).border_1().border_color(theme.warn()).text_color(theme.text())
-                .child(div().flex_1().min_w(px(180.)).child("This file changed on disk."))
+                .child(div().flex_1().min_w(px(180.)).child(if drawing { "This file changed on disk, and you have unsaved edits." } else { "This file changed on disk." }))
+                .when(drawing, |d| d.child(button("file-copy", "Save a copy…", theme.text()).on_click(cx.listener(|this, _, _, cx| {
+                    let asked = this.ask_save_copy(cx);
+                    this.say(asked);
+                    cx.notify();
+                }))))
                 .child(button("file-reload", "Reload (lose your edits)", theme.danger()).on_click(cx.listener(move |this, _, _, cx| {
                     let here = this.watched().find(|(_, s)| s.doc.path() == reload).map(|(_, s)| s.doc.handle());
                     if this.held() || here.is_some_and(|d| this.held_elsewhere(cx).contains(&d)) {
@@ -671,8 +690,8 @@ impl KicadBloodPane {
                     }
                     cx.notify();
                 })))
-                .child(button("file-keep", "Keep yours", theme.text()).on_click(cx.listener(move |this, _, _, cx| {
-                    this.keep_yours(&keep, cx);
+                .child(button("file-keep", if drawing { "Keep yours (overwrite the file)" } else { "Keep yours" }, if drawing { theme.danger() } else { theme.text() }).on_click(cx.listener(move |this, _, _, cx| {
+                    if drawing { this.overwrite(&keep, cx) } else { this.keep_yours(&keep, cx); }
                 })))
                 .into_any_element(),
         )
@@ -760,6 +779,83 @@ mod tests {
         agent.apply(&edit).unwrap();
         assert!(shown.behind().unwrap());
         assert_eq!(next(&mut shown), Next::Ask);
+    }
+
+    /// As a branch switched back and forth leaves it: another file with the same bytes.
+    fn replace(path: &Path, text: &str) {
+        let new = path.with_extension("new");
+        std::fs::write(&new, text).unwrap();
+        std::fs::rename(&new, path).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs the Blood library"]
+    fn the_same_bytes_again_are_no_conflict_for_unsaved_edits() {
+        for (name, text, id) in [
+            ("b.kicad_pcb", BOARD, "11111111-1111-4111-8111-111111111111"),
+            ("s.kicad_sch", "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"22222222-2222-4222-8222-222222222222\") (paper \"A4\") (lib_symbols)\n\t(text \"A\" (exclude_from_sim no) (at 50.8 50.8 0) (effects (font (size 1.27 1.27))) (uuid \"11111111-1111-4111-8111-111111111111\"))\n\t(sheet_instances (path \"/\" (page \"1\")))\n)\n", "11111111-1111-4111-8111-111111111111"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let mut doc = Document::open_shared(&path).unwrap();
+            let id = doc.find(id).unwrap();
+            let edit = Edit::Move { ids: vec![id], delta: [1.27, 0.] };
+            doc.apply(&edit).unwrap();
+            replace(&path, text);
+            assert!(doc.outside().is_some() && doc.unsaved_now());
+            // What the watcher does, which does not wait for the disk.
+            while !doc.know_touched_soon() { std::thread::sleep(Duration::from_millis(5)) }
+            assert!(doc.outside().is_none() && doc.unsaved_now(), "{name}: still unsaved, and nothing to ask");
+            // Saved before the watcher has looked.
+            replace(&path, text);
+            doc.save_changed().unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved != text && !doc.unsaved_now());
+            // The same for what was written here.
+            doc.apply(&edit).unwrap();
+            replace(&path, &saved);
+            let mut behind = doc.begin_save().unwrap().expect("something to write");
+            behind.write().unwrap();
+            doc.finish_save(behind).unwrap();
+            assert!(!doc.unsaved_now() && std::fs::read_to_string(&path).unwrap() != saved);
+            // Other bytes are a conflict, also of the same size.
+            doc.apply(&edit).unwrap();
+            let theirs = std::fs::read_to_string(&path).unwrap().replace("\"A\"", "\"B\"");
+            replace(&path, &theirs);
+            assert!(doc.know_touched_soon() || { std::thread::sleep(Duration::from_millis(300)); doc.know_touched_soon() });
+            assert!(doc.outside().is_some() && doc.save().unwrap_err().contains("changed on disk"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+            // A copy keeps what is here. Then the file is overwritten, but only as it was seen, touched or not.
+            let copy = path.with_file_name(format!("copy-{name}"));
+            doc.save_copy(&copy).unwrap();
+            assert!(std::fs::read_to_string(&copy).unwrap() == doc.text().unwrap() && doc.unsaved_now());
+            let seen = doc.outside().unwrap();
+            assert!(doc.keep_over(seen));
+            replace(&path, &theirs);
+            doc.undo().unwrap();
+            doc.know_touched_soon();
+            doc.save().unwrap();
+            assert!(!doc.unsaved_now() && std::fs::read_to_string(&path).unwrap().contains("\"A\""));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the Blood library"]
+    fn a_file_that_is_gone_is_written_anew_when_asked_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, BOARD).unwrap();
+        let mut doc = Document::open_shared(&path).unwrap();
+        let id = doc.find("11111111-1111-4111-8111-111111111111").unwrap();
+        doc.apply(&Edit::Move { ids: vec![id], delta: [1., 0.] }).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let refused = doc.begin_save().err().unwrap();
+        assert!(refused.contains("Save again") && !path.exists() && doc.unsaved_now(), "{refused}");
+        assert!(doc.begin_save().unwrap().is_none());
+        assert!(path.is_file() && !doc.unsaved_now() && doc.outside().is_none());
     }
 
     #[test]

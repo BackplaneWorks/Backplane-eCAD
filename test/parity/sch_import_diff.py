@@ -143,6 +143,8 @@ def one(source, bin, word):
         if mine[0] == 2 and not list(b.iterdir()):
             return source, None, []
         theirs = run(ORACLE, source, word, a)
+        if theirs[0] == 255 and any("Unhandled exception" in l for l in theirs[2]) and mine[0] == 3:
+            return source, "fell", []
         bad = [f"{what}: {x!r} / {y!r}"[:600] for what, x, y in zip(("status", "stdout", "stderr"), theirs, mine) if x != y]
         left, right = {f.name for f in a.iterdir()}, {f.name for f in b.iterdir()}
         bad += [f"only KiCad writes {n}" for n in sorted(left - right)] + [f"KiCad does not write {n}" for n in sorted(right - left)]
@@ -195,7 +197,7 @@ def main():
             if bad and varies(source, bin, word, bad):
                 counts["same but for data that KiCad makes anew each time"] += 1
                 continue
-            counts["left to KiCad" if good is None else "same" if good else "differ"] += 1
+            counts["KiCad falls over, ours says what is wrong" if good == "fell" else "left to KiCad" if good is None else "same" if good else "differ"] += 1
             if good is None:
                 print(f"LEFT {source}")
             if bad:

@@ -1,0 +1,211 @@
+/// Letters with accents, written in the way the font has them (hb-ot-shape-normalize.cc of HarfBuzz 12.3.2, Old MIT license).
+namespace kicad_plot
+
+/// The letter for a character followed by one that picks a variant of it.
+fn FontFile.variant_of(f: FontFile, c: u64, pick: u64) -> u64 {
+    let (cmap, _) = f.table("cmap")
+    for i in 0..f.u16(cmap + 2) {
+        let at = cmap + f.u32(cmap + 8 + 8 * i)
+        if f.u16(cmap + 4 + 8 * i) != 0 || f.u16(cmap + 6 + 8 * i) != 5 || f.u16(at) != 14 { continue }
+        for k in 0..f.u32(at + 6) {
+            let r = at + 10 + 11 * k
+            if f.u16(r) * 256 + f.u8(r + 2) != pick { continue }
+            let (usual, own) = (f.u32(r + 3), f.u32(r + 7))
+            if usual != 0 { for n in 0..f.u32(at + usual) {
+                let q = at + usual + 4 + 4 * n
+                let first = f.u16(q) * 256 + f.u8(q + 2)
+                if c >= first && c <= first + f.u8(q + 3) { return f.glyph_of(c) }
+            } }
+            if own != 0 { for n in 0..f.u32(at + own) {
+                let q = at + own + 4 + 5 * n
+                if f.u16(q) * 256 + f.u8(q + 2) == c { return f.u16(q + 3) }
+            } }
+            return 0
+        }
+    }
+    0
+}
+
+struct Normal { way: u64, marks_placed: bool }
+
+/// A character that takes the place of the one in hand.
+fn LetterRow.put_char(mut r: LetterRow, c: u64, g: u64) {
+    let s = glyph_for(c, r.at[r.i].from)
+    s.mask = r.at[r.i].mask
+    s.act = r.at[r.i].act
+    s.syllable = r.at[r.i].syllable
+    s.g = g
+    r.out.push(move s)
+}
+
+fn Normal.split(n: Normal, f: FontFile, c: u64) -> Option<(u64, u64)> {
+    if n.way == WAY_INDIC && (c == 0x931 || c == 0x9DC || c == 0x9DD || c == 0xB94) { return .None }
+    if n.way == WAY_KHMER && (c >= 0x17BE && c <= 0x17C0 || c == 0x17C4 || c == 0x17C5) { return .Some((0x17C1, c)) }
+    char_split(c)
+}
+
+fn Normal.join(n: Normal, f: FontFile, a: u64, b: u64) -> Option<u64> {
+    if n.way == WAY_HEBREW { if char_join(a, b) is .Some(c) { return .Some(c) }; return if n.marks_placed { .None } else { join_hebrew(a, b) } }
+    if n.way == WAY_INDIC || n.way == WAY_KHMER || n.way == WAY_ALL_OTHER {
+        let k = char_kind(a)
+        if k >= KIND_SPACING_MARK && k <= KIND_MARK { return .None }
+        if n.way == WAY_INDIC && a == 0x9AF && b == 0x9BC { return .Some(0x9DF) }
+    }
+    char_join(a, b)
+}
+
+/// Writes a character as others that the font has; says how many, 0 for none.
+fn Normal.decompose(n: Normal, f: FontFile, mut r: LetterRow, short: bool, c: u64) -> u64 {
+    let (a, b) = n.split(f, c) ?? return 0
+    let gb = if b != 0 { f.glyph_of(b) } else { 0 }
+    if b != 0 && gb == 0 { return 0 }
+    let ga = f.glyph_of(a)
+    let count: u64 = 0
+    if !(short && ga != 0) { count = n.decompose(f, mut r, short, a) }
+    if count == 0 {
+        if ga == 0 { return 0 }
+        r.put_char(a, ga)
+        count = 1
+    }
+    if b != 0 { r.put_char(b, gb); count += 1 }
+    count
+}
+
+fn Normal.one(n: Normal, f: FontFile, mut r: LetterRow, short: bool) {
+    let c = r.at[r.i].c
+    let g = f.glyph_of(c)
+    if short && g != 0 { r.at[r.i].g = g; r.next(); return }
+    if n.decompose(f, mut r, short, c) > 0 { r.i += 1; return }
+    if g == 0 && r.at[r.i].kind == KIND_SPACE && space_part(c) != 0 {
+        let blank = f.glyph_of(0x20)
+        if blank != 0 { r.at[r.i].space = space_part(c); g = blank }
+    }
+    if g == 0 && c == 0x2011 { g = f.glyph_of(0x2010) }
+    r.at[r.i].g = g
+    r.next()
+}
+
+fn is_picker(c: u64) -> bool { c >= 0xFE00 && c <= 0xFE0F || c >= 0xE0100 && c <= 0xE01EF }
+
+/// Letters with a character after them that picks a variant are left as they are.
+fn Normal.with_picker(n: Normal, f: FontFile, mut r: LetterRow, end: u64) {
+    while r.i < end {
+        if r.i + 1 < end && is_picker(r.at[r.i + 1].c) {
+            let g = f.variant_of(r.at[r.i].c, r.at[r.i + 1].c)
+            if g != 0 {
+                let c = r.at[r.i].c
+                r.merge(r.i, r.i + 2)
+                r.put_char(c, g)
+                r.i += 2
+            } else { 
+                r.at[r.i].g = f.glyph_of(r.at[r.i].c)
+                r.next()
+                r.at[r.i].kind = KIND_FORMAT
+                r.at[r.i].class = 0
+                r.at[r.i].g = f.glyph_of(r.at[r.i].c)
+                r.next()
+            }
+            while r.i < end && is_picker(r.at[r.i].c) { r.at[r.i].g = f.glyph_of(r.at[r.i].c); r.next() }
+        } else { r.at[r.i].g = f.glyph_of(r.at[r.i].c); r.next() }
+    }
+}
+
+fn Normal.run(n: Normal, f: FontFile, mut r: LetterRow) {
+    if r.at.is_empty() { return }
+    let never = n.way == WAY_HANGUL || n.way == WAY_PLAIN_MARKS
+    let might = never || n.way < WAY_INDIC
+    let simple = true
+    let count = r.at.len()
+    r.start()
+    while r.i < count {
+        let end = r.i + 1
+        while end < count && !r.at[end].is_unicode_mark() { end += 1 }
+        if end < count { end -= 1 }
+        while r.i < end { n.one(f, mut r, might) }
+        if r.i == count { break }
+        simple = false
+        end = r.i + 1
+        while end < count && r.at[end].is_unicode_mark() { end += 1 }
+        let picks = false
+        for k in r.i..end { if is_picker(r.at[k].c) { picks = true } }
+        if picks { n.with_picker(f, mut r, end) } else { while r.i < end { n.one(f, mut r, never) } }
+    }
+    r.finish()
+    if !simple {
+        let i: u64 = 0
+        while i < r.at.len() {
+            if r.at[i].class == 0 { i += 1; continue }
+            let end = i + 1
+            while end < r.at.len() && r.at[end].class != 0 { end += 1 }
+            if end - i <= 32 {
+                for k in i + 1..end {
+                    let j = k
+                    while j > i && r.at[j - 1].class > r.at[k].class { j -= 1 }
+                    if j != k { r.merge(j, k + 1); r.lift(k, j) }
+                }
+                if n.way == WAY_ARABIC { reorder_arabic(mut r, i, end) } else if n.way == WAY_HEBREW { reorder_hebrew(mut r, i, end) }
+            }
+            i = end + 1
+        }
+    }
+    for i in 1..r.at.len() { if r.at[i].c == 0x34F && i + 1 < r.at.len() && (r.at[i + 1].class == 0 || r.at[i - 1].class <= r.at[i + 1].class) { r.at[i].hidden = false } }
+    if simple || never { return }
+    r.start()
+    r.next()
+    let base: u64 = 0
+    while r.i < r.at.len() {
+        let s = r.at[r.i].clone()
+        let last = r.out.len() - 1
+        if s.is_unicode_mark() && (base == last || r.out[last].class < s.class) {
+            if n.join(f, r.out[base].c, s.c) is .Some(c) {
+                let g = f.glyph_of(c)
+                if g != 0 {
+                    r.next()
+                    r.merge_out(base, r.out.len())
+                    r.out.truncate(r.out.len() - 1)
+                    let whole = glyph_for(c, r.out[base].from)
+                    whole.g = g; whole.mask = r.out[base].mask; whole.syllable = r.out[base].syllable; whole.act = r.out[base].act
+                    r.out[base] = move whole
+                    continue
+                }
+            }
+        }
+        r.next()
+        if r.out[r.out.len() - 1].class == 0 { base = r.out.len() - 1 }
+    }
+    r.finish()
+}
+
+/// Takes the letter at `from` forward to `to`.
+fn LetterRow.lift(mut r: LetterRow, from: u64, to: u64) {
+    let s = r.at[from].clone()
+    let k = from
+    while k > to { r.at[k] = r.at[k - 1].clone(); k -= 1 }
+    r.at[to] = move s
+}
+
+fn join_hebrew(a: u64, b: u64) -> Option<u64> {
+    let c: u64 = match b {
+        0x5B4 => if a == 0x5D9 { 0xFB1D } else { 0 }
+        0x5B7 => if a == 0x5F2 { 0xFB1F } else if a == 0x5D0 { 0xFB2E } else { 0 }
+        0x5B8 => if a == 0x5D0 { 0xFB2F } else { 0 }
+        0x5B9 => if a == 0x5D5 { 0xFB4B } else { 0 }
+        0x5BC => if a >= 0x5D0 && a <= 0x5EA && a != 0x5D7 && a != 0x5DD && a != 0x5DF && a != 0x5E2 && a != 0x5E5 { 0xFB30 + a - 0x5D0 } else if a == 0xFB2A { 0xFB2C } else if a == 0xFB2B { 0xFB2D } else { 0 }
+        0x5BF => if a == 0x5D1 { 0xFB4C } else if a == 0x5DB { 0xFB4D } else if a == 0x5E4 { 0xFB4E } else { 0 }
+        0x5C1 => if a == 0x5E9 { 0xFB2A } else if a == 0xFB49 { 0xFB2C } else { 0 }
+        0x5C2 => if a == 0x5E9 { 0xFB2B } else if a == 0xFB49 { 0xFB2D } else { 0 }
+        _ => 0,
+    }
+    if c == 0 { .None } else { .Some(c) }
+}
+
+fn reorder_hebrew(mut r: LetterRow, start: u64, end: u64) {
+    for i in start + 2..end {
+        let (a, b, c) = (r.at[i - 2].class, r.at[i - 1].class, r.at[i].class)
+        if (a == 20 || a == 21) && (b == 22 || b == 23) && (c == 25 || c == 220) {
+            r.merge(i - 1, i + 1)
+            r.lift(i, i - 1)
+            return
+        }
+    }
+}

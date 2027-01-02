@@ -1,0 +1,253 @@
+namespace kicad_import
+
+// The libraries in files of EasyEDA's standard edition: what `fp upgrade` makes of a board or a footprint, and `sym upgrade` of sheets or a symbol.
+
+/// Where a list of things comes to one that a library can take: its name, and how far it can be read.
+struct EasyEntry { name: str, rows: Vec<str>, head: Vec<str> }
+
+/// The parts of a library among the things of a document, each with its name.
+fn easy_entries(shapes: [str], key: str) -> Vec<EasyEntry> {
+    let out: Vec<EasyEntry> = []
+    for s in shapes {
+        let rows = s.replace("#@$", "\n").split("\n")
+        let head = rows[0].split("~")
+        if head[0] != "LIB" || head.len() < 4 { continue }
+        let name = easy_param(head[3], key) ?? "Unknown_${head[1]}_${head[2]}"
+        let (r, h): (Vec<str>, Vec<str>) = ([], [])
+        for x in rows { r.push(x.clone()) }
+        for x in head { h.push(x.clone()) }
+        out.push(EasyEntry { name, rows: move r, head: move h })
+    }
+    out
+}
+
+/// The parameters of a document that is one footprint or one symbol.
+fn easy_own_params(doc: std.json.Value) -> Option<Map<str, str>> fails { Broken } {
+    let out: Map<str, str> = Map.new()
+    if doc.get_view("c_para") is .Some(x) { if !x.is_null() { for p in easy_pairs(x.to_owned())? { out.insert(p.0.clone(), p.1.clone()) }; return .Some(out) } }
+    let head = doc.get_view("head") ?? return .None
+    let x = head.get_view("c_para") ?? return .None
+    if !x.is_object() { return .None }
+    for p in easy_pairs(x.to_owned())? { out.insert(p.0.clone(), p.1.clone()) }
+    .Some(out)
+}
+
+/// KiCad puts a text at one coordinate and then at the other, and keeps each time where that is in the part as it is turned.
+fn Foot.put_field(f: Foot, mut w: Words) {
+    let g = Foot { lib: "", name: "", back: f.back, at: pt(0, 0), angle: f.angle, reference: w.clone(), value: w.clone() }
+    w.at = pt(g.outside(g.seen_from(pt(w.at.x, 0))).x, w.at.y)
+}
+
+/// The footprint goes by its package, whatever the library calls it.
+fn Easy.library_part(mut e: Easy, move f: Foot, mut pens: Pens) -> Item needs { std.sys.Fs } fails { Broken } {
+    f.add_yard_with_fonts(mut pens, e.board, "")
+    f.name_on_fab()
+    // A library has no nets.
+    for i in 0..f.pads.len() { f.pads[i].net = 0 }
+    for i in 0..f.zones.len() { f.zones[i].net = 0 }
+    for i in 0..f.drawn.len() { f.drawn[i].net = 0 }
+    f.reference.hidden = false; f.reference.at = pt(0, 0); f.reference.angle = 0.0; f.reference.across = 0; f.reference.down = 0
+    f.value.hidden = false; f.value.at = pt(0, 0); f.value.angle = 0.0; f.value.across = 0; f.value.down = 0
+    // The corners of a zone are the part's own by now.
+    let zones = f.zones.clone()
+    let g = Foot { lib: "", name: "", back: false, at: pt(0, 0), angle: f.angle, reference: f.reference.clone(), value: f.value.clone() }
+    for i in 0..f.zones.len() { for k in 0..f.zones[i].rings.len() { f.zones[i].rings[k] = ring_of(f.zones[i].rings[k].points().map({ p => g.outside(p) })) } }
+    f.place_fields()?
+    f.zones = zones
+    f.put_field(mut f.reference)
+    f.put_field(mut f.value)
+    f.to_own_frame()
+    e.board.library_item(Flat.of(f, 32).saved(), f.name, pt(0, 0), [], true)
+}
+
+/// Adds the footprints of a board or a footprint to `out`. Those made before something goes wrong stay.
+pub fn read_easyeda_footprints(path: str, data: [u8], mut out: Vec<Item>, mut pens: Pens, mut zip: Zip) needs { std.sys.Fs } fails { Broken } {
+    let doc = (easy_document(path, data, mut zip) catch { _ => .None }) ?? fail broken("Unable to find valid footprints in '$path'")
+    let e = Easy { board: library_board(), nets: Map.new(), zero: Zero { x: 0.0, y: 0.0 } }
+    let shapes: Vec<str> = if doc.get_view("shape") is .Some(list) { easy_texts(list.to_owned())? } else { [] }
+    let tag = easy_at(easy_at(doc, "head")?, "docType")?
+    let kind = match tag { .Str { value } => lead_number(value), .Number { .. } => easy_whole(tag)?, _ => 0 }
+    if kind == 4 {
+        let params = easy_own_params(doc)?
+        let _ = easy_texts(easy_at(doc, "layers")?)?
+        // KiCad stops working altogether at one without parameters.
+        let p = params ?? fail broken("the footprint has no parameters")
+        let zero = Zero { x: easy_coordinate(doc, "x"), y: easy_coordinate(doc, "y") }
+        let f = e.easy_part_of(p.lookup("package") ?? "", zero, 0.0, false, shapes, 0)?
+        out.push(e.library_part(move f, mut pens)?)
+        return
+    }
+    let met: Set<str> = Set.new()
+    let stuck: Option<str> = .None
+    for x in easy_entries(shapes, "package") {
+        // KiCad passes all parts before the one it looks for, and stops at a number that is none.
+        let (own, turn, back): (Zero, f64, bool) = (Zero { x: 0.0, y: 0.0 }, 0.0, false)
+        if stuck.is_none() {
+            let stand = easy_stand(x.head) catch { Broken { what } => { stuck = .Some(what); (own, turn, back) } }
+            own = stand.0; turn = stand.1; back = stand.2
+        }
+        if met.contains(x.name) { continue }
+        if stuck is .Some(what) { fail Broken { what: what.clone() } }
+        met.insert(x.name.clone())
+        let f = e.easy_part_of(easy_param(x.head[3], "package") ?? "", own, turn, back, x.rows, 1)?
+        out.push(e.library_part(move f, mut pens)?)
+    }
+}
+
+/// Where a part is, how it is turned, and whether it is on the back.
+fn easy_stand(head: [str]) -> (Zero, f64, bool) fails { Broken } {
+    let own = Zero { x: easy_real(head[1])?, y: easy_real(head[2])? }
+    let (turn, side) = (at_field(head, 4), at_field(head, 7))
+    (own, if turn.is_empty() { 0.0 } else { easy_real(turn)? }, !side.is_empty() && in_32_bits(easy_real(side)?) == 2)
+}
+
+/// The sheets or the symbol in a file, or nothing when KiCad takes it for no library. Of an archive it has the other edition's reader only.
+fn easy_symbol_document(data: [u8]) -> Option<std.json.Value> {
+    let v = easy_json(data) ?? return .None
+    if !v.is_object() { return .None }
+    if v.get_view("head") is .None { if v.get_view("dataStr") is .Some(inner) { if inner.is_object() && inner.get_view("head") is .Some(_) { v = inner.to_owned() } } }
+    if (try easy_fits(v)) is .Err(_) { return .None }
+    if [1i64, 2, 5].any({ k => k == es_kind(v) }) { .Some(v) } else { .None }
+}
+
+pub fn is_easyeda_symbols(data: [u8]) -> bool { easy_symbol_document(data).is_some() }
+
+/// The symbols of a file, by name. What `unread` fails with is left to KiCad where there is one.
+pub fn read_easyeda_symbols(path: str, data: [u8], mut heard: EsHeard) -> Vec<(str, str)> fails { Broken } {
+    let out: Vec<(str, str)> = []
+    let doc = easy_symbol_document(data) ?? fail broken("Unable to find a valid schematic file in '$path'")
+    if es_kind(doc) == 2 {
+        let params = easy_own_params(doc) catch { Broken { what } => fail es_unlisted(path, what) } ?? return out
+        let zero = Zero { x: easy_coordinate(doc, "x"), y: easy_coordinate(doc, "y"), mils: true }
+        let name = params.lookup("name") ?? "Unknown"
+        out.push(es_library_symbol(params, name, params.lookup("name") ?? params.lookup("spiceSymbolName") ?? "Unknown", zero, es_shapes(doc)?, 0, mut heard) catch { Broken { what } => fail es_lost(path, name, what) })
+        return out
+    }
+    let all: Vec<EasyEntry> = []
+    let serial: Map<str, u64> = Map.new()
+    for shapes in es_library_sheets(doc) catch { Broken { what } => fail es_unlisted(path, what) } {
+        for s in shapes {
+            let rows = es_split(s.replace("#@$", "\n"), "\n")
+            if rows.is_empty() { continue }
+            let head = es_split(rows[0], "~")
+            if head.len() < 4 || head[0] != "LIB" { continue }
+            let name = "Unknown_${head[1]}_${head[2]}"
+            let words = es_split(head[3], "`")
+            let i: u64 = 1
+            while i < words.len() { if words[i - 1] == "spiceSymbolName" && !words[i].is_empty() { name = words[i].clone() }; i += 2 }
+            let n = serial.lookup(name) ?? 0
+            serial.insert(name.clone(), n + 1)
+            if n > 0 { name.push("_$n") }
+            all.push(EasyEntry { name, rows, head })
+        }
+    }
+    let met: Map<str, u64> = Map.new()
+    let stuck: Option<str> = .None
+    for x in all {
+        let at = kicad_plot.PF { x: 0.0, y: 0.0 }
+        if stuck.is_none() { at = es_pair(x.head, 1) catch { Broken { what } => { stuck = .Some(what); at } } }
+        // KiCad takes the first of a name again, and saves it once more.
+        if met.lookup(x.name) is .Some(k) { let again = out[k].clone(); es_replace(mut out, again); continue }
+        if stuck is .Some(what) { fail es_lost(path, x.name, what) }
+        let params: Map<str, str> = Map.new()
+        let words = es_split(x.head[3], "`")
+        let i: u64 = 1
+        while i < words.len() { params.insert(words[i - 1].clone(), words[i].clone()); i += 2 }
+        let one = es_library_symbol(params, x.name, params.lookup("name") ?? x.name.clone(), Zero { x: at.x, y: at.y, mils: true }, x.rows, 1, mut heard) catch { Broken { what } => fail es_lost(path, x.name, what) }
+        met.insert(x.name.clone(), es_replace(mut out, one))
+    }
+    out
+}
+
+/// Puts a symbol in the place of the one with its name, or at the end. The last of a name counts.
+fn es_replace(mut out: Vec<(str, str)>, one: (str, str)) -> u64 {
+    for i in 0..out.len() { if out[i].0 == one.0 { out[i] = one.clone(); return i } }
+    out.push(one.clone())
+    out.len() - 1
+}
+
+fn es_lost(path: str, name: str, what: str) -> Broken {
+    if what.contains("\0") { return Broken { what: what.clone() } }
+    broken("Error enumerating symbol library '$path': Error loading symbol '$name' from library '$path': $what")
+}
+
+/// What KiCad says when it cannot list the symbols.
+fn es_unlisted(path: str, what: str) -> Broken {
+    if what.contains("\0") { return Broken { what: what.clone() } }
+    broken("Error enumerating symbol library '$path': Error enumerating symbol library '$path': $what")
+}
+
+fn es_library_symbol(params: Map<str, str>, id: str, title: str, zero: Zero, rows: [str], skip: u64, mut heard: EsHeard) -> (str, str) fails { Broken } {
+    let p = es_part(params, title, zero, rows, skip, mut heard)?
+    // Only the letters before the first digit are kept.
+    let (reference, n) = (p.fields[0].1.value.clone(), 0u64)
+    while n < reference.len() && !digit(reference.byte(n)) { n += 1 }
+    p.fields[0].1.value = reference[0..n].clone()
+    let name = easy_name(title)
+    (name.clone(), es_tenths(p.look(name, name)?).pretty())
+}
+
+/// The things on each sheet of a document.
+fn es_library_sheets(doc: std.json.Value) -> Vec<Vec<str>> fails { Broken } {
+    let list = doc.get_view("schematics") ?? return [es_shapes(doc)?]
+    if list.is_null() { return [es_shapes(doc)?] }
+    let .List { items } = list.to_owned() else { fail pro_bad_type("array", list.to_owned()) }
+    for i in 0..items.len() { if items[i].is_object() { easy_fits(items[i])? } }
+    let out: Vec<Vec<str>> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        if es_kind(item) != 1 { continue }
+        let child = (item.get_view("dataStr") ?? fail unread("a sheet in it is not as EasyEDA writes it")).to_owned()
+        if child is .Str { value } { child = easy_json(std.bytes.of_str(value)) ?? continue }
+        if child.is_null() { fail unread("a sheet in it is not as EasyEDA writes it") }
+        // To KiCad anything but an object is a sheet with nothing on it.
+        if !child.is_object() { continue }
+        easy_fits(child)?
+        out.push(es_shapes(child)?)
+    }
+    out
+}
+
+fn easy_footprints_of(text: str, name: str) -> Vec<Item> fails { Broken } {
+    provide { std.sys.MemFs() } {
+        let out: Vec<Item> = []
+        let pens = Pens { font: kicad_plot.Font.new(), places: kicad_plot.FontPlaces {}, world: kicad_plot.World {}, file: "" }
+        let zip = Zip.new(name)
+        read_easyeda_footprints(name, std.bytes.of_str(text), mut out, mut pens, mut zip)?
+        out
+    }
+}
+
+test "a board gives each part once, and a footprint alone goes by its package" {
+    let part = "LIB~100~100~package`R1`~90~~id~1~0#@$$PAD~RECT~100~90~6~6~1~N1~1~0~~0~id~0~~Y~0"
+    let board = "{\"head\":{\"docType\":\"3\"},\"layers\":[],\"shape\":[\"$part\",\"$part\",\"LIB~5~6~a`b`~~~~~0#@$$PAD~RECT~5~6~6~6~1~~2~0~~0~id~0~~Y~0\"]}"
+    let all = easy_footprints_of(board, "a.json")?
+    assert all.len() == 2 && all[0].name == "R1" && all[1].name == ""
+    assert all[0].text.contains("(pad \"1\" smd rect") && !all[0].text.contains("N1")
+    let alone = easy_footprints_of("{\"head\":{\"docType\":\"4\",\"x\":5,\"y\":\"6\",\"c_para\":{\"package\":\"Q:2\"}},\"layers\":[],\"shape\":[\"PAD~RECT~5~6~6~6~1~~2~0~~0~id~0~~Y~0\"]}", "a.json")?
+    assert alone.len() == 1 && alone[0].name == "Q{colon}2" && alone[0].text.contains("(pad \"2\" smd rect")
+}
+
+test "a slot that has only length counts in the room a part takes" {
+    let one = easy_footprints_of("{\"head\":{\"docType\":\"3\"},\"layers\":[],\"shape\":[\"LIB~0~0~package`A`~~~id~1~0#@$$PAD~RECT~0~0~4~8~1~~1~0~~0~id~20~~Y~0\"]}", "a.json")?
+    // EasyEDA's unit is 0.254 mm. Half the slot is 2.54 mm, and the courtyard stands 0.25 mm off.
+    assert one[0].text.contains("(start -0.758 -2.79) (end 0.758 2.79)")
+}
+
+test "a document that is no list of sheets is told as KiCad does" {
+    let (why, none): (str, Vec<(str, str)>) = ("", [])
+    let heard = EsHeard {}
+    let _ = read_easyeda_symbols("a.json", std.bytes.of_str("{\"docType\":5,\"schematics\":7}"), mut heard) catch { Broken { what } => { why = what; none } }
+    assert why == "Error enumerating symbol library 'a.json': Error enumerating symbol library 'a.json': [json.exception.type_error.302] type must be array, but is number"
+}
+
+test "symbols of sheets go by their names, and their references have no number" {
+    let one = "LIB~0~0~spiceSymbolName`R`pre`R12`#@$$R~0~0~~~10~5~black~1~0~none"
+    let heard = EsHeard {}
+    let all = read_easyeda_symbols("a.json", std.bytes.of_str("{\"head\":{\"docType\":\"1\"},\"shape\":[\"$one\",\"$one\",\"LIB~0~0~spiceSymbolName`S`name`R`#@$$R~0~0~~~9~5~black~1~0~none\"]}"), mut heard)?
+    assert all.len() == 2 && all[0].0 == "R" && all[1].0 == "R_1" && all[1].1.contains("\"Reference\" \"R\"") && all[1].1.contains("2.54")
+    let (why, none): (str, Vec<(str, str)>) = ("", [])
+    let _ = read_easyeda_symbols("a.json", std.bytes.of_str("{\"head\":{\"docType\":\"1\"},\"shape\":[\"LIB~1x~0~spiceSymbolName`R`\"]}"), mut heard) catch { Broken { what } => { why = what; none } }
+    assert why == "Error enumerating symbol library 'a.json': Error loading symbol 'R' from library 'a.json': Failed to parse number from '1x'"
+    assert !is_easyeda_symbols(std.bytes.of_str("{\"head\":{\"docType\":\"3\"}}")) && !is_easyeda_symbols(std.bytes.of_str("[1]"))
+}

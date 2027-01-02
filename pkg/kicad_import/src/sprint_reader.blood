@@ -45,12 +45,16 @@ fn Sprint.count(mut s: Sprint) -> u64 fails { Broken } { if s.version >= 3 { s.f
 fn Sprint.number(mut s: Sprint) -> i64 fails { Broken } { if s.version >= 3 { s.whole()? } else { s.short()? } }
 fn Sprint.real(mut s: Sprint) -> f64 fails { Broken } { let low = s.four()?; std.f64.from_bits(low | s.four()? << 32) }
 
-/// A number of 32 bits, .None for one without end and what is no number.
-fn small_real(b: u64) -> Option<f64> {
+/// A number of 32 bits.
+fn small_real(b: u64) -> f64 {
     let power = (b >> 23) & 0xff
-    if power == 255 { return .None }
+    if power == 255 {
+        let endless = 1e308 * 10.0
+        if b & 0x7fffff != 0 { return endless - endless }
+        return if b >> 31 == 1 { 0.0 - endless } else { endless }
+    }
     let v = if power == 0 { (b & 0x7fffff).to_f64() * 0.0000000000000000000000000000000000000000000014012984643248171 } else { std.f64.from_bits((power + 896) << 52 | (b & 0x7fffff) << 29) }
-    .Some(if b >> 31 == 1 { -v } else { v })
+    if b >> 31 == 1 { -v } else { v }
 }
 
 /// The nearest number of 32 bits.
@@ -62,9 +66,9 @@ fn to_small(v: f64) -> f64 {
     std.f64.from_bits(cut << 29)
 }
 
-/// A coordinate; those that are no usual number are KiCad's to judge.
+/// A coordinate, which may be without end or no number.
 fn Sprint.coord(mut s: Sprint) -> f64 fails { Broken } {
-    if s.version >= 5 { return small_real(s.four()?) ?? fail broken("") }
+    if s.version >= 5 { return small_real(s.four()?) }
     if s.version >= 3 { to_small(s.whole()?.to_f64()) } else { s.short()?.to_f64() }
 }
 
@@ -74,11 +78,14 @@ const CYRILLIC: [u64; 64] = [
 ]
 
 /// Letters: UTF-8, or else Windows' Cyrillic ones, or its Western ones when only German letters are among them.
-fn sprint_words(d: [u8]) -> str fails { Broken } {
-    if d.any({ c => c == 0 }) { fail broken("") }
-    if (try std.text.from_utf8_slice(d)).ok() is .Some(s) { return s.clone() }
+fn sprint_words(all: [u8]) -> str fails { Broken } {
+    // KiCad's texts end at a zero letter.
+    let n: u64 = 0
+    while n < all.len() && all[n] != 0 { n += 1 }
+    let d = all[..n]
+    if (try std.text.from_utf8_slice(all)).ok().is_some() { return std.text.from_utf8_slice(d) catch { _ => "" } }
     let german = true
-    for c in d { if c >= 0x80 && !(c == 0xc4 || c == 0xd6 || c == 0xdc || c == 0xe4 || c == 0xf6 || c == 0xfc || c == 0xdf) { german = false } }
+    for c in all { if c >= 0x80 && !(c == 0xc4 || c == 0xd6 || c == 0xdc || c == 0xe4 || c == 0xf6 || c == 0xfc || c == 0xdf) { german = false } }
     let out = std.bytes.Bytes.new()
     for c in d {
         let v = c.to_u64()
@@ -114,13 +121,13 @@ fn Sprint.points(mut s: Sprint, mut t: SprintThing) fails { Broken } {
             // KiCad steps back over a corner without a usual X, and so meets it again until it has counted them all.
             let power = (a >> 23) & 0xff
             if power == 255 || (power == 0 && a & 0x7fffffff != 0) { s.at -= 8; return }
-            t.points.push((small_real(a) ?? 0.0, small_real(b) ?? fail broken("")))
+            t.points.push((small_real(a), small_real(b)))
         } else { let x = s.coord()?; t.points.push((x, s.coord()?)) }
     }
 }
 
 fn Sprint.thing(mut s: Sprint, depth: u64) -> SprintThing fails { Broken } {
-    if depth > 200 { fail broken("") }
+    if depth > 200 { fail unread("its items contain each other too deeply") }
     let kid = depth > 0
     let t = SprintThing { kind: s.byte()? }
     if t.kind == 0 || t.kind > 8 { fail broken("Unknown object type ${t.kind} in Sprint Layout file") }
@@ -201,15 +208,20 @@ fn Sprint.strokes(mut s: Sprint, mut t: SprintThing, depth: u64) fails { Broken 
     if s.version < 6 || t.shape != 1 { return }
     s.skip(9)?
     let p = SprintPart { angle: s.real()? }
-    // Angles too small or too large for a usual number are KiCad's to write.
-    let size = std.f64.abs(p.angle)
-    if size != 0.0 && !(size > 0.0000000000000000000000000000001 && size < 1000000000000.0) { fail broken("") }
     p.package = sprint_words(s.words()?)?
     let note = s.words()?
     p.noted = !note.is_empty()
     p.note = sprint_words(note)?
     s.skip(1)?
     t.part = .Some(p)
+}
+
+fn Sprint.things(mut s: Sprint) -> Vec<SprintThing> fails { Broken } {
+    let n = s.count()?
+    if n > 1000000 { fail broken("Too many objects in Sprint Layout file") }
+    let out: Vec<SprintThing> = []
+    for _ in 0..n { out.push(s.thing(0)?) }
+    out
 }
 
 fn Sprint.sheet(mut s: Sprint) -> SprintSheet fails { Broken } {
@@ -220,9 +232,7 @@ fn Sprint.sheet(mut s: Sprint) -> SprintSheet fails { Broken } {
         for i in 0..7u64 { out.planes[i] = s.byte()? != 0 }
         if s.version >= 5 { s.skip(479)?; out.inside = s.byte()? != 0 } else { s.skip(if s.version == 4 { 471 } else { 463 })? }
     }
-    let n = s.count()?
-    if n > 1000000 { fail broken("Too many objects in Sprint Layout board") }
-    for _ in 0..n { out.things.push(s.thing(0)?) }
+    out.things = s.things()?
     if s.version >= 3 { for t in out.things { if t.kind == S_PIN || t.kind == S_LAND { let k = s.four()?; s.skip(4 * k)? } } }
     out
 }

@@ -405,7 +405,7 @@ impl Doc {
             .map(|(n, k)| (n, k))
             .chain(nodes.iter().zip(&keys))
         {
-            let text = node.compact();
+            let text = sections::board_item(node);
             if let Err(e) = status("insert", unsafe {
                 api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len())
             }) {
@@ -643,7 +643,7 @@ impl Doc {
             }
         }
         if !put.is_empty() {
-            self.commit_batch(actor, "Footprints in this board's format", board_edits::Batch { put, ..Default::default() })?;
+            self.commit_batch(actor, "Footprints in this board's format", board_edits::Batch { put, still: true, ..Default::default() })?;
         }
         Ok(footprint_format::to_look_at(doubtful, left))
     }

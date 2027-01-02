@@ -112,7 +112,8 @@ struct Body {
     keywords: str = ""
 }
 
-fn flip(p: P) -> P { P { x: p.x, y: -p.y } }
+// The lowest number of 32 bits has no opposite and stays.
+fn flip(p: P) -> P { P { x: p.x, y: if p.y == -2147483648 { p.y } else { -p.y } } }
 
 fn read_points(t: kicad_sexpr.Tree, up: bool) -> Vec<P> fails { Unsupported } {
     let out: Vec<P> = []
@@ -224,8 +225,8 @@ pub fn arc_is_line(t: kicad_sexpr.Tree) -> bool {
     is_straight(a, m, b, arc_center(real(a), real(m), real(b)))
 }
 
-/// EDA_SHAPE::computeArcBBox of an arc with its centre as far away as KiCad's numbers go. A sum past their end comes
-/// out at the other one.
+/// EDA_SHAPE::computeArcBBox: a filled arc takes in its centre. Where that is far away, a sum past the end of KiCad's
+/// numbers comes out at the other one.
 fn far_arc_box(f: Figure) -> Box {
     let (o, long, _, _) = shape_arc(f.pts[0], f.pts[1], f.pts[2])
     let r = high(1, near(std.f64.min(long, 1073741823.5)))
@@ -245,7 +246,19 @@ fn far_arc_box(f: Figure) -> Box {
     box
 }
 
-fn wrapped(v: i64) -> i64 { if v > 2147483647 { v - 4294967296 } else if v < -2147483648 { v + 4294967296 } else { v } }
+/// The room of an arc in a symbol (`up`) or on a sheet, with y down and without its pen. The ends of a `wound` one lie as KiCad
+/// keeps them, and it doesn't look at the middle again.
+pub fn arc_room(t: kicad_sexpr.Tree, up: bool, wound: bool = false) -> Option<Box> {
+    let f = (read_figure(t.without(["start_shape", "end_shape", "stroke"]), up, 20260101) catch { _ => return .None })?
+    if f.kind != 'a' { return .None }
+    if wound {
+        f.pts = [point(t, "start"), point(t, "mid"), point(t, "end")]
+        if up { for i in 0..3 { f.pts[i] = flip(f.pts[i]) } }
+    }
+    .Some(far_arc_box(f))
+}
+
+pub fn wrapped(v: i64) -> i64 { if v > 2147483647 { v - 4294967296 } else if v < -2147483648 { v + 4294967296 } else { v } }
 
 // An arc is kept in one winding.
 fn wind(mut f: Figure) {
@@ -253,9 +266,12 @@ fn wind(mut f: Figure) {
     let o = if f.stays { shape_arc(f.pts[0], f.pts[1], f.pts[2]).0 } else { P { x: near(c.x), y: near(c.y) } }
     let a = f.pts[0]
     let b = f.pts[2]
-    let sweep = turn(bearing((b.x - o.x).to_f64(), (b.y - o.y).to_f64()) - bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64()))
-    let mid = spin_about(a, o, -sweep / 2.0)
-    if apart(real(mid), real(f.pts[1])) > apart(real(mid), real(o)) {
+    // KiCad's whole numbers go round past their end, also here when the centre is far away.
+    let from = bearing(wrapped(a.x - o.x).to_f64(), wrapped(a.y - o.y).to_f64())
+    let to = bearing(wrapped(b.x - o.x).to_f64(), wrapped(b.y - o.y).to_f64())
+    let mid = spin_far(a, o, -(if to == from { 360.0 } else if to < from { to + 360.0 - from } else { to - from }) / 2.0)
+    let (p, q) = (P { x: wrapped(mid.x - f.pts[1].x), y: wrapped(mid.y - f.pts[1].y) }, P { x: wrapped(mid.x - o.x), y: wrapped(mid.y - o.y) })
+    if apart(real(p), PF { x: 0.0, y: 0.0 }) > apart(real(q), PF { x: 0.0, y: 0.0 }) {
         f.pts[0] = b
         f.pts[2] = a
     }
@@ -345,9 +361,12 @@ fn read_body(t: kicad_sexpr.Tree, version: u64, font: Font) -> Body fails { Unsu
     let words = keywords_of(t)
     // KiCad shows its own mark for a variable after a backslash here.
     b.keywords = if words.contains("\\$${") || words.contains("\\@{") { words } else { part_words(t, words, 0) }
+    let most: u64 = 1
     for part in items {
         let whole = part.head() != "symbol"
         let (unit, style) = unit_of(if whole { "" } else { part.arg(0) })
+        // A unit with a number above all before it has KiCad sort what it has so far.
+        if !whole && unit > most { most = unit; b.settle() }
         if whole {
             read_body_item(mut b, part, unit, style, version, font)?
         } else if part is .List(kids) {
@@ -360,15 +379,54 @@ fn read_body(t: kicad_sexpr.Tree, version: u64, font: Font) -> Body fails { Unsu
 
 // LIB_SYMBOL's parser sorts what it has read by unit, body style, and place or pin number.
 fn Body.settle(mut b: Body) {
-    b.figures.sort_by { p, q =>
-        let (o, u) = (figure_spot(p), figure_spot(q))
-        o.x.cmp(u.x).then(o.y.cmp(u.y)).then(figure_order(p, q))
-    }
+    b.settle_figures()
     b.texts.sort_by { p, q => p.at.x.cmp(q.at.x).then(p.at.y.cmp(q.at.y)).then(p.text.cmp(q.text)) }
     b.boxes.sort_by { p, q => p.frame.pts[0].x.cmp(q.frame.pts[0].x).then(p.frame.pts[0].y.cmp(q.frame.pts[0].y)) }
-    b.pins.sort_by { p, q =>
-        p.unit.cmp(q.unit).then(p.style.cmp(q.style)).then(own_order(p.own, q.own)).then(eeschema.erc.natural_cmp(p.number, q.number)).then(p.at.x.cmp(q.at.x)).then(p.at.y.cmp(q.at.y))
+    b.settle_pins()
+}
+
+/// Places are compared by taking one from the other in 32 bits. With the centre of a flat arc among them that goes round, and the order
+/// is what the sorting of the C++ library makes of it.
+fn Body.settle_figures(mut b: Body) {
+    let far: i64 = 1000000000
+    let spots: Vec<P> = []
+    for f in b.figures { spots.push(figure_spot(f)) }
+    if !spots.any({ p => size_of(p.x) > far || size_of(p.y) > far }) {
+        b.figures.sort_by { p, q =>
+            let (o, u) = (figure_spot(p), figure_spot(q))
+            o.x.cmp(u.x).then(o.y.cmp(u.y)).then(figure_order(p, q))
+        }
+        return
     }
+    let n = spots.len()
+    let ahead: Vec<bool> = []
+    for i in 0..n { for j in 0..n {
+        let (o, u) = (spots[i], spots[j])
+        ahead.push(if o.x != u.x { wrapped(o.x - u.x) < 0 } else if o.y != u.y { wrapped(o.y - u.y) < 0 } else { figure_order(b.figures[i], b.figures[j]) == .Less })
+    } }
+    let out: Vec<Figure> = []
+    for k in std_sorted(n, .Table { ahead: ahead, count: n }) { out.push(b.figures[k].clone()) }
+    b.figures = move out
+}
+
+fn pin_order(p: BodyPin, q: BodyPin) -> Ordering {
+    let first = p.unit.cmp(q.unit).then(p.style.cmp(q.style)).then(own_order(p.own, q.own)).then(eeschema.erc.natural_cmp(p.number, q.number))
+    // Pins 1 and 01 count as one, whatever else they have.
+    if first != .Equal || p.number != q.number { first } else { p.at.x.cmp(q.at.x).then(p.at.y.cmp(q.at.y)) }
+}
+
+fn Body.settle_pins(mut b: Body) {
+    let came: Vec<BodyPin> = b.pins.clone()
+    b.pins.sort_by { p, q => pin_order(p, q).then(p.number.cmp(q.number)) }
+    let twins = false
+    for i in 1..b.pins.len() { if b.pins[i].number != b.pins[i - 1].number && pin_order(b.pins[i - 1], b.pins[i]) == .Equal { twins = true } }
+    if !twins { return }
+    let n = came.len()
+    let ahead: Vec<bool> = []
+    for p in came { for q in came { ahead.push(pin_order(p, q) == .Less) } }
+    let out: Vec<BodyPin> = []
+    for k in std_sorted(n, .Table { ahead: ahead, count: n }) { out.push(came[k].clone()) }
+    b.pins = move out
 }
 
 // SCH_ITEM::compare of the properties two pins have of their own.
@@ -398,7 +456,7 @@ fn figure_spot(f: Figure) -> P {
     if f.kind != 'a' { return f.pts[0] }
     if f.center is .Some(c) { return c }
     let c = arc_center(real(f.pts[0]), real(f.pts[1]), real(f.pts[2]))
-    P { x: near(c.x), y: near(c.y) }
+    P { x: near(std.f64.max(-FAR_CENTER - 1.0, std.f64.min(FAR_CENTER, c.x))), y: near(std.f64.max(-FAR_CENTER - 1.0, std.f64.min(FAR_CENTER, c.y))) }
 }
 
 // EDA_SHAPE::Compare of two shapes at one place. Points closer than two units count as one.
@@ -982,23 +1040,12 @@ fn draw_stack(mut c: Canvas, mut font: Font, text: str, at: P, flat: bool, side:
 fn figure_box(f: Figure) -> Option<Box> {
     if f.pts.is_empty() { return .None }
     if f.oval is .Some(o) { return .Some(o.box().grown(high(f.stroke.width, 0) / 2)) }
-    if f.stays && f.kind == 'a' { return .Some(far_arc_box(f).grown(high(f.stroke.width, 0) / 2)) }
+    if f.kind == 'a' { return .Some(far_arc_box(f).grown(high(f.stroke.width, 0) / 2)) }
     let pts: Vec<P> = []
     for p in f.pts { pts.push(p) }
     if f.kind == 'z' {
         pts = []
         for q in curve_points(f.pts[0], f.pts[1], f.pts[2], f.pts[3], FINE) { pts.push(P { x: near(q.x), y: near(q.y) }) }
-    }
-    if f.kind == 'a' {
-        let (o, r, from, sweep) = arc_through(real(pts[0]), real(pts[1]), real(pts[2]))
-        let lo = if sweep < 0.0 { from + sweep } else { from }
-        let hi = if sweep < 0.0 { from } else { from + sweep }
-        for q in 0..9 {
-            let a = q.to_f64() * 90.0 - 360.0
-            if a < lo || a > hi { continue }
-            let (s, k) = sin_cos_deg(a)
-            pts.push(P { x: near(o.x + r * k), y: near(o.y + r * s) })
-        }
     }
     let box = box_of(pts[0], pts[0])
     for p in pts { box = box.join(box_of(p, p)) }
@@ -1097,7 +1144,11 @@ fn Body.box(b: Body, mut font: Font, of_unit: u64, of_style: u64, pins: bool, lo
 }
 
 fn Turn.box(t: Turn, b: Box, at: P) -> Box {
-    box_of(plus(t.at(P { x: b.x, y: b.y }), at), plus(t.at(P { x: b.right(), y: b.bottom() }), at))
+    let (p, q) = (t.at(P { x: b.x, y: b.y }), t.at(P { x: b.right(), y: b.bottom() }))
+    let r = box_of(P { x: wrapped(p.x), y: wrapped(p.y) }, P { x: wrapped(q.x), y: wrapped(q.y) })
+    // Where flat arcs make it very large, moving it goes round past the end of KiCad's numbers, but its far sides stop there.
+    let o = P { x: wrapped(r.x + at.x), y: wrapped(r.y + at.y) }
+    Box { x: o.x, y: o.y, w: low(r.w, 2147483647 - o.x), h: low(r.h, 2147483647 - o.y) }
 }
 
 test "the items of stacked pins" {
@@ -1111,6 +1162,28 @@ test "the box of an arc that is straight takes in what KiCad's numbers make of i
     let b = far_arc_box(f)
     assert b.x == -50800 && b.right() == 25400
     assert b.y == 38100 && b.bottom() == 1073741924
+}
+
+test "the box of a filled arc takes in its centre" {
+    let f = Figure { kind: 'a', pts: [P { x: 7071, y: -7071 }, P { x: 10000, y: 0 }, P { x: 7071, y: 7071 }], stroke: Stroke { width: 0, dash: .None, color: .None }, fill: 'n' }
+    let bare = figure_box(f) ?? box_of(f.pts[1], f.pts[1])
+    assert bare.x == 7071 && bare.right() == 10000 && bare.y == -7071 && bare.bottom() == 7071
+    f.fill = 'f'
+    let full = figure_box(f) ?? box_of(f.pts[1], f.pts[1])
+    assert full.x == 0 && full.right() == 10000
+}
+
+fn test_pin(n: str, x: str) -> str { "(pin passive line (at $x 0 0) (length 2) (name \"~\") (number \"$n\"))" }
+fn test_circle(x: str) -> str { "(circle (center $x 0) (radius 1) (stroke (width 0)) (fill (type none)))" }
+
+test "pins 1 and 01 of a symbol stay as sorting leaves them, and a far centre comes before what lies left of the middle" {
+    let b = read_body(kicad_sexpr.tree("(symbol \"A\" (symbol \"A_1_1\" ${test_pin("1", "10")} ${test_pin("01", "0")} ${test_pin("1", "5")}))")?, 20260101, Font.new())?
+    // The same number goes by place, and 01 stays behind both though it lies left of them.
+    assert b.pins.len() == 3 && b.pins[0].at.x == 50000 && b.pins[1].at.x == 100000 && b.pins[2].number == "01"
+    // The centre of the arc is some 167 metres to the left, further from the right circle than 32 bits hold.
+    let flat = "(arc (start 0 10) (mid 0.0003 0) (end 0 -10) (stroke (width 0)) (fill (type none)))"
+    let f = read_body(kicad_sexpr.tree("(symbol \"A\" (symbol \"A_1_1\" ${test_circle("90000")} $flat ${test_circle("-5")}))")?, 20260101, Font.new())?
+    assert f.figures.len() == 3 && figure_spot(f.figures[0]).x == -50000 && f.figures[0].kind == 'c' && f.figures[1].kind == 'c' && f.figures[2].kind == 'a'
 }
 
 test "arcs laid flat are dots, each with its pen picked again" {

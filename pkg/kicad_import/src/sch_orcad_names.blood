@@ -63,12 +63,12 @@ fn OraPens.wide(mut p: OraPens, text: str, face: str, bold: bool, italic: bool, 
         return ruler.box(text, eeschema.text_ruler.Look { w, h, thick: if bold { nearest(h.to_f64() / 5.0) } else { 1524 }, bold, italic, across: -1, down: -1 }, 0, 0).w
     }
     let k = p.faces.lookup(ora_face_key(face, bold, italic)) ?? 0
-    if k == 0 { fail broken("") }
+    if k == 0 { fail unread("a text has a font that cannot be measured") }
     let out: i64 = 0
     for line in text.split("\n") {
         out = std.num.max(out, p.font.text_box(kicad_plot.Label { text: line.clone(), at: pt(0, 0), w, h, italic, bold, mirror: false, face: k }, 0, false).w)
     }
-    if !p.font.trouble.is_empty() { fail broken("") }
+    if !p.font.trouble.is_empty() { fail unread("a text has a font that cannot be measured") }
     out
 }
 

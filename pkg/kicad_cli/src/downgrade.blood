@@ -137,26 +137,26 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, st
     let pcb = args[0] == "pcb"
     let input = kicad_cli.paths.portable(a.input)
     let output = plain_path(a.output)
-    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("${if pcb { "Board" } else { "Schematic" }} file does not exist or is not accessible"); return BAD_INPUT }
+    if !(std.sys.Fs.exists(input) ?? false) { kicad_cli.paths.console_error("${if pcb { "Board" } else { "Schematic" }} file does not exist or is not accessible"); return BAD_INPUT }
     let taken = !a.dry && !output.is_empty() && (try std.sys.Fs.lstat(output)).is_ok()
     if !a.dry {
-        if output.is_empty() { std.sys.Stdio.eprintln("An output ${if pcb { "file" } else { "folder" }} is required. Use --output."); return BAD_ARGS }
-        if !pcb && from_root(output) == kicad_cli.paths.parent(from_root(input)) { std.sys.Stdio.eprintln("The output folder must differ from the schematic folder."); return BAD_ARGS }
-        if pcb && taken { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
+        if output.is_empty() { kicad_cli.paths.console_error("An output ${if pcb { "file" } else { "folder" }} is required. Use --output."); return BAD_ARGS }
+        if !pcb && from_root(output) == kicad_cli.paths.parent(from_root(input)) { kicad_cli.paths.console_error("The output folder must differ from the schematic folder."); return BAD_ARGS }
+        if pcb && taken { kicad_cli.paths.console_error(TAKEN); return BAD_ARGS }
     }
-    if design_file(a.report) { std.sys.Stdio.eprintln("The report file must not be a design or library file."); return BAD_ARGS }
+    if design_file(a.report) { kicad_cli.paths.console_error("The report file must not be a design or library file."); return BAD_ARGS }
     let .Some(target) = find_target(a.target) else {
-        std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: ${target_names()}")
+        kicad_cli.paths.console_error("Unknown target version '${a.target}'. Valid targets: ${target_names()}")
         return BAD_ARGS
     }
     let library = plain_path(a.libraries)
     let wrong = if !library.is_empty() && led_kind(library) != .Some(.Dir) { "The library folder '${a.libraries}' does not exist." } else if taken { TAKEN.clone() } else { "" }
     a.at = reading_here(input, own_project(input))
     let losses: Vec<Loss> = []
-    let code = if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); BAD_ARGS } else if pcb { lower_board(a, input, output, target, mut losses)? } else { lower_schematic(a, input, output, target, mut losses)? }
+    let code = if !wrong.is_empty() { kicad_cli.paths.console_error(wrong); BAD_ARGS } else if pcb { lower_board(a, input, output, target, mut losses)? } else { lower_schematic(a, input, output, target, mut losses)? }
     if !a.report.is_empty() {
         kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, losses))) catch { _ => {
-            std.sys.Stdio.eprintln("Could not write the report to '${a.report}'.")
+            kicad_cli.paths.console_error("Could not write the report to '${a.report}'.")
             return BAD_ARGS
         } }
     }
@@ -164,16 +164,18 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, st
 }
 
 priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
-    if !a.variant.is_empty() && target.board >= "20260101" { std.sys.Stdio.eprintln("The target supports variants, so there is nothing to flatten."); return BAD_ARGS }
+    if !a.variant.is_empty() && target.board >= "20260101" { kicad_cli.paths.console_error("The target supports variants, so there is nothing to flatten."); return BAD_ARGS }
     let beside = LibraryCopy.of(plain_path(a.libraries), if a.dry { "" } else { kicad_cli.paths.parent(from_root(output)) })
-    if !beside.wrong.is_empty() { std.sys.Stdio.eprintln(beside.wrong); return BAD_ARGS }
+    if !beside.wrong.is_empty() { kicad_cli.paths.console_error(beside.wrong); return BAD_ARGS }
     let src = std.sys.Fs.read_text(input) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a file that cannot be read" } }
     let stem = if input.ends_with(".kicad_pcb") { input[0..input.len() - 10].clone() } else { input.clone() }
     let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
     let closed = join_board(mut src, input)
-    if !closed.is_empty() { std.sys.Stdio.eprintln("Error exporting '${a.input}'.\n$closed"); return REFUSED }
+    if !closed.is_empty() { kicad_cli.paths.console_error("Error exporting '${a.input}'.\n$closed"); return REFUSED }
+    let unread = if eeschema.erc.pictures_open(src, "image") { kicad_cli.upgrade.layers_complaint(src) } else { eeschema.erc.NO_PICTURE.clone() }
+    if !unread.is_empty() { kicad_cli.paths.console_error("Error exporting '${a.input}'.\n$unread"); return REFUSED }
     let message = board_choice(mut src, a.variant)?
-    if message == BASE_BOARD { say("$message\n") } else if !message.is_empty() { std.sys.Stdio.eprintln(message); return BAD_ARGS }
+    if message == BASE_BOARD { say("$message\n") } else if !message.is_empty() { kicad_cli.paths.console_error(message); return BAD_ARGS }
     let at = reading_here(input, own_project(input))
     let done = downgrade_board(src, project, target, a.omit, a.dry, at)?
     losses = done.losses.clone()
@@ -187,16 +189,16 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
         say("  [${label(l.fate)}] ${l.what} (${l.count}): ${l.note}\n")
     }
     if a.dry { return 0 }
-    if blocked { std.sys.Stdio.eprintln("Cannot export: the board uses features the target cannot represent."); return REFUSED }
-    if !losses.is_empty() && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
+    if blocked { kicad_cli.paths.console_error("Cannot export: the board uses features the target cannot represent."); return REFUSED }
+    if !losses.is_empty() && !a.force { kicad_cli.paths.console_error("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
     let made = Made {}
     let parent = kicad_cli.paths.parent(from_root(output))
     if ((try std.sys.Fs.stat(parent)) is .Ok(st) && st.kind != std.sys.FileKind.Dir) || !made.create(parent, false) {
-        made.undo(); std.sys.Stdio.eprintln("The output path already exists or is inaccessible. Choose a new destination."); return BAD_ARGS
+        made.undo(); kicad_cli.paths.console_error("The output path already exists or is inaccessible. Choose a new destination."); return BAD_ARGS
     }
     let wrong = if !done.why.is_empty() { "Error exporting '${a.input}'.\n${done.why}" } else if done.lost { "Could not export the downgraded board." } else { beside.save(mut made) }
-    if !wrong.is_empty() { made.undo(); std.sys.Stdio.eprintln(wrong); return REFUSED }
-    kicad_cli.paths.save_bytes(output, std.bytes.of_str(done.text)) catch { _ => { made.undo(); std.sys.Stdio.eprintln("Could not export the downgraded board."); return REFUSED } }
+    if !wrong.is_empty() { made.undo(); kicad_cli.paths.console_error(wrong); return REFUSED }
+    kicad_cli.paths.save_bytes(output, std.bytes.of_str(kicad_cli.paths.text_mode(done.text))) catch { _ => { made.undo(); kicad_cli.paths.console_error("Could not export the downgraded board."); return REFUSED } }
     // KiCad reads the board again to check what it saved.
     kicad_cli.upgrade.say_fills(warning, 1)
     say("Saved downgraded board to '${from_root(output)}'\n")
@@ -207,4 +209,4 @@ priv fn say_losses(losses: [Loss]) needs { std.sys.Stdio } {
     for l in losses { say("  [${label(l.fate)}] ${l.what} (${l.count}): ${l.note}\n") }
 }
 
-priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { _ => () } }
+priv fn say(text: str) needs { std.sys.Stdio } { kicad_cli.paths.console(text) }

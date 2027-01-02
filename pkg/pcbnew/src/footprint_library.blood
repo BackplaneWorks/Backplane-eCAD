@@ -243,6 +243,138 @@ priv fn textbox(t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
     if is_front_or_back(layer) { justify(out, true, false) } else { out }
 }
 
+// Dimensions, barcodes and pictures stand in board coordinates in a board file of any format.
+priv fn to_local(t: kicad_sexpr.Tree, f: Frame, name: str) -> kicad_sexpr.Tree {
+    let p = local(f, num(t, 0), num(t, 1))
+    .List([kicad_sexpr.atom(name), dec(p.0), dec(if f.back { -p.1 } else { p.1 })])
+}
+
+priv fn flipped_layer(t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
+    if !f.back { return t.clone() }
+    match t.find("layer") { .Some(l) => t.with("layer", mirror(l)), .None => t.clone() }
+}
+
+// The text keeps its own place and angle unless the dimension sets them. Its angle is relative to the footprint in
+// any format, its place only in the newer ones. KiCad does not turn an orthogonal one to its other axis here, and measures it again.
+priv fn dimension(t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
+    let out = flipped_layer(t, f)
+    if t.find("pts") is .Some(p) {
+        let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+        for x in p.items() { if x.head() == "xy" { pts.push(to_local(x, f, "xy")) } }
+        out = out.with("pts", .List(move pts))
+    }
+    if f.back && !(t.value("type", 0) == "orthogonal" && t.value("orientation", 0) == "1") {
+        if t.find("height") is .Some(h) { out = out.with("height", .List([kicad_sexpr.atom("height"), dec(-num(h, 0))])) }
+    }
+    let .Some(old) = t.find("gr_text") else { return out }
+    let words = flipped_layer(old.without(["render_cache"]), f)
+    if f.back && is_front_or_back(old.value("layer", 0)) { words = justify(words, true, false) }
+    if old.find("at") is .Some(at) {
+        let angle = if f.back { f.angle - num(at, 2) } else { num(at, 2) - f.angle }
+        let font = (old.find("effects") ?? old).find("font") ?? old
+        let here = if f.absolute { local(f, num(at, 0), num(at, 1)) } else { (num(at, 0), num(at, 1)) }
+        let was = pcbnew.geom.pt(here.0, if f.back { -here.1 } else { here.1 })
+        let (spot, deg) = pcbnew.dimension.settled(out, kicad_sexpr.fixed(font.value("size", 0), 6) ?? 0,
+            kicad_sexpr.fixed(font.value("thickness", 0), 6) ?? 0, was, turn(angle).to_f64() / 1000000.0)
+        words = words.with("at", .List([kicad_sexpr.atom("at"), dec(spot.x), dec(spot.y), dec(turn(nearest(deg * 1000000.0)))]))
+    }
+    let parts = words.items()
+    if parts.len() > 1 { parts[1] = kicad_sexpr.quoted(pcbnew.dimension.saying(out, old.arg(0))) }
+    out.with("gr_text", .List(move parts))
+}
+
+priv fn barcode(t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
+    let .Some(at) = t.find("at") else { return t.clone() }
+    let angle = turn(num(at, 2) - f.angle)
+    if f.back { angle = turn(HALF - angle) }
+    let spot = to_local(at, f, "at").items()
+    spot.push(dec(angle))
+    flipped_layer(t, f).with("at", .List(move spot))
+}
+
+// Each row runs the other way on the back, so its cells and the widths of the columns do too.
+priv fn table(t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
+    if !f.back { return t.clone() }
+    let out = flipped_layer(t, f)
+    if t.find("column_widths") is .Some(w) { out = out.with("column_widths", backwards(w.items(), 0)) }
+    let .Some(cells) = t.find("cells") else { return out }
+    let turned: Vec<kicad_sexpr.Tree> = []
+    for c in cells.items() { turned.push(if c is .List(_) { textbox(c, f) } else { c.clone() }) }
+    out.with("cells", backwards(turned, std.num.parse_u64(t.value("column_count", 0)) ?? 0))
+}
+
+// The list with every `run` items after its name in reverse order, or all of them. A cell over several columns stays
+// in front of the ones it covers.
+priv fn backwards(items: [kicad_sexpr.Tree], run: u64) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [items[0].clone()]
+    let from: u64 = 1
+    while from < items.len() {
+        let n = if run == 0 || from + run > items.len() { items.len() - from } else { run }
+        let groups: Vec<(u64, u64)> = []
+        let i: u64 = 0
+        while i < n {
+            let wide = std.num.min(std.num.max(std.num.parse_u64(items[from + i].value("span", 0)) ?? 1, 1), n - i)
+            groups.push((from + i, wide))
+            i += wide
+        }
+        for g in 0..groups.len() {
+            let (first, wide) = groups[groups.len() - 1 - g]
+            for j in 0..wide { out.push(items[first + j].clone()) }
+        }
+        from += n
+    }
+    .List(move out)
+}
+
+// From this format on a picture's dots per inch are no longer cut to whole dots per centimetre.
+priv const WHOLE_DOTS: i64 = 20260623
+// From this format on a picture can be turned. KiCad opens no file of an older one that says so, and there it stands upright.
+priv const TURNED_PICTURES: i64 = 20261025
+
+/// A picture turned top to bottom: its base64, and how much smaller formats before 20260623 drew the one it is made of.
+pub struct Over { pub packed: str, pub grown: f64 }
+
+// The back shows a picture turned over when it is seen from the front.
+priv fn picture(t: kicad_sexpr.Tree, f: Frame, version: i64, over: (str) -> Option<Over>) -> kicad_sexpr.Tree fails { Refused } {
+    let .Some(at) = t.find("at") else { return t.clone() }
+    let out = flipped_layer(t, f).with("at", to_local(at, f, "at"))
+    let was = kicad_sexpr.fixed(t.value("rotate", 0), 6) ?? 0
+    let angle = turn(if f.back { f.angle - was } else { was - f.angle })
+    out = out.without(["rotate"])
+    if angle != 0 && version >= TURNED_PICTURES { out = after_layer(out, .List([kicad_sexpr.atom("rotate"), dec(angle)])) }
+    if !f.back { return out }
+    turned_picture(out, version, over)?
+}
+
+priv fn turned_picture(t: kicad_sexpr.Tree, version: i64, over: (str) -> Option<Over>) -> kicad_sexpr.Tree fails { Refused } {
+    let out = t.clone()
+    let .Some(data) = t.find("data") else { return out }
+    let whole = ""
+    for i in 1..data.items().len() { whole.push(data.arg(i - 1)) }
+    let .Some(made) = over(whole) else { fail Refused.Unsupported { what: "picture" } }
+    if version < WHOLE_DOTS && made.grown != 1.0 {
+        let scale = (std.num.parse_f64(t.value("scale", 0)) ?? 1.0) * made.grown
+        out = after_layer(out.without(["scale"]), kicad_sexpr.atoms("scale", [kicad_sexpr.unfixed(nearest(scale * 1000000000.0), 9)]))
+    }
+    let now = made.packed
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < now.len() {
+        lines.push(now[i..std.num.min(i + 76, now.len())].clone())
+        i += 76
+    }
+    out.with("data", kicad_sexpr.strings("data", lines))
+}
+
+priv fn after_layer(t: kicad_sexpr.Tree, one: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        out.push(x.clone())
+        if x.head() == "layer" { out.push(one.clone()) }
+    }
+    .List(move out)
+}
+
 pub fn valid_name(name: str) -> bool {
     !name.is_empty() && !name.contains("/") && !name.contains("\\") && !name.contains(":") &&
         name != "." && !name.contains("..")
@@ -271,6 +403,11 @@ priv const WRAPPED: i64 = 20261031
 // `.kicad_mod` file of the same format. `files` is the board's own
 // `(embedded_files ...)`: a footprint on a board only names the files it uses.
 pub fn entry(source: str, version: i64, generator_version: str, name: str, files: Option<kicad_sexpr.Tree>) -> str fails { Refused } {
+    entry_with(source, version, generator_version, name, files, |_: str| .None)?
+}
+
+/// As `entry`, with what turns a picture over, given its base64; without it a picture on the back is refused.
+pub fn entry_with(source: str, version: i64, generator_version: str, name: str, files: Option<kicad_sexpr.Tree>, over: (str) -> Option<Over>) -> str fails { Refused } {
     let t = kicad_sexpr.tree(source) catch { kicad_sexpr.Bad { at } => { fail Refused.Syntax { at } } }
     if t.head() != "footprint" && t.head() != "module" { fail Refused.NotAFootprint }
     if !valid_name(name) { fail Refused.Name { name: name.clone() } }
@@ -306,6 +443,11 @@ pub fn entry(source: str, version: i64, generator_version: str, name: str, files
             } else if kind == "property" && x.find("at").is_some() {
                 let which = x.arg(0)
                 let p = text(x, f)
+                if which == "Footprint" {
+                    let v = p.items()
+                    v[2] = kicad_sexpr.quoted("")
+                    p = .List(move v)
+                }
                 if which == "Reference" || which == "Value" {
                     if p.find("at") is .Some(at) {
                         p = p.with("at", .List([kicad_sexpr.atom("at"), dec(num(at, 0)), dec(num(at, 1)), dec(0)]))
@@ -328,8 +470,14 @@ pub fn entry(source: str, version: i64, generator_version: str, name: str, files
                 out.push(filled(x, files))
             } else if kind == "fp_text_box" {
                 out.push(textbox(x, f))
-            } else if f.back && (kind == "dimension" || kind == "barcode" || kind == "table" || kind == "image") {
-                fail Refused.Unsupported { what: move kind }
+            } else if kind == "dimension" {
+                out.push(dimension(x, f))
+            } else if kind == "barcode" {
+                out.push(barcode(x, f))
+            } else if kind == "table" {
+                out.push(table(x, f))
+            } else if kind == "image" {
+                out.push(picture(x, f, version, over)?)
             } else if f.back {
                 out.push(mirror(x.without(["net"])))
             } else {

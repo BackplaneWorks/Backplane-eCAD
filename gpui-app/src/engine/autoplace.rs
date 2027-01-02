@@ -527,7 +527,7 @@ impl Doc {
             return Ok(());
         }
         let text = sections::as_filed(&n);
-        status("arrange fields", unsafe { api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })
+        status("arrange fields", waited(|| unsafe { api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) }))
     }
     /// The person asks: beside what else there is, one symbol after the other.
     pub(super) fn autoplace(&mut self, ids: &[u64]) -> R<board_edits::Batch> {

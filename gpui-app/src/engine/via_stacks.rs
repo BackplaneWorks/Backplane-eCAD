@@ -371,10 +371,16 @@ impl Doc {
         Ok(true)
     }
 
+    /// Whether a board of this format can have stacks. An older KiCad does not open one that has.
+    fn may_stack(&self) -> R<()> {
+        footprint_format::holds(&list("generated", [list("type", [atom(TYPE)])]), "kicad_pcb", self.file_version()?)
+    }
     /// Its vias, the tracks between them, and last the item that holds them together. `was`: the stack
     /// that it takes the place of, whose items it goes on with where the steps are the same.
     pub(super) fn stack_nodes(&mut self, stack: &Stack, net: &str, was: Option<&str>, locked: bool) -> R<(Vec<Sexpr>, Vec<Raw>)> {
-        self.named_nets()?;
+        if was.is_none() {
+            self.may_stack()?;
+        }
         let layers = self.stack_layers(stack)?;
         let steps = layers.len() - 1;
         let [size, drill] = self.stack_size(stack, net)?;
@@ -437,9 +443,6 @@ impl Doc {
     pub(super) fn put_stack(&mut self, stack: &Stack, net: &str, was: Option<&str>) -> R<Batch> {
         let locked = was.and_then(uuid_words).and_then(|k| self.stack_node(k)).is_some_and(|n| yes(&n, "locked"));
         let path = self.board_file();
-        if was.is_none() {
-            footprint_format::holds(&list("generated", [list("type", [atom(TYPE)])]), "kicad_pcb", self.file_version()?)?;
-        }
         self.load_rules(&path, net)?;
         if was.is_none() && !self.stack_fits(net, stack, usize::MAX)? {
             return Err("There is no room for this stack here".into());
@@ -473,6 +476,7 @@ impl Doc {
     /// them on a layer between stay as they are.
     pub(super) fn stack_from(&self, ids: &[u64]) -> R<Batch> {
         const NONE: &str = "A microvia stack needs two or more micro vias on the same net, each one layer deep, with no gap between them";
+        self.may_stack()?;
         let order: Vec<String> = {
             let ends = ["F.Cu", "B.Cu"].map(String::from);
             self.spanned(&Span { ends, micro: false, size: 0., drill: 0., stack: None })?.iter().map(|l| l.1.to_owned()).collect()

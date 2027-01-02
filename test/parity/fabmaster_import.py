@@ -3,6 +3,7 @@
 
 KiCad's own test boards, made ones for the things they do not have, and copies of the smaller ones with a word changed, a line lost or a line twice.
 KICAD_REF is KiCad's source, N the number of random and of changed files (60 each), SEED where to begin, ONLY a pattern of names, P how many run at once.
+SWEEP adds a file with one of everything, in which one number after another is changed to each of fifteen odd ones.
 """
 import glob, math, os, random, re, shutil, subprocess, sys
 
@@ -115,6 +116,8 @@ own = {
     'zones': whole(HEAD, v=[(200, 200, 'VIA', 'GND'), (250, 200, 'VIA', 'GND'), (800, 600, 'VIA', 'VCC')], t=zone('ETCH', 'TOP', FILL, 'GND', 1) + zone('ETCH', 'TOP', loop(*HOLE), 'VCC', 2) + zone('BOUNDARY', 'TOP', FILL, '', 3) + zone('BOUNDARY', 'BOTTOM', FILL, '', 4) + zone('ETCH', 'BOTTOM', ROUND, 'GND', 5) + zone('ETCH', 'BOTTOM', loop((50, 50), (300, 50), (300, 200)), 'VCC', 6) + zone('ETCH', 'TOP', ROUND[:2], 'VCC', 7)),
     'crossing': whole(HEAD, t=zone('BOUNDARY', 'TOP', FILL + loop(*HOLE), '', 3) + zone('ETCH', 'TOP', loop(*HOLE), 'VCC', 4)),
     'zone_holes': whole(HEAD, t=zone('ETCH', 'TOP', FILL, 'GND', 1) + zone('ETCH', 'TOP', loop(*HOLE), 'GND', 1, 1) + zone('ETCH', 'TOP', ROUND, 'GND', 1, 2) + zone('ETCH', 'TOP', [line(5, 5, 9, 9)], 'GND', 1, 3) + zone('BOUNDARY', 'BOTTOM', FILL, '', 4) + zone('BOUNDARY', 'BOTTOM', loop(*HOLE), '', 4, 1) + zone('ETCH', 'BOTTOM', [circle(500, 500, 300), circle(500, 500, 300), circle(500, 500, 400)], '', 5) + zone('ETCH', 'BOTTOM', [line(0, 0, 9, 9), line(50, 9, 90, 90), box(1, 1, 5, 5), text('q', 1, 1), line(90, 90, 0, 80)], '', 6)),
+    # Oblongs without a width, without a length or with neither.
+    'flat': whole(HEAD, ('', '', geometry([(a, b, l, '', '') for i, l in enumerate(USED) for a, b in tagged([figure(k, 300 + 100 * j, 400 + 90 * i, w, h, t) for j, (k, w, h, t) in enumerate([(k, *z, t) for k in ('OBLONG_X', 'OBLONG_Y') for z in ((40, 20), (40, 0), (0, 40), (0, 0), (20, 40)) for t in (2.0, 0)])], 10 + i)]), '', [], '')),
     'rules': whole(HEAD4, t=[r for i, c in enumerate(['ROUTE KEEPOUT', 'VIA KEEPOUT', 'PACKAGE KEEPOUT', 'ROUTE KEEPIN', 'PACKAGE KEEPIN', 'CONSTRAINT REGION', 'ETCH', 'BOUNDARY']) for j, l in enumerate(['ALL', 'TOP', 'GND', 'OUTER_LAYERS', 'INNER_PLANE_LAYERS', 'INNER_SIGNAL_LAYERS', 'nowhere', 'NOTES']) for r in zone(c, l, FILL, ['', 'GND'][j % 2], 10 * i + j)]),
     'stacked': whole(HEAD, v=[(150 + 40 * i, 150 + 30 * i, 'VIA', ['A', 'B', 'C'][i % 3]) for i in range(20)], t=[r for i in range(20) for r in zone('ETCH', ['TOP', 'BOTTOM'][i // 14], loop((100 * (i % 5), 90 * (i % 4)), (900 + 30 * i, 90 * (i % 4)), (900 + 30 * i, 700 - 20 * i), (100 * (i % 5), 700 - 20 * i)), ['A', 'B', 'C', 'D'][i % 4], i + 1)]),
     'vias': whole(HEAD4, v=[(100 * i, 50 * i, s, n) for i, (s, n) in enumerate([('VIA', 'GND'), ('BLIND', 'GND'), ('BURIED', ''), ('LOW', 'x'), ('ONE', ''), ('lost', ''), ('TH', 'y'), ('SLOT', ''), ('MIX', ''), ('NONE', '')])]),
@@ -124,6 +127,42 @@ own = {
     'odd_table': whole(HEAD) + 'A!SOMETHING!ELSE!\nJ!x!\nS!1!2!\nA!NET_NAME!ODD!\nS!a!b!\n', 'lost_column': whole(HEAD).replace('GRAPHIC_DATA_7!', ''), 'short_rows': whole(HEAD, placed([0.0], ['TH'])).replace('!10k!!!\n', '!10k!\n'), 'bad_tag': whole(HEAD).replace('!900 2!', '!x!').replace('!900 3!', '!900!'), 'late_net': whole(HEAD, t=zone('ETCH', 'TOP', FILL, 'NEW', 1)),
     'twice': whole(HEAD, placed([0.0], ['TH'])) * 2, 'long': table('LAYER_SORT!LAYER_SUBCLASS!LAYER_ARTWORK!LAYER_USE!LAYER_CONDUCTOR!LAYER_DIELECTRIC_CONSTANT!LAYER_ELECTRICAL_CONDUCTIVITY!LAYER_MATERIAL!LAYER_SHIELD_LAYER!LAYER_THERMAL_CONDUCTIVITY!LAYER_THICKNESS', [(1, 'TOP', 'POSITIVE', '', 'YES', 1, 1, 'COPPER', 'NO', 1, 1.2), (2, '', 'POSITIVE', '', 'NO', 1, 1, 'FR-4', 'NO', 1, 60), (3, 'BOTTOM', 'POSITIVE', '', 'YES', 1, 1, 'COPPER', 'NO', 1, 1.2)]) + whole(HEAD),
 }
+
+# Tables of layers in full, from which KiCad takes only how many names there are.
+FULL = 'LAYER_SORT!LAYER_SUBCLASS!LAYER_ARTWORK!LAYER_USE!LAYER_CONDUCTOR!LAYER_DIELECTRIC_CONSTANT!LAYER_ELECTRICAL_CONDUCTIVITY!LAYER_MATERIAL!LAYER_SHIELD_LAYER!LAYER_THERMAL_CONDUCTIVITY!LAYER_THICKNESS'
+def full(*rows): return table(FULL, [(i + 1, n, 'NEGATIVE' if n == 'GND' else 'POSITIVE', '', c, 1, 1, m, 'NO', 1, 1.2) for i, (n, c, m) in enumerate(rows)])
+WHOLE_STACK = full(('', 'NO', 'AIR'), ('TOP', 'YES', 'COPPER'), ('', 'NO', 'FR-4'), ('GND', 'YES', 'COPPER'), ('', 'NO', 'FR-4'), ('VCC', 'YES', 'COPPER'), ('', '', 'FR-4'), ('BOTTOM', 'YES', 'COPPER'), ('', 'NO', 'AIR'))
+own.update({'full_first': WHOLE_STACK + whole(HEAD4, placed(TURNS[:4], FOUR)), 'full_last': whole(HEAD4, placed(TURNS[:4], FOUR)) + WHOLE_STACK, 'full_named': full(('TOP', 'YES', 'COPPER'), ('BOTTOM', 'YES', 'COPPER')) + whole(HEAD, placed()),
+    'full_blank': full(('', 'NO', 'FR-4'), ('', 'YES', 'COPPER'), ('', 'YES', 'COPPER')) + whole(HEAD), 'full_air': full(('', 'NO', 'AIR'), ('', 'NO', 'AIR')) + whole(HEAD), 'full_alone': WHOLE_STACK + traces(EDGE), 'full_twice': WHOLE_STACK + WHOLE_STACK + whole(HEAD4)})
+# More copper than KiCad has layers for, copper where KiCad has none, and things without a name or with odd numbers.
+def deep(n):
+    names = ['TOP', *(f'L{i:02}' for i in range(2, n)), 'BOTTOM']
+    kinds = [stack('VIA', {l: C(24) for l in names}, (12, 12), copper=names), stack('LOW', {l: C(22) for l in names[1:]}, (8, 8), copper=names), stack('IN', {l: C(22) for l in names[n // 2:n - 1]}, (8, 8), copper=names), stack('TH', {l: C(60) for l in names}, (35, 35), copper=names), stack('IX', {'TOP': C(60), **{l: R(40, 30) for l in names[1:-1]}, 'BOTTOM': C(70)}, (35, 35), copper=names)]
+    return whole(layers([('ETCH', l) for l in names] + [('X', l) for l in USED[:-3]]) + stacks(*kinds), placed([0.0, 90.0], ['TH', 'IX']), v=[(100 * i, 50, s, 'GND') for i, s in enumerate(['VIA', 'LOW', 'IN'])],
+        t=[r for i, l in enumerate(names) for r in zone('ETCH', l, FILL, 'GND', i + 1) + [('ETCH', l, line(0, 0, 100, 50 + i, 5.0), f'{500 + i} 1', 'GND')]] + zone('ROUTE KEEPOUT', 'ALL', FILL, '', 900) + zone('ROUTE KEEPOUT', 'INNER_SIGNAL_LAYERS', FILL, '', 901))
+own.update({f'copper_{n}': deep(n) for n in (3, 5, 31, 32, 33, 34, 35, 40, 60, 63, 64, 65, 66, 100)})
+own.update({f'copper_as_{i}': whole(HEAD4.replace('!X!' + n + '!', '!ETCH!' + n + '!'), placed([0.0], ['TH', 'MIX', 'SHAPED']), t=zone('ETCH', n, FILL, 'GND', 1) + [('ETCH', n, line(0, 0, 100, 50, 5.0), '500 1', 'GND')]) for i, n in enumerate(['ASSEMBLY_TOP', 'ASSEMBLY_BOTTOM', 'PLACE_BOUND_TOP', 'PLACE_BOUND_BOTTOM', 'NOTES'])})
+own.update({'nameless': whole(HEAD, (parts([('R1', '', 'NO', 0.0, 100, 100, ''), ('R2', '', 'YES', 90.0, 500, 100, '1k'), ('R3', '', 'NO', 0.0, 900, 100, ''), ('R3', '', 'NO', 0.0, 900, 300, ''), ('', '', 'NO', 0.0, 900, 500, '')]), '', '', pins([('', 'NO', 1, 100, 100, 'TH', 'R1', 0.0), ('', 'NO', 1, 120, 100, 'TH', 'R2', 0.0), ('', 'NO', 2, 950, 100, 'TH', '', 0.0)]), [], '')),
+    'nameless_same': whole(HEAD, (parts([('R1', '', 'NO', 0.0, 100, 100, ''), ('R2', ' ', 'NO', 0.0, 100, 100, ''), ('R3', ':', 'NO', 0.0, 100, 100, ''), ('R4', '/', 'NO', 0.0, 100, 100, '')]), '', '', '', [], '')),
+    'no_text': whole(HEAD, (parts([('R1', 'R', 'NO', 0.0, 100, 100, ''), ('R2', 'R', 'YES', 0.0, 500, 100, '')]), '', '', '', [('REF DES', l, g, f'{70 + 10 * j + i} {k + 1}', '') for j, l in enumerate(['SILKSCREEN_TOP', 'ASSEMBLY_TOP']) for i, all in enumerate([[line(0, 0, 9, 9)], [box(0, 0, 9, 9), text('R1', 5, 5)], [text('R1', 5, 5), line(0, 0, 9, 9)], [arc(0, 0, 9, 9, 9, 0, 9)], [figure('CROSS', 5, 5, 9, 9)], [figure('DIAMOND', 5, 5, 9, 9)], [figure('OBLONG_X', 5, 5, 9, 5)], [circle(5, 5, 9)], [text('R2', 50, 50)]]) for k, g in enumerate(all)], ''))})
+ODD_TAGS = ['', 'x', '5', '5 x', 'x 5', '99999999999 1', '-99999999999 1', '4294967301 1', '2147483648 1', '5 99999999999', '5 4294967297', '99999999999999999999999 1', '5 1 99999999999', ' 5  1', '+5 +1', '5.0 1', '5,1', '- 5 1', '0x5 1', '5 1 x', '-5 -1', '5 2147483648']
+def with_tag(s): return whole(HEAD, (parts([('R1', 'R', 'NO', 0.0, 100, 100, '')]), '', geometry([(g, s if i < 2 else f'77 {i}', l, 'R', ref) for l, ref in (('NOTES', ''), ('SILKSCREEN_TOP', 'R1')) for i, g in enumerate([line(0, 0, 9, 9), line(0, 0, 50, 5), line(3, 3, 8, 8, 4.0)])]), pins([('R', 'NO', 1, 100, 100, 'SHAPED', 'R1', 0.0)]), [], shapes([('TOP', 'S', g, s if i == 1 else f'5 {i + 1}', 'SHAPED', 'R1', 1) for i, g in enumerate(SHAPE)])),
+    t=[('MANUFACTURING', 'NOTES', line(0, 0, 90, 90, 5.0), s, ''), ('MANUFACTURING', 'NOTES', line(0, 0, 90, 90, 5.0), '5 1', ''), ('ETCH', 'TOP', line(0, 0, 90, 90, 5.0), s, 'GND'), ('REF DES', 'SILKSCREEN_TOP', text('R1', 5, 5), s, '')])
+own.update({f'tag_{i}': with_tag(s) for i, s in enumerate(ODD_TAGS)})
+# Zones that cross themselves, each beside another one.
+def crossed(r, twisted):
+    def ring():
+        all = [(r.randrange(0, 2000, 10), r.randrange(0, 1500, 10)) for _ in range(r.randrange(4, 9))]
+        x, y = sum(p[0] for p in all) / len(all), sum(p[1] for p in all) / len(all)
+        return sorted(all, key=lambda p: math.atan2(p[1] - y, p[0] - x))
+    t = []
+    for i in range(r.randrange(2, 5)):
+        w = ring()
+        if i < twisted: r.shuffle(w)
+        t += zone('ETCH', 'TOP', loop(*w), r.choice(['N0', 'N1', 'N1', '']), i + 1)
+    return whole(HEAD, t=t, v=[(r.randrange(2000), r.randrange(1500), 'VIA', r.choice(['N0', 'N1'])) for _ in range(4)])
+twist = random.Random(11)
+for i in range(60): own[f'crossed_{i}'] = crossed(twist, 1 + i % 3)
 
 r = random.Random(SEED)
 def near(n): return round(r.uniform(-n, n), r.choice([0, 1, 3]))
@@ -150,13 +189,40 @@ def made():
     p = placed([r.choice([0.0, 90.0, 180.0, 270.0, 45.0, round(r.uniform(-360, 360), r.choice([0, 1, 3]))]) for _ in range(r.randrange(1, 5))], k)
     return whole(head, p, v, t)
 
+# One of everything, with one word of it after another changed to each of these.
+LIMITS = ['1e9', '-1e9', '80000', '-90000', '150000', '1e999', 'nan', 'x', '', '99999999999', '-0.0', '1e', '0x10', ' 7', '1e-400']
+def limits():
+    def of(kind, sub, items, start): return [(kind, sub, g, f'{start + i} 1', 'GND') for i, g in enumerate(items)]
+    def one(items, ref, start): return [(g, f'{start + i} 1', 'NOTES', 'R', ref) for i, g in enumerate(items)]
+    these = [line(10, 20, 30, 50, 6.0), arc(100, 100, 140, 140, 140, 100, 40, 5.0), arc(0, 0, 0, 0, 30, 0, 30, 5.0), circle(5, 5, 40, 4.0), box(1, 2, 30, 60, 1), figure('FIG_RECTANGLE', 50, 60, 40, 20), figure('OBLONG_X', 50, 60, 60, 20, 3.0), figure('CROSS', 50, 60, 40, 30, 2.0), figure('DIAMOND', 50, 60, 40, 40, 2.0), figure('OCTAGON', 50, 60, 40, 40, 2.0), text('words', 50, 60, 90.0)]
+    s = whole(layers([('ETCH', 'TOP'), ('ETCH', 'GND'), ('ETCH', 'BOTTOM'), ('X', 'NOTES')]) + stacks(stack('VIA', {l: C(24) for l in ('TOP', 'GND', 'BOTTOM')}, (12, 12), copper=('TOP', 'GND', 'BOTTOM')), stack('MIX', {'TOP': R(60, 40, 5, 6), 'GND': C(50), 'BOTTOM': ('OBLONG_X', 70, 30)}, (30, 20), copper=('TOP', 'GND', 'BOTTOM')), stack('SHAPED', {'TOP': ('SHAPE', 70, 50, 0, 0, 'FIG_SHAPE S')}, copper=('TOP', 'GND', 'BOTTOM'))),
+        (parts([('R1', 'R', 'NO', 30.0, 500, 600, '1k'), ('R2', 'R', 'YES', 0.0, 900, 600, '1k')]), nets([('GND', 'R1', 1)]), geometry(one(these, 'R1', 1) + one(these, 'R2', 1) + one(these, '', 100)), pins([('R', 'NO', 1, 500, 600, 'MIX', 'R1', 30.0), ('R', 'NO', 2, 600, 600, 'SHAPED', 'R1', 0.0), ('R', 'YES', 1, 900, 600, 'MIX', 'R2', 0.0), ('L', 'NO', 1, 90, 60, 'MIX', '', 0.0), ('L', 'NO', 2, 190, 60, 'MIX', '', 0.0)]), [('REF DES', 'SILKSCREEN_TOP', text('R1', 505, 605), '900 1', '')], shapes([('TOP', 'S', a, f'1 {m + 1} 0', 'SHAPED', 'R1', 2) for m, a in enumerate(moved(SHAPE, 600, 600))])),
+        v=[(300, 300, 'VIA', 'GND')], t=of('ETCH', 'TOP', these, 200) + of('MANUFACTURING', 'NOTES', these, 300) + zone('ETCH', 'TOP', FILL, 'GND', 400) + zone('ETCH', 'BOTTOM', ROUND, 'GND', 401) + zone('ROUTE KEEPOUT', 'ALL', FILL, '', 402))
+    l, seen, head = s.split('\n'), set(), []
+    for i, x in enumerate(l):
+        w = x.split('!')
+        if w[0] == 'A': head = w + [''] * 4; continue
+        if w[0] != 'S': continue
+        kind = w[head.index('GRAPHIC_DATA_NAME')] if 'GRAPHIC_DATA_NAME' in head else ''
+        mark = (head[1], head[2], head[3], kind, w[1] if head[1] in ('CLASS', 'PAD_NAME', 'REFDES', 'SUBCLASS') else w[-1], w[3] if head[1] == 'PAD_NAME' else (w[7] if 'PIN_X' in head else ''), w[2] if head[1] == 'CLASS' else '')
+        if mark in seen: continue
+        seen.add(mark)
+        for k in range(1, min(len(w) - 1, 17)):
+            if head[k].startswith('GRAPHIC_DATA_') and head[k][-1].isdigit() and not w[k]: continue
+            if not re.fullmatch(r'[-\d. ]+', w[k]): continue
+            for j, v in enumerate(LIMITS):
+                if 'TAG' in head[k] and j > 2: continue
+                yield f'limit_{i}_{k}_{j}', '\n'.join(l[:i] + ['!'.join(w[:k] + [v] + w[k + 1:])] + l[i + 1:])
+
 files = []
 def put(name, s):
     if re.search(ONLY, name): open(T + name + '.txt', 'wb').write(s.encode('utf-8') if any(ord(c) > 255 for c in s) else s.encode('latin-1')); files.append(T + name + '.txt')
 if SEED == 1:
     for k, s in {**boards, **own}.items(): put(k, s)
 for i in range(N): put(f'made-{SEED}-{i}', made())
-base = {**{k: v for k, v in own.items() if 9000 < len(v) < 200000}, **{k: v for k, v in boards.items() if len(v) < 1000000}}
+if os.environ.get('SWEEP'):
+    for k, s in limits(): put(k, s)
+base = {**{k: v for k, v in own.items() if 9000 < len(v) < 200000 and not re.match('copper_|nameless|no_text|tag_', k)}, **{k: v for k, v in boards.items() if len(v) < 1000000}}
 WORDS = ['0', '1', '-5', '90.0', '2.5', 'YES', 'NO', 'GND', 'x y', 'TOP', 'LINE', 'ARC', '5 5 1', 'BOTTOM', 'U1', '']
 for i in range(N):
     k = r.choice(sorted(base)); l = base[k].split('\n')

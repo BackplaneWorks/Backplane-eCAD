@@ -671,7 +671,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
                         if have is .None { have = .Some(installed_faces(options.fonts)) }
                         for f in have ?? [] {
                             if !f.fits(family.lower(), bold, italic) || !faces.insert(key.clone()) { continue }
-                            if open_font(f.path, false, false) is .Some(t) { let _ = type_faces.insert(key.clone(), move t) }
+                            if open_font(f.path, false, false) is .Some(t) { t.face.f.speak(options.places.locale); let _ = type_faces.insert(key.clone(), move t) }
                         }
                     }
                 }
@@ -1312,7 +1312,7 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
                 c.pen.width = pen
                 c.push(false, .Said(l, wide))
             }
-            for r in rings { if r.bar { c.segment(r.pts[0], r.pts[1], b.pen_of(i)) } else { c.chain(r.pts.clone(), true, 0) } }
+            for r in rings { if r.bar { c.segment(r.pts[0], r.pts[1], b.pen_of(i)) } else { c.letter(r.pts.clone(), b.o.pdf) } }
             if told { c.push(false, .Hush) }
             return
         }
@@ -2059,8 +2059,8 @@ fn led_by(edges: [Edge], p: P) -> Vec<Edge> {
 // Whether an arc is so flat that KiCad makes it a line.
 fn is_straight(a: P, m: P, e: P, o: PF) -> bool {
     if is_at(a, e) { return false }
-    let far = 1073741823.0
-    (m.x - a.x) * (e.y - a.y) == (m.y - a.y) * (e.x - a.x) || std.f64.abs(o.x) > far || std.f64.abs(o.y) > far
+    let (least, most): (f64, f64) = (-2147483548.0, 2147483547.0)
+    (m.x - a.x) * (e.y - a.y) == (m.y - a.y) * (e.x - a.x) || !(o.x >= least && o.x <= most && o.y >= least && o.y <= most)
 }
 
 /// The start, middle, end and centre of an arc. Boards before version 7 give the centre, the

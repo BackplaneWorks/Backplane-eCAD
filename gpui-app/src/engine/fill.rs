@@ -1022,7 +1022,7 @@ impl Fill {
     fn parallel(&self) -> R<Option<Filled>> {
         let copy = Copy::open(&self.text)?;
         let mut info = kicad_ffi_Info::default();
-        status("info", unsafe { api().kb_doc_info(copy.0, &mut info) })?;
+        status("info", waited(|| unsafe { api().kb_doc_info(copy.0, &mut info) }))?;
         let input = match &self.only_zones {
             Some(uuids) => json!({
                 "base_seq": info.revision,
@@ -1121,7 +1121,7 @@ impl Fill {
                     s.spawn(move || -> R<(Copy, u64, Vec<String>)> {
                         let copy = Copy::open(text)?;
                         let mut info = kicad_ffi_Info::default();
-                        status("info", unsafe { api().kb_doc_info(copy.0, &mut info) })?;
+                        status("info", waited(|| unsafe { api().kb_doc_info(copy.0, &mut info) }))?;
                         let rows = copy.ask("QueryNetPoursAndIslands", &json!({ "layer": layer }), 1 << 20)?;
                         let zones = rows.as_array().into_iter().flatten();
                         let zones = zones.filter(|r| r["keepout"] != true);

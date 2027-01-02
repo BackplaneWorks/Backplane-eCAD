@@ -149,38 +149,6 @@ fn name_nets(n: &mut Sexpr, nets: &HashMap<String, String>) {
     children.retain(|c| c.key() != "net" || !c.arg(0).is_empty());
 }
 
-/// Older boards refer to a board-local net table. Never reuse source codes.
-fn number_nets(item: &mut Sexpr, codes: &HashMap<String, u32>) -> R<()> {
-    // Zone keepouts on older boards carry an explicit unconnected net.
-    if item.key() == "zone" && item.get("net").is_none() {
-        item.items_mut().push(list("net", [atom("0")]));
-        return Ok(());
-    }
-    let pad = item.key() == "pad";
-    let Sexpr::List(children) = item else { return Ok(()) };
-    for child in children {
-        if child.key() == "net" {
-            let name = child.arg(0);
-            let code = codes.get(&name).ok_or_else(|| format!("No net {name} on this board"))?;
-            let mut args = vec![atom(&code.to_string())];
-            if pad { args.push(quote(&name)); }
-            *child = list("net", args);
-        } else {
-            number_nets(child, codes)?;
-        }
-    }
-    Ok(())
-}
-
-/// A pasted zone of an older board, which has its net by number and by name.
-fn number_zone(zone: &mut Sexpr, codes: &HashMap<String, u32>) {
-    let name = zone.get("net").filter(|n| n.num(0).is_none()).map(|n| n.arg(0)).unwrap_or_default();
-    let Some(code) = codes.get(&name).filter(|_| !name.is_empty()) else { return };
-    zone.items_mut().retain(|c| !matches!(c.key(), "net" | "net_name"));
-    zone.items_mut().insert(1, list("net", [atom(&code.to_string())]));
-    zone.items_mut().insert(2, list("net_name", [quote(&name)]));
-}
-
 /// A footprint's place as KiCad 10.99 writes it, or as KiCad 10 does. Beside it only the outlines of its zones and its points differ.
 pub(super) fn placed_as(n: &mut Sexpr, newer: bool) -> R<()> {
     let Some(i) = n.items().iter().position(|c| matches!(c.key(), "at" | "transform")) else {
@@ -1088,49 +1056,6 @@ impl Doc {
         }
         Ok(nets)
     }
-    /// The numbers that an older board has for the nets of these items, from what is on them. `None` when that does not tell.
-    fn codes_of(&self, items: &[Sexpr]) -> R<Option<HashMap<String, u32>>> {
-        fn names(n: &Sexpr, out: &mut HashSet<String>) {
-            for c in n.items().iter().filter(|c| matches!(c, Sexpr::List(_))) {
-                if c.key() == "net" { out.insert(c.arg(0)); } else { names(c, out) }
-            }
-        }
-        let mut wanted = HashSet::new();
-        items.iter().filter(|n| n.key() != "zone").for_each(|n| names(n, &mut wanted));
-        if wanted.contains("") {
-            return Ok(None);
-        }
-        items.iter().filter(|n| n.key() == "zone").for_each(|n| names(n, &mut wanted));
-        wanted.remove("");
-        if wanted.is_empty() {
-            return Ok(None);
-        }
-        let mut codes = HashMap::new();
-        for pads in [false, true] {
-            for t in self.items.iter().filter(|t| t.net_len > 0 && if pads { t.kind == KB_ITEM_PAD } else { matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA) }) {
-                if wanted.is_empty() {
-                    break;
-                }
-                let name = self.text_at(t.net_off, t.net_len)?;
-                if !wanted.contains(name) {
-                    continue;
-                }
-                let found: Vec<(String, u32)> = if pads {
-                    let Some(owner) = self.items.get(t.parent as usize) else { continue };
-                    excerpt::net_codes(&self.source(*owner)?).into_iter().filter_map(|(code, name)| Some((name?, code))).collect()
-                } else {
-                    excerpt::net_codes(&self.source(*t)?).into_iter().map(|(code, _)| (name.to_owned(), code)).collect()
-                };
-                for (name, code) in found {
-                    if wanted.remove(&name) {
-                        codes.insert(name, code);
-                    }
-                }
-            }
-        }
-        codes.insert(String::new(), 0);
-        Ok(wanted.is_empty().then_some(codes))
-    }
     /// Which of these links to the schematic a footprint of the board has. `first` are likely ones.
     fn taken_links(&self, mut wanted: HashSet<String>, first: &[(u64, u64)]) -> R<HashSet<String>> {
         let mut taken = HashSet::new();
@@ -1556,28 +1481,6 @@ impl Doc {
                     self.known_layer(&layer)?;
                 }
             }
-        }
-        if items.iter().any(|n| n.key() != "zone" && (n.get("net").is_some() || n.all("pad").any(|p| p.get("net").is_some()))) {
-            // A board with only pads can still use a numbered net table.
-            let legacy = self.named_nets().is_err() || !self.items.iter().any(|t|
-                t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE));
-            let known = if legacy { self.codes_of(items)? } else { None };
-            if let Some(codes) = known {
-                for item in items.iter_mut() {
-                    if item.key() == "zone" { number_zone(item, &codes) } else { number_nets(item, &codes)? }
-                }
-            } else if legacy {
-                let board = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
-                let codes: HashMap<_, _> = board.all("net").filter_map(|n| Some((n.arg(1), n.arg(0).parse::<u32>().ok()?))).collect();
-                if !codes.is_empty() {
-                    // Top-level zones get both net and net_name in prepare_zones.
-                    for item in items.iter_mut().filter(|n| n.key() != "zone") { number_nets(item, &codes)?; }
-                }
-            }
-        }
-        let named_zone = |n: &Sexpr| n.key() == "zone" && n.get("net").is_some_and(|net| net.num(0).is_none() && !net.arg(0).is_empty());
-        if self.file_version()? < fill::NAMED_NETS_SINCE && items.iter().any(named_zone) && let Some(codes) = self.codes_of(items)? {
-            items.iter_mut().filter(|n| n.key() == "zone").for_each(|n| number_zone(n, &codes));
         }
         // One part of the schematic is one footprint: the link goes along only where it is free.
         let (mut linked, mut moved) = (HashSet::new(), None);

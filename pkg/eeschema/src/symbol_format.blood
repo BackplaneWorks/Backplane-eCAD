@@ -42,7 +42,7 @@ pub fn entry(t: kicad_sexpr.Tree) -> Entry {
     Entry { name, parent, body }
 }
 
-fn item_name(id: str) -> str {
+pub fn item_name(id: str) -> str {
     let plain = id.replace("{slash}", "/")
     let at = plain.find(":") catch { NotFound { .. } => { return plain } }
     plain[at + 1..plain.len()].clone()
@@ -424,20 +424,34 @@ fn over(base: kicad_sexpr.Tree, own: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
             out = put_property(drop_property(out, name), p)
         }
     }
-    if own.find("associated_footprints").is_some() || own.find("pin_maps").is_some() {
-        out = out.without(["associated_footprints", "pin_maps"])
-        let items: Vec<kicad_sexpr.Tree> = []
-        let put = false
-        for x in out.items() {
-            if !put && (x.head() == "symbol" || x.head() == "embedded_fonts") {
-                for m in ["associated_footprints", "pin_maps"] { if own.find(m) is .Some(y) { items.push(y) } }
-                put = true
-            }
-            items.push(x.clone())
+    // Maps and footprints are one thing to KiCad: a symbol has its own, if there is anything in them, or both of its parent.
+    let maps: Vec<kicad_sexpr.Tree> = []
+    for m in ["associated_footprints", "pin_maps"] { if own.find(m) is .Some(y) { if y.items().len() > 1 { maps.push(y) } } }
+    if maps.is_empty() { return out }
+    let items = out.without(["associated_footprints", "pin_maps"]).items()
+    let at = items.find_index({ x => x.head() == "symbol" || x.head() == "embedded_fonts" }) ?? items.len()
+    let all: Vec<kicad_sexpr.Tree> = []
+    for i in 0..at { all.push(items[i].clone()) }
+    for m in maps { all.push(m.clone()) }
+    for i in at..items.len() { all.push(items[i].clone()) }
+    .List(move all)
+}
+
+/// Why `flat` would not give the whole symbol, or empty: a parent that is missing or derives from the symbol, or something in a
+/// derived symbol that it does not carry over.
+pub fn not_flat(all: [Entry], at: u64) -> str {
+    let .Some(up) = chain(all, at) else { return "the symbol it derives from is not in the source" }
+    if !all[up[up.len() - 1]].parent.is_empty() { return "it derives from itself, by way of '${all[up[up.len() - 1]].name}'" }
+    for k in up[0..up.len() - 1] {
+        let place: u64 = 0
+        for x in all[k].body.items() {
+            place += 1
+            // KiCad takes the flags from the symbol at the top, too.
+            if place <= 2 || ["extends", "property", "associated_footprints", "pin_maps", "embedded_fonts", "embedded_files", "exclude_from_sim", "in_bom", "on_board", "in_pos_files"].any({ w => w == x.head() }) { continue }
+            return "'${all[k].name}' derives from '${all[k].parent}' and has (${x.head()}) of its own, which KiCad would not keep"
         }
-        out = .List(move items)
     }
-    out
+    ""
 }
 
 /// Names of the symbols that derive from `name`, however far down.
@@ -494,4 +508,31 @@ test "a derived symbol becomes one that stands alone" {
     assert descendants(all, "A/1").len() == 1 && descendants(all, "B").is_empty()
     let again = read(write(all))?
     assert again.len() == 2 && again[1].parent == "A/1"
+}
+
+fn maps(n: str) -> str { "(associated_footprints (footprint \"L:$n\" (map \"$n\"))) (pin_maps (pin_map \"$n\" (entry \"1\" \"2\")))" }
+
+test "a derived symbol has the pin maps of its parent or its own, and all else it says is carried over or refused" {
+    let cases = [
+        // The parent's maps, its drawings, and what the child says; which map the child then has.
+        (maps("up"), "", "", "up"), (maps("up"), "", "(associated_footprints) (pin_maps)", "up"), (maps("up"), "", "(pin_maps)", "up"),
+        (maps("up"), "", maps("own"), "own"), ("", "", maps("own"), "own"), ("", "(symbol \"A_1_1\")", maps("own"), "own"), ("", "(embedded_fonts no)", maps("own"), "own"),
+    ]
+    for c in cases {
+        let all = read("(kicad_symbol_lib (version $VERSION) (symbol \"A\" (in_bom yes) ${c.0} ${c.1}) (symbol \"B\" (extends \"A\") ${c.2}) (symbol \"C\" (extends \"B\")))")?
+        for i in [1u64, 2] {
+            assert not_flat(all, i) == ""
+            let b = flat(all, i).get()?
+            assert b.find("pin_maps").get()?.value("pin_map", 0) == c.3
+            assert b.find("associated_footprints").get()?.value("footprint", 0) == "L:${c.3}"
+        }
+    }
+    // One half of its own is enough to leave both of the parent's.
+    let all = read("(kicad_symbol_lib (version $VERSION) (symbol \"A\" ${maps("up")}) (symbol \"B\" (extends \"A\") (associated_footprints (footprint \"L:own\"))))")?
+    let b = flat(all, 1).get()?
+    assert b.find("pin_maps").is_none() && b.find("associated_footprints").get()?.value("footprint", 0) == "L:own"
+
+    let odd = read("(kicad_symbol_lib (version $VERSION) (symbol \"A\" (extends \"B\")) (symbol \"B\" (extends \"A\")) (symbol \"C\" (extends \"C\")) (symbol \"D\" (extends \"none\")) (symbol \"R\") (symbol \"E\" (extends \"R\") (symbol \"E_1_1\")) (symbol \"F\" (extends \"E\")) (symbol \"G\" (extends \"R\") (in_bom yes) (property \"x\" \"y\")))")?
+    let why = [(0u64, "derives from itself"), (1, "derives from itself"), (2, "derives from itself"), (3, "not in the source"), (4, ""), (5, "(symbol) of its own"), (6, "'E' derives from 'R'"), (7, "")]
+    for w in why { if w.1.is_empty() { assert not_flat(odd, w.0) == "" } else { assert not_flat(odd, w.0).contains(w.1) } }
 }

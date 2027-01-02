@@ -25,6 +25,8 @@ struct EpcBoard {
     layers: Vec<u64> = []
     to: Map<u64, i64>
     nets: Map<u64, u64>
+    /// The net without a name, if the file has one.
+    nameless: u64 = 0
     /// What became of the file's things, for its groups.
     made: Map<u64, Vec<(u64, u64)>>
     open: [bool; 2] = [false, false]
@@ -213,7 +215,7 @@ fn Epc.technical(e: Epc, l: u64) -> i64 {
 
 fn EpcBoard.set_layers(mut o: EpcBoard, asked: bool) {
     let (inner, user): (i64, i64) = (0, 0)
-    for l in o.e.items(o.e.layers) { if o.e.is_layer(l) { o.layers.push(l) } }
+    for l in o.e.items(o.e.top.layers) { if o.e.is_layer(l) { o.layers.push(l) } }
     for l in o.layers {
         if o.e.all[l].pen != 2 { continue }
         let k = match o.e.all[l].n { 0 => F_CU, 1 => B_CU, _ => { inner += 1; IN1_CU + 2 * (std.num.min(inner, 30) - 1) } }
@@ -274,7 +276,7 @@ fn EpcBoard.pad_layers(o: EpcBoard, layer: u64, part: bool) -> Layers fails { Br
     let own = if o.e.is_layer(layer) { layer } else { 0 }
     let (used, side) = (o.e.all[own].pen, o.e.all[own].n)
     let all = own == 0 || (used == 1 && side == 3)
-    if own != 0 && used == 32 { fail broken("Unsupported Easy-PC pad on layer span '${o.e.all[own].name}'.") }
+    if own != 0 && used == 32 { fail broken("Unsupported Easy-PC pad on layer span '${epc_said(o.e.all[own].name)}'.") }
     let out = NO_LAYERS
     for l in o.layers { if o.e.all[l].pen == 2 && (all || if used == 1 { o.e.all[l].n == side } else { l == own }) { out.put(o.layer(l)) } }
     for l in o.layers {
@@ -297,7 +299,7 @@ fn Epc.widened(e: Epc, layer: u64, size: i64) -> i64 {
 
 // ---- pads
 
-/// An `opening` of no size has no corners either. A land of that kind has a ratio KiCad writes its own way.
+/// An `opening` of no size has no corners either. For a land of that kind KiCad divides nothing by nothing and writes what comes out.
 fn Land.shape_up(mut l: Land, kind: i64, size: i64, long: i64, third: i64, opening: bool = false) fails { Broken } {
     let least = std.num.min(size, long)
     let square = pt(std.num.max(0, epc_length(size)?), std.num.max(0, epc_length(size)?))
@@ -308,16 +310,14 @@ fn Land.shape_up(mut l: Land, kind: i64, size: i64, long: i64, third: i64, openi
         2 => { l.look = Look.Box; l.size = sized },
         3 => { l.look = Look.Oval; l.size = sized },
         7 => {
-            if least < 0 || (least == 0 && !opening) { fail broken("") }
             l.look = Look.Soft
             l.size = sized
-            l.ratio = if least == 0 { 0.0 } else { std.f64.max(0.0, std.f64.min(third.to_f64(), least.to_f64() / 2.0)) / least.to_f64() }
+            l.ratio = if least == 0 { if opening { 0.0 } else { no_number(true) } } else if least < 0 { 0.5 } else { std.f64.max(0.0, std.f64.min(third.to_f64(), least.to_f64() / 2.0)) / least.to_f64() }
         },
         9 => {
-            if size < 0 || (size == 0 && !opening) { fail broken("") }
             l.look = Look.Cut
             l.size = square
-            l.chamfer = if size == 0 { 0.0 } else { std.f64.round(size.to_f64() / (2.0 + std.f64.sqrt(2.0))) / size.to_f64() }
+            l.chamfer = if size == 0 { if opening { 0.0 } else { no_number(true) } } else { std.f64.round(size.to_f64() / (2.0 + std.f64.sqrt(2.0))) / size.to_f64() }
             l.cuts = 15
         },
         4 => {
@@ -333,12 +333,19 @@ fn Land.shape_up(mut l: Land, kind: i64, size: i64, long: i64, third: i64, openi
             let at: Vec<kicad_plot.P> = []
             for s in spots { at.push(pt(nearest(s.0 * 100.0), nearest(-s.1 * 100.0))) }
             let ring = Ring { nodes: [], error: EPC_FINE.to_f64() }
-            ring.arc(Node { p: at[4], m: at[3], e: at[2], round: true })
-            ring.point(at[1])
-            ring.point(at[0])
+            if r < 0.0 {
+                // Less than nothing turns it inside out. Where its sides then cross, KiCad keeps the round end alone, the way round that the whole had.
+                let over = 2.0 * (2.0 * h - r) > -PI * r / 2.0
+                if h >= 0.0 { ring.point(at[0]); ring.point(at[1]) }
+                ring.arc(if over { Node { p: at[2], m: at[3], e: at[4], round: true } } else { Node { p: at[4], m: at[3], e: at[2], round: true } })
+            } else {
+                ring.arc(Node { p: at[4], m: at[3], e: at[2], round: true })
+                ring.point(at[1])
+                ring.point(at[0])
+            }
             ring.close()
             let zero = pt(0, 0)
-            if r > 0.0 { l.parts.push(Drawn { form: Form.Poly, a: zero, m: zero, b: zero, filled: true, rings: [ring] }) }
+            if r > 0.0 || r < 0.0 && (ring.nodes.len() > 2 || ring.nodes.any({ n => n.round })) { l.parts.push(Drawn { form: Form.Poly, a: zero, m: zero, b: zero, filled: true, rings: [ring] }) }
         },
         _ => fail broken("Unsupported Easy-PC pad shape $kind."),
     }
@@ -361,7 +368,7 @@ fn Land.drawn(l: Land, at: kicad_plot.P, angle: f64, more: i64, error: i64, outs
         .Box => out.slab(at, l.size, angle, 0, 0, more, error),
         .Soft | .Cut => {
             let cut = l.look == Look.Cut
-            out.soft(at, l.size, angle, nearest(l.ratio * short.to_f64()), if cut { l.chamfer } else { 0.0 }, [cut, cut, cut, cut], more, error, outside)
+            out.soft(at, l.size, angle, if short == 0 { 0 } else { nearest(l.ratio * short.to_f64()) }, if cut && short != 0 { l.chamfer } else { 0.0 }, [cut, cut, cut, cut], more, error, outside)
         }
         .Custom => {
             let one = kicad_plot.PolySet.new()
@@ -470,7 +477,7 @@ fn Epc.pad_number(e: Epc, part: u64, number: i64) -> str {
 
 /// How far a text of KiCad's font reaches, along the middles of its strokes: left, right and bottom.
 fn EpcBoard.ink(mut o: EpcBoard, text: str, w: Words) -> (i64, i64, i64) {
-    let l = kicad_plot.Label { text: text.clone(), at: pt(0, 0), w: w.wide, h: w.high, hjust: w.across, vjust: -1 }
+    let l = kicad_plot.Label { text: epc_said(text), at: pt(0, 0), w: w.wide, h: w.high, hjust: w.across, vjust: -1 }
     let (left, right, low, any): (i64, i64, i64, bool) = (0, 0, 0, false)
     for s in o.font.strokes(l, w.pen) { for p in [s.a, s.b] {
         if !any { left = p.x; right = p.x; low = p.y; any = true }
@@ -504,7 +511,7 @@ fn EpcBoard.write(mut o: EpcBoard, mut w: Words, text: str, k: u64, f: EpcFrame)
         let (most, longest): (i64, str) = (0, "")
         for l in said.split("\n") { let n = if l.is_empty() { 0 } else { o.e.run_width(style, l) }; if n > most { most = n; longest = l.clone() } }
         if most > 0 {
-            let there = o.font.limits(epc_marked(longest), glyph, glyph, w.pen, false).x
+            let there = o.font.limits(epc_said(epc_marked(longest)), glyph, glyph, w.pen, false).x
             if there > 0 { wide = nearest(glyph.to_f64() * epc_length(most)?.to_f64() / there.to_f64()) }
         }
     }
@@ -576,7 +583,7 @@ fn EpcBoard.footprint(mut o: EpcBoard, sym: u64, part: u64, mut known: EpcPads) 
     }
     for p in o.e.of(o.e.all[sym].pads, "CFreePad") {
         let style = o.e.all[p].style
-        if !o.e.is(style, "CPadStyle") { fail broken("Easy-PC symbol '${o.e.all[sym].name}' pad ${o.e.all[p].n} has no pad style") }
+        if !o.e.is(style, "CPadStyle") { fail broken("Easy-PC symbol '${epc_said(o.e.all[sym].name)}' pad ${o.e.all[p].n} has no pad style") }
         let pad = o.pad(p, style, f, mut out.drawn)?
         pad.name = if part != 0 { o.e.pad_number(part, o.e.all[p].n) } else { "${o.e.all[p].n}" }
         for v in o.e.of(o.e.all[p].places, "CValuePosition") {
@@ -609,7 +616,7 @@ fn Epc.has_layer(e: Epc, k: u64) -> bool { k != 0 && match e.all[k].class { "CLa
 fn EpcBoard.net_at(o: EpcBoard, node: u64) -> u64 { if o.e.is(node, "CNode") { o.nets.lookup(o.e.all[node].parent) ?? 0 } else { 0 } }
 
 fn EpcBoard.parts(mut o: EpcBoard) fails { Broken } {
-    for c in o.e.of(o.e.parts, "CComponentInstance") {
+    for c in o.e.of(o.e.top.parts, "CComponentInstance") {
         let kind = if o.e.is(o.e.all[c].shape, "CComponent") { o.e.all[c].shape } else { 0 }
         let (part, scheme) = (o.e.all[kind].pads, o.e.all[kind].shape)
         for i in o.e.of(o.e.all[c].pads, "CSymbolInstance") {
@@ -624,6 +631,8 @@ fn EpcBoard.parts(mut o: EpcBoard) fails { Broken } {
                 if !o.e.is(style, "CPadStyle") { continue }
                 let pad = o.pad(p, style, own, mut f.drawn)?
                 pad.name = f.pads[at].name.clone()
+                // A bare hole made on a board is on the net without a name; one made before its part got there is on none.
+                if pad.mount == Mount.Bare { pad.net = o.nameless }
                 // It goes behind the others.
                 let _ = (try f.pads.remove(at)).ok()
                 for x in o.e.of(o.e.all[sym].pads, "CFreePad") { if known.at.lookup(x) is .Some(n) { if n > at { known.at.insert(x, n - 1) } } }
@@ -687,8 +696,8 @@ fn EpcBoard.is_pour(o: EpcBoard, a: u64) -> bool { o.e.all[a].n == 1 && o.e.all[
 
 fn EpcBoard.loose(mut o: EpcBoard) fails { Broken } {
     let poured: Set<u64> = Set.new()
-    for a in o.e.of(o.e.areas, "CArea") { if o.is_pour(a) { for c in o.e.of(o.e.all[a].pads, "CFreeCopper") { poured.insert(c) } } }
-    for c in o.e.of(o.e.coppers, "CFreeCopper") {
+    for a in o.e.of(o.e.top.areas, "CArea") { if o.is_pour(a) { for c in o.e.of(o.e.all[a].pads, "CFreeCopper") { poured.insert(c) } } }
+    for c in o.e.of(o.e.top.coppers, "CFreeCopper") {
         if poured.contains(c) { continue }
         let net: u64 = 0
         for t in o.e.of(o.e.all[c].pads, "CCopperTerminal") { net = o.net_at(o.e.all[t].node); if net != 0 { break } }
@@ -699,11 +708,11 @@ fn EpcBoard.loose(mut o: EpcBoard) fails { Broken } {
             o.b.drawn.push(own)
         }
     }
-    for t in o.e.of(o.e.texts, "CFreeText") {
+    for t in o.e.of(o.e.top.texts, "CFreeText") {
         let w = plain_words("", F_SILK, pt(0, 0), FIELD_SIZE, 0)
         if o.write(mut w, o.e.all[t].value.clone(), t, o.frame)? { o.became(t, 4, o.b.words.len()); o.b.words.push(w) }
     }
-    for p in o.e.of(o.e.pads, "CFreePad") {
+    for p in o.e.of(o.e.top.pads, "CFreePad") {
         let style = o.e.all[p].style
         if !o.e.is(style, "CPadStyle") { continue }
         let f = blank_foot("", pt(0, 0), F_FAB)
@@ -713,6 +722,7 @@ fn EpcBoard.loose(mut o: EpcBoard) fails { Broken } {
         let pad = o.pad(p, style, EpcFrame { x: o.e.all[p].x, y: o.e.all[p].y }, mut f.drawn)?
         if o.e.all[p].n != 0 && pad.mount != Mount.Bare { pad.name = "${o.e.all[p].n}" }
         pad.net = o.net_at(o.e.all[p].node)
+        if pad.net == 0 && pad.mount == Mount.Bare { pad.net = o.nameless }
         f.pads.push(pad)
         f.at = o.frame.at(o.e.all[p].x, o.e.all[p].y)?
         o.became(p, 0, o.b.foots.len())
@@ -722,7 +732,7 @@ fn EpcBoard.loose(mut o: EpcBoard) fails { Broken } {
 
 fn EpcBoard.wires(mut o: EpcBoard) fails { Broken } {
     let met: Set<u64> = Set.new()
-    for n in o.e.of(o.e.nets, "CNet") {
+    for n in o.e.of(o.e.top.nets, "CNet") {
         let net = o.nets.lookup(n) ?? 0
         for k in o.e.of(o.e.all[n].node, "CNode") {
             let v = o.e.all[k].shape
@@ -735,14 +745,15 @@ fn EpcBoard.wires(mut o: EpcBoard) fails { Broken } {
             o.became(v, 2, o.b.vias.len())
             o.before.push(o.b.tracks.len())
             o.b.vias.push(Via {
-                at: o.frame.at(o.e.all[v].x, o.e.all[v].y)?, size: epc_length(o.e.all[style].size)?, drill: epc_length(o.e.all[style].nums[1])?, from: F_CU, to: B_CU, kind: 0, net, locked: false
+                at: o.frame.at(o.e.all[v].x, o.e.all[v].y)?, size: std.num.max(0, epc_length(o.e.all[style].size)?), drill: epc_length(o.e.all[style].nums[1])?, from: F_CU, to: B_CU, kind: 0, net, locked: false
                 tent_front: shut || !o.open[0], tent_back: shut || !o.open[1], mode: 0, sizes: []
             })
         }
         for c in o.e.of(o.e.all[n].shape, "CConnection") {
             let t = o.e.all[c].shape
             let layer = if o.e.is(t, "CTrack") { o.layer(o.e.all[t].node) } else { LOST }
-            if layer < 0 { continue }
+            // KiCad takes no track beside the copper.
+            if !is_copper(layer) { continue }
             let at: Vec<u64> = []
             for s in o.e.all[t].list { if o.e.is(s, "CTrackSegment") { at.push(s) } }
             for i in 1..at.len() {
@@ -769,18 +780,18 @@ fn EpcBoard.wires(mut o: EpcBoard) fails { Broken } {
 // ---- rules
 
 fn Epc.space(e: Epc, a: i64, b: i64) -> i64 {
-    let (x, y) = if e.all[e.spacings].filled && b > a { (b, a) } else { (a, b) }
+    let (x, y) = if e.all[e.top.spacings].filled && b > a { (b, a) } else { (a, b) }
     let key = x << 16 | y
     let out: i64 = -1
-    let n = e.all[e.spacings].nums.clone()
+    let n = e.all[e.top.spacings].nums.clone()
     for i in 0..n.len() / 2 { if n[2 * i] == key { out = n[2 * i + 1] } }
     out
 }
 
-fn Epc.has_spaces(e: Epc) -> bool { e.is(e.spacings, "CSpacings") || e.is(e.spacings, "CDesignSpacings") }
+fn Epc.has_spaces(e: Epc) -> bool { e.is(e.top.spacings, "CSpacings") || e.is(e.top.spacings, "CDesignSpacings") }
 
 /// How far two kinds of things must be apart whichever is named first, -1 when nobody looks.
-fn Epc.space_between(e: Epc, a: i64, b: i64) -> i64 { if e.all[e.spacings].filled { e.space(a, b) } else { std.num.max(e.space(a, b), e.space(b, a)) } }
+fn Epc.space_between(e: Epc, a: i64, b: i64) -> i64 { if e.all[e.top.spacings].filled { e.space(a, b) } else { std.num.max(e.space(a, b), e.space(b, a)) } }
 
 /// What a piece of copper keeps free of another kind.
 fn Epc.shape_space(e: Epc, kind: i64) -> i64 { if e.has_spaces() { e.space(16, kind) } else { -1 } }
@@ -811,11 +822,14 @@ fn EpcBoard.rules(mut o: EpcBoard) {
     o.b.pro.solder_mask_to_copper_clearance = std.num.max(0, o.e.setting(39)) * 100
     let track_space = std.num.max(0, if o.e.has_spaces() { o.e.space_between(2, 2) } else { 0 }) * 100
     let def_nc = ProNetClass { name: "Default", full: true, clearance: track_space }
-    let extra_nc: Vec<ProNetClass> = []
+    let usual = if o.e.top.defaults == 0 { "" } else { o.e.all[o.e.top.defaults].name.clone() }
+    let usual_met = false
+    // By name, and of two with one name the later.
+    let extra_nc: Vec<(str, ProNetClass)> = []
     let class_names: Map<u64, str> = Map.new()
     if o.e.setting(4) > 0 { o.b.epc_rule("Easy-PC minimum pad annular ring", "(constraint annular_width (min ${epc_mm(o.e.setting(4))}))", "A.Type == 'Pad'") }
     if o.e.setting(37) > 0 { o.b.epc_rule("Easy-PC minimum text size", "(constraint text_height (min ${epc_mm(o.e.setting(37))}))", "A.Type == 'Text'") }
-    for c in o.e.of(o.e.classes, "CNetClass") {
+    for c in o.e.of(o.e.top.classes, "CNetClass") {
         let name = o.e.all[c].name.clone()
         let known = if epc_same(name, "Default") { "EasyPC_Default" } else { name.clone() }
         class_names.insert(c, known.clone())
@@ -835,22 +849,30 @@ fn EpcBoard.rules(mut o: EpcBoard) {
             if o.e.all[via].nums.len() > 1 && o.e.all[via].nums[1] > 0 { nc.via_drill = o.e.all[via].nums[1] * 100 }
         }
         if o.e.all[c].size > 0 { nc.diff_pair_gap = o.e.all[c].size * 100 }
-        extra_nc.push(nc)
+        if !usual_met && !usual.is_empty() && epc_same(name, usual) {
+            usual_met = true
+            def_nc = ProNetClass { name: "Default", ..nc.clone() }
+        }
+        nc.name = epc_said(known)
+        extra_nc = extra_nc.filter({ x => x.0 != known })
+        extra_nc.push((known.clone(), nc))
         if least > 0 && least != 0x7fffffff && !known.ends_with("\\") { o.b.epc_rule("Easy-PC net class $name minimum width", "(constraint track_width (min ${epc_mm(least)}))", "A.NetClass == '${known.replace("'", "\\'")}'") }
     }
     o.b.pro.classes.push(def_nc)
-    for nc in extra_nc { o.b.pro.classes.push(nc.clone()) }
-    let pats: Vec<(str, str)> = []
-    for n in o.e.of(o.e.nets, "CNet") {
+    extra_nc.sort_by() { a, b => a.0.cmp(b.0) }
+    for (_, nc) in extra_nc { o.b.pro.classes.push(nc.clone()) }
+    // In the order the nets were read.
+    let pats: Vec<(u64, str, str)> = []
+    for n in o.e.of(o.e.top.nets, "CNet") {
         let cls = o.e.all[n].label
         if class_names.lookup(cls) is .Some(cname) {
             if o.nets.lookup(n) is .Some(nid) {
-                if nid > 0 && nid < o.b.nets.len() { pats.push((o.b.nets[nid].clone(), cname.clone())) }
+                if nid < o.b.nets.len() { pats.push((n, epc_said(o.b.nets[nid]), epc_said(cname))) }
             }
         }
     }
     pats.sort_by() { a, b => a.0.cmp(b.0) }
-    o.b.pro.patterns = move pats
+    for (_, net, class) in pats { o.b.pro.patterns.push((net.clone(), class.clone())) }
     if !o.e.has_spaces() { return }
     for i in 0..5u64 { for j in i..5u64 {
         let (a, b) = (EPC_KINDS[i], EPC_KINDS[j])
@@ -870,7 +892,7 @@ fn epc_rings_of(s: kicad_plot.PolySet) -> Vec<Ring> {
 
 fn EpcBoard.set_areas(mut o: EpcBoard) fails { Broken } {
     let (routing, ruled) = (0u64, 0u64)
-    for a in o.e.of(o.e.areas, "CArea") {
+    for a in o.e.of(o.e.top.areas, "CArea") {
         let shape = o.e.all[a].shape
         if !o.e.is_design_shape(shape) { continue }
         let name = o.e.all[a].name.clone()
@@ -907,7 +929,7 @@ fn EpcBoard.set_areas(mut o: EpcBoard) fails { Broken } {
 
 /// The ring around a land of the plane's own net, cut by its four spokes.
 fn EpcBoard.thermal(o: EpcBoard, at: kicad_plot.P, land: kicad_plot.P, boxed: bool, angle: f64) -> kicad_plot.PolySet fails { Broken } {
-    let (gap, spoke) = (epc_length(o.e.isolation)?, epc_length(o.e.relief)?)
+    let (gap, spoke) = (epc_length(o.e.top.isolation)?, epc_length(o.e.top.relief)?)
     let (ring, inner, cross) = (kicad_plot.PolySet.new(), kicad_plot.PolySet.new(), kicad_plot.PolySet.new())
     if boxed {
         ring.slab(at, pt(land.x + 2 * gap, land.y + 2 * gap), angle, 0, 0, 0, EPC_FINE)
@@ -918,7 +940,7 @@ fn EpcBoard.thermal(o: EpcBoard, at: kicad_plot.P, land: kicad_plot.P, boxed: bo
     }
     ring = ring.with(kicad_plot.Joining.Subtract, inner)
     for i in 0..4i64 {
-        let turn = (if o.e.slanted { 45.0 } else { 0.0 }) + 90.0 * i.to_f64()
+        let turn = (if o.e.top.slanted { 45.0 } else { 0.0 }) + 90.0 * i.to_f64()
         let to = kicad_plot.spin_about(pt(std.num.max(land.x, land.y) + gap + spoke, 0), pt(0, 0), turn)
         let side = kicad_plot.spin_about(pt(0, spoke / 2), pt(0, 0), turn)
         cross.add([plus(at, side), plus(plus(at, to), side), minus(plus(at, to), side), minus(at, side)])
@@ -929,7 +951,7 @@ fn EpcBoard.thermal(o: EpcBoard, at: kicad_plot.P, land: kicad_plot.P, boxed: bo
 /// What is taken out of the plane on a layer.
 fn EpcBoard.cleared(o: EpcBoard, l: u64, k: i64, net: u64) -> kicad_plot.PolySet fails { Broken } {
     let out = kicad_plot.PolySet.new()
-    let gap = epc_length(o.e.isolation)?
+    let gap = epc_length(o.e.top.isolation)?
     // KiCad puts each new thing before the others.
     for i in 0..o.b.foots.len() { let f = o.b.foots[o.b.foots.len() - 1 - i]; for j in 0..f.pads.len() {
         let p = f.pads[f.pads.len() - 1 - j]
@@ -956,9 +978,11 @@ fn EpcBoard.cleared(o: EpcBoard, l: u64, k: i64, net: u64) -> kicad_plot.PolySet
         }
         if last { break }
         let v = o.b.vias[at]
+        // Two layers of one name are one layer to KiCad, which can put a plane beside the copper.
+        if !is_copper(k) && !(k == F_MASK && !v.tent_front) && !(k == B_MASK && !v.tent_back) { continue }
         if v.net == net { out.append(o.thermal(v.at, pt(v.size, v.size), false, 0.0)?) } else { out.circle(v.at, v.size / 2 + gap, EPC_FINE, 0, true) }
     }
-    for a in o.e.of(o.e.areas, "CArea") {
+    for a in o.e.of(o.e.top.areas, "CArea") {
         let shape = o.e.all[a].shape
         if !o.e.is_design_shape(shape) || o.e.all[a].size & 0x100 == 0 || o.e.all[a].label != l { continue }
         out.append(o.e.covered(a, o.frame, EPC_FINE)?)
@@ -977,7 +1001,7 @@ fn EpcBoard.planes(mut o: EpcBoard) fails { Broken } {
         let net = o.nets.lookup(o.e.all[l].node) ?? continue
         if outline is .None {
             let whole = kicad_plot.PolySet.new()
-            for b in o.e.of(o.e.boards, "CBoard") {
+            for b in o.e.of(o.e.top.boards, "CBoard") {
                 let shape = o.e.all[b].shape
                 if !o.e.is_design_shape(shape) || !o.e.all[shape].closed { continue }
                 let less = epc_length(std.num.max(o.e.shape_space(1), 0))? + o.e.line_width(b)? / 2
@@ -987,15 +1011,15 @@ fn EpcBoard.planes(mut o: EpcBoard) fails { Broken } {
         }
         let .Some(room) = outline else { continue }
         if room.polys.is_empty() { continue }
-        let (gap, spoke) = (epc_length(o.e.isolation)?, epc_length(o.e.relief)?)
+        let (gap, spoke) = (epc_length(o.e.top.isolation)?, epc_length(o.e.top.relief)?)
         let fill = room.with(kicad_plot.Joining.Subtract, o.cleared(l, k, net)?).fractured()
         o.b.zones.push(Zone { layers: layers_of([k]), net, rings: epc_rings_of(room), clear: gap, gap, spoke, thin: 10000, islands: 1, filled: true, fills: [(k, fill)], name: o.e.all[l].name.clone() })
-        if !all.is_empty() { names.push(", ") }
+        if !names.is_empty() { names.push(", ") }
         names.push(o.e.all[l].name)
         all.push((k, net))
     }
     if all.is_empty() { return }
-    o.b.tell(1, "Easy-PC power planes ($names) were imported with the copper the program plots. KiCad cannot refill them the same way: a refill makes via thermals solid and clears foreign through-hole lands only around their holes.")
+    o.b.tell(1, "Easy-PC power planes (${epc_said(names)}) were imported with the copper the program plots. KiCad cannot refill them the same way: a refill makes via thermals solid and clears foreign through-hole lands only around their holes.")
     let on = NO_LAYERS
     for z in all { on.put(z.0) }
     let inside = o.b.enabled.both(ALL_COPPER)
@@ -1007,7 +1031,7 @@ fn EpcBoard.planes(mut o: EpcBoard) fails { Broken } {
         if only && p.mount == Mount.Plated { p.trimmed = true }
         for z in all {
             if p.net != z.1 { continue }
-            p.lands[0].spoke = .Some(if o.e.slanted { 45.0 } else { 0.0 })
+            p.lands[0].spoke = .Some(if o.e.top.slanted { 45.0 } else { 0.0 })
             if p.drill.x > 0 && p.layers.has(z.0) { p.flashed.push(z.0) }
         }
         o.b.foots[i].pads[j] = p
@@ -1020,7 +1044,7 @@ fn EpcBoard.planes(mut o: EpcBoard) fails { Broken } {
 
 fn EpcBoard.set_groups(mut o: EpcBoard) {
     let held: Set<(u64, u64)> = Set.new()
-    for g in o.e.items(o.e.groups) {
+    for g in o.e.items(o.e.top.groups) {
         if !o.e.is(g, "CGroup") && !o.e.is(g, "CDimension") { continue }
         let all: Vec<(u64, u64)> = []
         for m in o.e.all[g].list { for t in o.made.lookup(m) ?? [] { if !held.contains(t) { held.insert(t); all.push(t) } } }
@@ -1059,17 +1083,10 @@ fn EpcBoard.set_sheet(mut o: EpcBoard) {
     if text.contains("\"User\"") { o.b.page = .Some((std.f64.ceil(w), std.f64.ceil(h))) } else { o.b.paper = text[7..text.len() - 1].clone() }
 }
 
-/// Whether Easy-PC's file type is that of a board.
-pub fn is_easypc_pcb(data: [u8]) -> bool {
-    if !is_compound(data) { return false }
-    let c = open_compound(data.to_vec()) catch { _ => return false }
-    epc_file_type(c) == "PCB Design"
-}
-
-fn epc_built(move e: Epc, map: [(str, str)], asked: bool) -> Board fails { Broken } {
+fn epc_built(move e: Epc, map: [(str, str)], asked: bool, mut told: Vec<Note>) -> Board fails { Broken } {
     let frame = EpcFrame { x: 0, y: 0, off: 25400000 }
     let any = false
-    for b in e.of(e.boards, "CBoard") {
+    for b in e.of(e.top.boards, "CBoard") {
         let shape = e.all[b].shape
         if !e.is_shape(shape) { continue }
         for k in e.all[shape].list { if k != 0 && e.is_point(k) {
@@ -1082,15 +1099,22 @@ fn epc_built(move e: Epc, map: [(str, str)], asked: bool) -> Board fails { Broke
     o.b.thick = 1600000
     for m in map { o.b.given.insert(m.0.clone(), m.1.clone()) }
     o.set_layers(asked)
+    o.build() catch { e => { for n in o.b.notes { told.push(n.clone()) }; fail e } }
+    o.b.tell_unmet(map)
+    o.b.clone()
+}
+
+fn EpcBoard.build(mut o: EpcBoard) fails { Broken } {
+    // A net without a name is another one than none, until the board is written.
     let named: Map<str, u64> = Map.new()
-    named.insert("", 0)
-    for n in o.e.of(o.e.nets, "CNet") {
+    for n in o.e.of(o.e.top.nets, "CNet") {
         let name = epc_marked(o.e.all[n].name)
         let k = named.lookup(name) ?? { let k = o.b.nets.len(); o.b.nets.push(name.clone()); named.insert(name.clone(), k); k }
         o.nets.insert(n, k)
     }
+    o.nameless = named.lookup("") ?? 0
     o.rules()
-    for b in o.e.of(o.e.boards, "CBoard") { for d in o.e.drawings(b, o.frame, EDGE)? { o.b.drawn.push(d.clone()) } }
+    for b in o.e.of(o.e.top.boards, "CBoard") { for d in o.e.drawings(b, o.frame, EDGE)? { o.b.drawn.push(d.clone()) } }
     o.parts()?
     o.loose()?
     o.wires()?
@@ -1098,20 +1122,26 @@ fn epc_built(move e: Epc, map: [(str, str)], asked: bool) -> Board fails { Broke
     o.planes()?
     o.set_groups()
     o.set_sheet()
-    o.b.tell_unmet(map)
-    o.b.clone()
+    if o.nameless != 0 { o.b.unnamed(o.nameless) }
 }
 
-/// A board of Easy-PC or DesignSpark. `asked` when KiCad is told or asked where layers go.
-pub fn read_easypc_pcb(move data: Vec<u8>, map: [(str, str)], asked: bool) -> Board needs { std.sys.Clock } fails { Broken } {
-    let c = open_compound(data)?
-    let about = c.stream("\u{5}SummaryInformation") ?? []
-    let read = read_epc(c.stream("Contents") ?? fail broken(""), true)?
-    let b = epc_built(move read, map, asked)?
-    let words = epc_about(about)?
-    let day = epc_saved_day(about)
-    if !words[0].is_empty() { b.title.push(("title", words[0].clone())) }
+/// Net `k` is none after all.
+fn Board.unnamed(mut b: Board, k: u64) {
+    for i in 0..b.foots.len() { for j in 0..b.foots[i].pads.len() { if b.foots[i].pads[j].net == k { b.foots[i].pads[j].net = 0 } } }
+    for i in 0..b.tracks.len() { if b.tracks[i].net == k { b.tracks[i].net = 0 } }
+    for i in 0..b.vias.len() { if b.vias[i].net == k { b.vias[i].net = 0 } }
+    for i in 0..b.zones.len() { if b.zones[i].net == k { b.zones[i].net = 0 } }
+    for i in 0..b.drawn.len() { if b.drawn[i].net == k { b.drawn[i].net = 0 } }
+}
+
+/// A board of Easy-PC or DesignSpark, from the file called `path`. `told` has what was said before a failure. `asked` when KiCad is told or asked where layers go.
+pub fn read_easypc_pcb(move data: Vec<u8>, path: str, map: [(str, str)], asked: bool, mut told: Vec<Note>) -> Board needs { std.sys.Clock } fails { Broken } {
+    let (read, _, about) = epc_design(move data, path)?
+    let b = epc_built(move read, map, asked, mut told)?
+    let known = epc_about(about) catch { e => { for n in b.notes { told.push(n.clone()) }; fail e } }
+    let day = epc_saved_day(known.saved)
+    if !known.words[0].is_empty() { b.title.push(("title", known.words[0].clone())) }
     if !day.is_empty() { b.title.push(("date", day)) }
-    for k in 1..5u64 { if !words[k].is_empty() { b.title.push(("comment $k", words[k].clone())) } }
+    for k in 1..5u64 { if !known.words[k].is_empty() { b.title.push(("comment $k", known.words[k].clone())) } }
     b
 }

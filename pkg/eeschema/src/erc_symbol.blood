@@ -160,9 +160,8 @@ fn arc_middle(a: Point, b: Point, c: Point) -> Point {
 }
 
 priv fn close(a: Point, b: Point) -> bool {
-    let x = a.x - b.x
-    let y = a.y - b.y
-    x * x + y * y < 4
+    // Two units apart along one axis is too far, however far that is.
+    std.i64.abs(a.x - b.x) < 2 && std.i64.abs(a.y - b.y) < 2
 }
 
 priv fn distance(x: f64, y: f64, p: Point) -> f64 { std.f64.hypot(x - p.x.to_f64(), y - p.y.to_f64()) }

@@ -8,7 +8,7 @@ const EPC_GRID: i64 = 25400
 const EPC_MARGIN: i64 = 100000
 /// How far a wire keeps off the point of another net.
 const EPC_ASIDE: i64 = 10
-const EPC_FAR: i64 = 536870912
+const EPC_FAR: i64 = 1073741823
 
 /// Where and how a text stands in the file.
 @derive(Copy)
@@ -157,15 +157,14 @@ fn epc_many(pad: str) -> bool {
 
 fn epc_map(ox: i64, oy: i64, x: i64, y: i64) -> kicad_plot.P fails { Broken } {
     let p = pt(x - ox, oy - y)
-    // Farther out KiCad's own arithmetic begins to matter.
-    if p.x > EPC_FAR || p.x < -EPC_FAR || p.y > EPC_FAR || p.y < -EPC_FAR { fail broken("") }
+    if p.x > EPC_FAR || p.x < -EPC_FAR || p.y > EPC_FAR || p.y < -EPC_FAR { fail broken("Easy-PC point ($x, $y) is outside KiCad's coordinate range") }
     p
 }
 
 fn EpcSheet.put(s: EpcSheet, x: i64, y: i64) -> kicad_plot.P fails { Broken } { epc_map(s.ox, s.oy, x, y)? }
 
 fn EpcSheet.add(mut s: EpcSheet, text: str) fails { Broken } {
-    let t = kicad_sexpr.tree(text) catch { _ => fail broken("") }
+    let t = kicad_sexpr.tree(text) catch { _ => fail unread("text in it cannot be written to a KiCad file") }
     s.items.push(move t)
 }
 
@@ -182,11 +181,14 @@ fn epc_turn(x: f64, y: f64, angle: i64, cx: f64, cy: f64) -> (i64, i64) {
 }
 
 /// Where a point of a symbol lies in the design.
-fn Epc.placed(e: Epc, inst: u64, sym: u64, x: i64, y: i64) -> (i64, i64) {
-    let dx = x - e.all[sym].x
+fn Epc.placed(e: Epc, inst: u64, sym: u64, x: i64, y: i64) -> (i64, i64) fails { Broken } {
+    let (dx, dy) = ((x - e.all[sym].x).to_f64(), (y - e.all[sym].y).to_f64())
     if e.all[inst].mirrored { dx = -dx }
-    let (rx, ry) = epc_turn(dx.to_f64(), (y - e.all[sym].y).to_f64(), e.all[inst].angle, 0.0, 0.0)
-    (e.all[inst].x + rx, e.all[inst].y + ry)
+    if std.f64.hypot(dx, dy) > 2147483647.0 { fail broken("Easy-PC symbol ${epc_said(e.all[sym].name)} has a point too far from its origin") }
+    let (rx, ry) = epc_turn(dx, dy, e.all[inst].angle, 0.0, 0.0)
+    let at = (e.all[inst].x + rx, e.all[inst].y + ry)
+    for v in [at.0, at.1] { if v < -2147483648 || v > 2147483647 { fail broken("Easy-PC symbol ${epc_said(e.all[sym].name)} has a point outside the design") } }
+    at
 }
 
 fn Epc.place(e: Epc, k: u64) -> EpcPlace {
@@ -654,18 +656,15 @@ fn EpcJob.net_name(j: EpcJob, name: str) -> str { if epc_named(name) { j.written
 fn EpcJob.symbols(mut j: EpcJob, mut s: EpcSheet) fails { Broken } {
     let n = s.doc
     let own: Map<str, u64> = Map.new()
-    for k in j.docs[n].of(j.docs[n].symbols, "CSymbol") { if !own.contains(j.docs[n].all[k].name) { own.insert(j.docs[n].all[k].name.clone(), k) } }
+    for k in j.docs[n].of(j.docs[n].top.symbols, "CSymbol") { if !own.contains(j.docs[n].all[k].name) { own.insert(j.docs[n].all[k].name.clone(), k) } }
     let names: Map<str, u64> = Map.new()
-    let keep = j.docs[n].upright
-    for comp in j.docs[n].of(j.docs[n].parts, "CComponentInstance") {
+    let keep = j.docs[n].top.upright
+    for comp in j.docs[n].of(j.docs[n].top.parts, "CComponentInstance") {
         let part = j.docs[n].all[comp].shape
-        if !j.docs[n].is(part, "CComponent") || j.docs[n].all[part].shape == 0 { fail broken("Component instance ${j.docs[n].all[comp].name} has no schematic component") }
+        if !j.docs[n].is(part, "CComponent") || j.docs[n].all[part].shape == 0 { fail broken("Component instance ${epc_said(j.docs[n].all[comp].name)} has no schematic component") }
         let (board, scm) = (j.docs[n].all[part].pads, j.docs[n].all[part].shape)
         let insts = j.docs[n].of(j.docs[n].all[comp].pads, "CSymbolInstance")
         let gates = j.docs[n].of(j.docs[n].all[scm].pads, "CGate")
-        // KiCad wants an array of gates without gaps.
-        let raw = j.docs[n].all[scm].pads
-        if raw != 0 && j.docs[n].all[raw].kin == EPC_ARRAY { if j.docs[n].all[raw].list.len() != gates.len() { fail broken("") } } else if !gates.is_empty() { fail broken("") }
         let from: Vec<(u64, u64)> = []
         for _ in gates { from.push((n, 0)) }
         for i in insts {
@@ -691,6 +690,12 @@ fn EpcJob.symbols(mut j: EpcJob, mut s: EpcSheet) fails { Broken } {
         let tail: u64 = 2
         while names.lookup(name) is .Some(other) && other != part { name = "${base}_$tail"; tail += 1 }
         names.insert(name.clone(), part)
+        // KiCad wants an array of gates without gaps.
+        let raw = j.docs[n].all[scm].pads
+        let titled = epc_said(part_name)
+        if raw != 0 && j.docs[n].all[raw].kin == EPC_ARRAY {
+            for g in 0..j.docs[n].all[raw].list.len() { if !j.docs[n].is(j.docs[n].all[raw].list[g], "CGate") { fail broken("Easy-PC component '$titled' gate ${g + 1} is empty") } }
+        } else if !gates.is_empty() { fail broken("Easy-PC component '$titled' has 0 gates but ${gates.len()} gate symbols") }
 
         let l = EpcPart {}
         let words = [("Reference", j.docs[n].all[scm].value.clone(), true), ("Value", epc_marked(part_name), true),
@@ -723,15 +728,16 @@ fn EpcJob.symbols(mut j: EpcJob, mut s: EpcSheet) fails { Broken } {
             l.fields[1].text = epc_marked(net_name)
             for k in 0..l.pins.len() { l.pins[k].kind = "power_in"; l.pins[k].name = epc_marked(net_name) }
         }
-        let item = epc_library_name(name)
+        let item = epc_said(epc_library_name(name))
         let id = "easypc:$item"
-        let text = l.text(item, power, std.num.max(gates.len(), 1))
+        let text = l.text(epc_said(item), power, std.num.max(gates.len(), 1))
         // Looks that are alike to the letter are kept once.
         let key = j.known.lookup("$id\n$text") ?? ""
         if key.is_empty() {
-            key = "$id#${j.known.len()}"
+            // It is written into the sheet, where a word ends at its first zero.
+            key = "${epc_said(id)}#${j.known.len()}"
             j.known.insert("$id\n$text", key.clone())
-            j.out.looks.insert(key.clone(), kicad_sexpr.tree(text) catch { _ => fail broken("") })
+            j.out.looks.insert(key.clone(), kicad_sexpr.tree(text) catch { _ => fail unread("text in it cannot be written to a KiCad file") })
         }
 
         let value = if power { net_name.clone() } else { "" }
@@ -740,7 +746,7 @@ fn EpcJob.symbols(mut j: EpcJob, mut s: EpcSheet) fails { Broken } {
         for i in insts {
             if !j.docs[n].on_sheet(i) { continue }
             let gate = j.docs[n].all[i].n
-            if !j.docs[n].all[i].shown { j.out.warnings.push("Unplaced gate ${gate + 1} of ${j.docs[n].all[comp].name} has connected pins and is placed at its stored position") }
+            if !j.docs[n].all[i].shown { j.out.warnings.push("Unplaced gate ${gate + 1} of ${epc_said(j.docs[n].all[comp].name)} has connected pins and is placed at its stored position") }
             if power { j.powers += 1 }
             let reference = if power { "#PWR${epc_padded(j.powers)}" } else { j.docs[n].all[comp].name.clone() }
             let fields: Vec<EpcField> = []
@@ -788,7 +794,7 @@ fn Epc.symbol_on(e: Epc, comp: u64, part: u64, i: u64, move head: str, power: bo
         let step = if p.style != 0 { e.all[p.style].size * e.all[p.style].pitch / 100 } else { 0i64 }
         let lines = e.lines(vp, comp, part, i)
         let whole = epc_joined(lines)
-        let seen = if e.uprighted(p, e.upright) { (p.angle + 180000) % 360000 } else { p.angle }
+        let seen = if e.uprighted(p, e.top.upright) { (p.angle + 180000) % 360000 } else { p.angle }
         let angle = seen.to_f64() * PI / 180000.0
         let other = lines.any({ l => l.kind != 1 })
         for index in 0..lines.len() {
@@ -804,14 +810,15 @@ fn Epc.symbol_on(e: Epc, comp: u64, part: u64, i: u64, move head: str, power: bo
                     let room: u64 = 8
                     while room < f { room *= 2 }
                     if f == room { for k in 0..f { done[k] = false } }
-                    fields.push(EpcField { name: line.name.clone() })
+                    // KiCad finds no field by an empty name, and gives each its own.
+                    fields.push(EpcField { name: if line.name.is_empty() { "Field42" } else { line.name.clone() } })
                     done.push(false)
                 }
             }
             if f == NO_ENTRY || done[f] { continue }
             if line.kind == 0 && !power { fields[f].text = epc_marked(line.text) }
             fields[f].text = fields[f].text.replace("\r", "")
-            let l = e.look(fields[f].text, p, s.ox, s.oy, e.upright, whole)?
+            let l = e.look(fields[f].text, p, s.ox, s.oy, e.top.upright, whole)?
             // Every line stands below the one before it.
             l.x += nearest(kicad_geom.exact.sin(angle) * step.to_f64() * index.to_f64())
             l.y += nearest(kicad_geom.exact.cos(angle) * step.to_f64() * index.to_f64())
@@ -859,7 +866,7 @@ fn EpcJob.pin_items(j: EpcJob, part: u64, i: u64, keep: bool, mut s: EpcSheet) f
         let net = j.docs[n].net_of(node)
         let name = if t >= 0 && t.to_u64() < titles.len() { titles[t.to_u64()].clone() } else { "" }
         if pin.unwired && !j.docs[n].is(node, "CNode") && sym != 0 {
-            let (x, y) = j.docs[n].placed(i, sym, j.docs[n].all[pad].x, j.docs[n].all[pad].y)
+            let (x, y) = j.docs[n].placed(i, sym, j.docs[n].all[pad].x, j.docs[n].all[pad].y)?
             s.add("(no_connect (at ${mm_pair(s.put(x, y)?)}))")?
         }
         let words: Vec<(str, EpcPlace)> = []
@@ -877,7 +884,7 @@ fn EpcJob.pin_items(j: EpcJob, part: u64, i: u64, keep: bool, mut s: EpcSheet) f
             let d = j.docs[n].all[k].shape
             if d == 0 || !j.docs[n].is_text(d) { continue }
             let at = j.docs[n].place(d)
-            let (x, y) = j.docs[n].placed(i, sym, at.x, at.y)
+            let (x, y) = j.docs[n].placed(i, sym, at.x, at.y)?
             let flip = j.docs[n].all[i].mirrored
             words.push((text.clone(), EpcPlace { style: at.style, x, y, across: at.across, mirrored: at.mirrored != flip, angle: epc_normal((if flip { -at.angle } else { at.angle }) + j.docs[n].all[i].angle) }))
         }
@@ -942,15 +949,15 @@ fn Epc.tracks(e: Epc, net: u64) -> Vec<Vec<u64>> {
 /// Points of nets that lie on others' wires are apart in the file, and KiCad would join them: such a wire goes round them.
 fn Epc.wires(e: Epc, mut s: EpcSheet, mut told: Vec<str>) fails { Broken } {
     let points: Vec<(kicad_plot.P, u64)> = []
-    let nets = e.of(e.nets, "CNet")
+    let nets = e.of(e.top.nets, "CNet")
     for net in nets { for k in e.of(e.all[net].node, "CNode") { points.push((s.put(e.all[k].x, e.all[k].y)?, net)) } }
-    for comp in e.of(e.parts, "CComponentInstance") {
+    for comp in e.of(e.top.parts, "CComponentInstance") {
         for i in e.of(e.all[comp].pads, "CSymbolInstance") {
             let sym = e.all[i].shape
             if !e.is(sym, "CSymbol") || !e.on_sheet(i) { continue }
             for p in e.of(e.all[i].pads, "CPadInstance") {
                 let pad = e.all[p].pads
-                if e.is(pad, "CFreePad") && e.all[p].node == 0 { let (x, y) = e.placed(i, sym, e.all[pad].x, e.all[pad].y); points.push((s.put(x, y)?, 0)) }
+                if e.is(pad, "CFreePad") && e.all[p].node == 0 { let (x, y) = e.placed(i, sym, e.all[pad].x, e.all[pad].y)?; points.push((s.put(x, y)?, 0)) }
             }
         }
     }
@@ -1006,7 +1013,7 @@ fn Epc.wires(e: Epc, mut s: EpcSheet, mut told: Vec<str>) fails { Broken } {
                     if !last || !bare.contains((p.x, p.y)) { continue }
                     let n = at.lookup((p.x, p.y)) ?? continue
                     if sets[n].len() == 1 && sets[n][0] == net { continue }
-                    told.push("A wire of net $name ends on a connection of another net at (${epc_mm4(p.x)}, ${epc_mm4(p.y)}) mm; it stops 1000 nm short")
+                    told.push("A wire of net ${epc_said(name)} ends on a connection of another net at (${epc_mm4(p.x)}, ${epc_mm4(p.y)}) mm; it stops 1000 nm short")
                     if tip { end = minus(end, along) } else { start = plus(start, along) }
                 }
                 let path: Vec<kicad_plot.P> = [start]
@@ -1018,7 +1025,7 @@ fn Epc.wires(e: Epc, mut s: EpcSheet, mut told: Vec<str>) fails { Broken } {
                     }
                 } else { for q in slanted { if q.net < index && epc_overlap(start, end, q.a, q.b) { over = true; break } } }
                 if over {
-                    told.push("A wire of net $name is drawn over a wire of another net; it is offset by 1000 nm")
+                    told.push("A wire of net ${epc_said(name)} is drawn over a wire of another net; it is offset by 1000 nm")
                     path.push(plus(start, across))
                     path.push(plus(end, across))
                 } else {
@@ -1041,7 +1048,7 @@ fn Epc.wires(e: Epc, mut s: EpcSheet, mut told: Vec<str>) fails { Broken } {
                         path.push(plus(minus(p, along), across))
                         path.push(plus(plus(p, along), across))
                         path.push(plus(p, along))
-                        told.push("A wire of net $name passes over a connection of another net at (${epc_mm4(p.x)}, ${epc_mm4(p.y)}) mm; it detours by 1000 nm to stay unconnected")
+                        told.push("A wire of net ${epc_said(name)} passes over a connection of another net at (${epc_mm4(p.x)}, ${epc_mm4(p.y)}) mm; it detours by 1000 nm to stay unconnected")
                     }
                 }
                 path.push(end)
@@ -1066,7 +1073,7 @@ fn EpcJob.shared(j: EpcJob, name: str) -> bool { epc_named(name) && (j.sheets.lo
 /// A label at `at`. `turn` is 0, 90, 180 or 270; below nothing for one that stands as KiCad makes it.
 fn EpcJob.label(j: EpcJob, name: str, at: kicad_plot.P, turn: i64, style: u64, mut s: EpcSheet) fails { Broken } {
     let e = s.doc
-    let big = if style != 0 { style } else if j.docs[e].is(j.docs[e].text_style, "CTextStyle") { j.docs[e].text_style } else { 0 }
+    let big = if style != 0 { style } else if j.docs[e].is(j.docs[e].top.text_style, "CTextStyle") { j.docs[e].top.text_style } else { 0 }
     let (w, h) = if big != 0 { j.docs[e].sized(big) } else { (12700i64, 12700i64) }
     let wide = j.shared(name) || s.power_nets.contains(epc_upper(name))
     // One that was never turned has its text in the middle in the file.
@@ -1105,7 +1112,7 @@ fn epc_root(up: Vec<u64>, k: u64) -> u64 { let r = k; while up[r] != r { r = up[
 /// A net is one however it is drawn; in KiCad every piece that is drawn apart must say its name.
 fn EpcJob.labels(j: EpcJob, mut s: EpcSheet) fails { Broken } {
     let n = s.doc
-    for net in j.docs[n].of(j.docs[n].nets, "CNet") {
+    for net in j.docs[n].of(j.docs[n].top.nets, "CNet") {
         let name = j.net_name(j.docs[n].all[net].name)
         let nodes = j.docs[n].of(j.docs[n].all[net].node, "CNode")
         let place: Map<u64, u64> = Map.new()
@@ -1161,7 +1168,7 @@ fn EpcJob.labels(j: EpcJob, mut s: EpcSheet) fails { Broken } {
 /// A pin common to several gates is one in the file, on the net of the gate that has it wired; KiCad has one for each gate.
 fn EpcJob.common_pins(j: EpcJob, mut s: EpcSheet) fails { Broken } {
     let n = s.doc
-    for comp in j.docs[n].of(j.docs[n].parts, "CComponentInstance") {
+    for comp in j.docs[n].of(j.docs[n].top.parts, "CComponentInstance") {
         let part = j.docs[n].all[comp].shape
         if !j.docs[n].is(part, "CComponent") || j.docs[n].all[part].pads == 0 { continue }
         let board = j.docs[n].all[part].pads
@@ -1179,7 +1186,7 @@ fn EpcJob.common_pins(j: EpcJob, mut s: EpcSheet) fails { Broken } {
                 let pin = j.docs[n].terminal(board, j.docs[n].all[i].n, j.docs[n].all[pad].n - 1)
                 if !pin.mapped { continue }
                 if net != 0 { if !nets.contains(pin.number) { nets.insert(pin.number.clone(), net) }; continue }
-                let (x, y) = j.docs[n].placed(i, sym, j.docs[n].all[pad].x, j.docs[n].all[pad].y)
+                let (x, y) = j.docs[n].placed(i, sym, j.docs[n].all[pad].x, j.docs[n].all[pad].y)?
                 open.push((pin.number.clone(), s.put(x, y)?))
             }
         }
@@ -1192,7 +1199,7 @@ fn EpcJob.common_pins(j: EpcJob, mut s: EpcSheet) fails { Broken } {
 
 fn EpcJob.buses(mut j: EpcJob, mut s: EpcSheet) fails { Broken } {
     let n = s.doc
-    for bus in j.docs[n].of(j.docs[n].buses, "CBus") {
+    for bus in j.docs[n].of(j.docs[n].top.buses, "CBus") {
         let v = j.docs[n].corners(j.docs[n].all[bus].shape)
         let style = j.docs[n].all[bus].style
         let width = if j.docs[n].is(style, "CLineStyle") { j.docs[n].all[style].size } else { 0 }
@@ -1213,7 +1220,7 @@ fn EpcJob.buses(mut j: EpcJob, mut s: EpcSheet) fails { Broken } {
         let k: u64 = 2
         while j.aliases.contains(name) { name = "${base}_$k"; k += 1 }
         j.aliases.insert(name.clone())
-        let big = if j.docs[n].is(j.docs[n].text_style, "CTextStyle") { j.docs[n].text_style } else { 0 }
+        let big = if j.docs[n].is(j.docs[n].top.text_style, "CTextStyle") { j.docs[n].top.text_style } else { 0 }
         let (w, h) = if big != 0 { j.docs[n].sized(big) } else { (12700i64, 12700i64) }
         s.add("(label ${quoted("{$name}")} (at ${mm_pair(at[0])} 0) (effects (font (size ${sch_mm(h)} ${sch_mm(w)}))))")?
     }
@@ -1225,7 +1232,7 @@ fn epc_bus_name(name: str, far: Option<bool>) -> str fails { Broken } {
     for c in name.chars() {
         let u = c.to_u64()
         // What counts as a letter beyond ASCII is for the computer's language to say.
-        if u >= 0x80 && far is .None { fail broken("") }
+        if u >= 0x80 && far is .None { fail unread("it has a letter that is not known") }
         put_letter(mut out, if epc_letter(u, far ?? false) { u } else { 0x5f })
     }
     out.into_str_lossy()
@@ -1248,9 +1255,9 @@ fn epc_page(w: f64, h: f64) -> str {
 fn epc_floor(v: i64) -> i64 { let q = v / EPC_GRID; (if v % EPC_GRID < 0 { q - 1 } else { q }) * EPC_GRID }
 
 /// The file rarely knows a page, so KiCad fits one to what is drawn.
-fn Epc.extent(e: Epc) -> SchBox {
+fn Epc.extent(e: Epc) -> SchBox fails { Broken } {
     let b = SchBox {}
-    for net in e.of(e.nets, "CNet") {
+    for net in e.of(e.top.nets, "CNet") {
         for k in e.of(e.all[net].node, "CNode") {
             b.add(e.all[k].x, e.all[k].y)
             let label = e.all[k].label
@@ -1258,22 +1265,22 @@ fn Epc.extent(e: Epc) -> SchBox {
         }
         for c in e.of(e.all[net].shape, "CConnection") { for v in e.corners(e.all[c].shape) { b.add(e.all[v].x, e.all[v].y) } }
     }
-    for comp in e.of(e.parts, "CComponentInstance") {
+    for comp in e.of(e.top.parts, "CComponentInstance") {
         for i in e.of(e.all[comp].pads, "CSymbolInstance") {
             if !e.on_sheet(i) { continue }
             b.add(e.all[i].x, e.all[i].y)
             let sym = e.all[i].shape
             if e.is(sym, "CSymbol") {
-                for c in e.of(e.all[sym].shape, "CFreeCopper") { for v in e.corners(e.all[c].shape) { let (x, y) = e.placed(i, sym, e.all[v].x, e.all[v].y); b.add(x, y) } }
-                for t in e.of(e.all[sym].texts, "CFreeText") { let (x, y) = e.placed(i, sym, e.all[t].x, e.all[t].y); b.add(x, y) }
+                for c in e.of(e.all[sym].shape, "CFreeCopper") { for v in e.corners(e.all[c].shape) { let (x, y) = e.placed(i, sym, e.all[v].x, e.all[v].y)?; b.add(x, y) } }
+                for t in e.of(e.all[sym].texts, "CFreeText") { let (x, y) = e.placed(i, sym, e.all[t].x, e.all[t].y)?; b.add(x, y) }
             }
             if !e.is(e.all[comp].shape, "CComponent") { continue }
             for vp in e.of(e.all[i].places, "CValuePosition") { if e.all[vp].shown { b.merge(e.room(vp, epc_joined(e.lines(vp, comp, e.all[comp].shape, i)))) } }
         }
     }
-    for t in e.of(e.texts, "CFreeText") { b.add(e.all[t].x, e.all[t].y); b.merge(e.room(t, e.all[t].value)) }
-    for c in e.of(e.coppers, "CFreeCopper") { for v in e.corners(e.all[c].shape) { b.add(e.all[v].x, e.all[v].y) } }
-    for bus in e.of(e.buses, "CBus") {
+    for t in e.of(e.top.texts, "CFreeText") { b.add(e.all[t].x, e.all[t].y); b.merge(e.room(t, e.all[t].value)) }
+    for c in e.of(e.top.coppers, "CFreeCopper") { for v in e.corners(e.all[c].shape) { b.add(e.all[v].x, e.all[v].y) } }
+    for bus in e.of(e.top.buses, "CBus") {
         for v in e.corners(e.all[bus].shape) { b.add(e.all[v].x, e.all[v].y) }
         for t in e.of(e.all[bus].node, "CBusTerminal") { b.add(e.all[t].x, e.all[t].y); b.add(e.all[t].x2, e.all[t].y2) }
     }
@@ -1286,63 +1293,15 @@ fn Epc.room(e: Epc, k: u64, text: str) -> SchBox {
     e.text_box(text, p, p.angle, p.mirrored)
 }
 
-/// The title and four remarks that Windows keeps with a document.
-fn epc_about(d: [u8]) -> Vec<str> fails { Broken } {
-    let words: Vec<str> = ["", "", "", "", ""]
-    if d.is_empty() { return words }
-    if d.len() < 28 || little(d, 0, 2) != 0xfffe { fail broken("") }
-    let want: [u8; 16] = [0xe0, 0x85, 0x9f, 0xf2, 0xf9, 0x4f, 0x68, 0x10, 0xab, 0x91, 0x08, 0, 0x2b, 0x27, 0xb3, 0xd9]
-    let section: u64 = 0
-    for i in 0..little(d, 24, 4) {
-        let at = 28 + i * 20
-        if at + 20 > d.len() { fail broken("") }
-        let same = true
-        for k in 0..16u64 { if d[at + k] != want[k] { same = false } }
-        if same { section = little(d, at + 16, 4); break }
-    }
-    if section == 0 { return words }
-    if section + 8 > d.len() { fail broken("") }
-    for i in 0..little(d, section + 4, 4) {
-        let at = section + 8 + i * 8
-        if at + 8 > d.len() { fail broken("") }
-        let id = little(d, at, 4)
-        let to = section + little(d, at + 4, 4)
-        if to + 4 > d.len() { fail broken("") }
-        if little(d, to, 2) != 30 { continue }
-        if to + 8 > d.len() || to + 8 + little(d, to + 4, 4) > d.len() { fail broken("") }
-        let end = to + 8
-        while end < to + 8 + little(d, to + 4, 4) && d[end] != 0 { end += 1 }
-        if id >= 2 && id <= 6 { words[id - 2] = epc_ansi(d[to + 8..end])? }
-    }
-    words
-}
-
-fn epc_title(d: [u8], day: str) -> str fails { Broken } {
-    let words = epc_about(d)?
+fn epc_title(d: [u8]) -> str needs { std.sys.Clock } fails { Broken } {
+    let known = epc_about(d)?
+    let words = known.words
+    let day = epc_saved_day(known.saved)
     let out = ""
     if !words[0].is_empty() { out.push("(title ${quoted(words[0])})") }
     if !day.is_empty() { out.push("(date ${quoted(day)})") }
     for k in 1..5u64 { if !words[k].is_empty() { out.push("(comment $k ${quoted(words[k])})") } }
     if out.is_empty() { "" } else { "(title_block $out)" }
-}
-
-/// When the document was saved, in seconds since 1970.
-fn epc_saved(d: [u8]) -> Option<i64> {
-    if d.len() < 48 { return .None }
-    let section = little(d, 44, 4)
-    for i in 0..std.num.min(little(d, section + 4, 4), 256) {
-        let at = section + 8 + i * 8
-        let to = section + little(d, at + 4, 4)
-        if little(d, at, 4) == 13 && little(d, to, 2) == 64 && little(d, to + 4, 8) != 0 { return .Some((little(d, to + 4, 8) / 10000000).to_i64() - 11644473600) }
-    }
-    .None
-}
-
-/// The day a document was saved, where the computer is.
-fn epc_saved_day(d: [u8]) -> str needs { std.sys.Clock } {
-    let t = epc_saved(d) ?? return ""
-    let u = t + (std.sys.Clock.zone_offset(std.time.Timestamp { ns: t * 1000000000 }) catch { _ => 0 })
-    epc_day((u - ((u % 86400) + 86400) % 86400) / 86400)
 }
 
 /// The day `days` after the first of 1970.
@@ -1361,22 +1320,36 @@ fn epc_day(days: i64) -> str {
 
 // ---- the files
 
-struct EpcFile { name: str, data: Vec<u8> }
+/// A file by its whole path, without bytes when it cannot be read.
+struct EpcFile { name: str, path: str, data: Option<Vec<u8>> }
 
 /// The file that a project means, whose name may be written with other capitals.
-fn epc_file(folder: str, item: str) -> EpcFile needs { std.sys.Fs } fails { Broken } {
+fn epc_file(folder: str, item: str) -> EpcFile needs { std.sys.Fs } {
     let way = item.replace("\\", "/")
-    let path = if way.starts_with("/") || folder.is_empty() { way.clone() } else { "$folder/$way" }
-    if (try std.sys.Fs.read(path)).ok() is .Some(data) { return EpcFile { name: leaf_of(path), data } }
+    let path = epc_way(if way.starts_with("/") || folder.is_empty() { way.clone() } else { "$folder/$way" })
+    if (try std.sys.Fs.read(path)).ok() is .Some(data) { return EpcFile { name: leaf_of(path), path, data: .Some(data) } }
     let cut = path.len()
     while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
     let home = if cut == 0 { "." } else { path[0..cut].clone() }
-    for f in std.sys.Fs.list(home) catch { _ => fail broken("") } {
+    for f in std.sys.Fs.list(home) catch { _ => [] } {
         if !epc_same(f.name, path[cut..path.len()]) { continue }
         let data = std.sys.Fs.read("$home/${f.name}") catch { _ => continue }
-        return EpcFile { name: f.name.clone(), data }
+        return EpcFile { name: f.name.clone(), path: "${path[0..cut]}${f.name}", data: .Some(data) }
     }
-    fail broken("")
+    EpcFile { name: leaf_of(path), path, data: .None }
+}
+
+/// A path without `.` and `..` in it.
+fn epc_way(path: str) -> str {
+    let out: Vec<str> = []
+    for w in path.split("/") {
+        if w.is_empty() || w == "." { continue }
+        if w == ".." && !out.is_empty() && out[out.len() - 1] != ".." { let _ = (try out.pop()).ok(); continue }
+        out.push(w.clone())
+    }
+    let way = ""
+    for w in out { if !way.is_empty() || path.starts_with("/") { way.push("/") }; way.push(w) }
+    way
 }
 
 fn leaf_of(path: str) -> str { let k = path.len(); while k > 0 && path.byte(k - 1) != '/' { k -= 1 }; path[k..path.len()].clone() }
@@ -1415,24 +1388,24 @@ fn epc_symbol_order(items: [kicad_sexpr.Tree], looks: Map<str, kicad_sexpr.Tree>
     out
 }
 
-/// A schematic of Easy-PC or DesignSpark, or a project with all of its schematics.
-pub fn read_easypc_sch(move data: Vec<u8>, path: str) -> SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { Broken } {
+/// A schematic of Easy-PC or DesignSpark, or a project with all of its schematics. `told` has what was said before a failure.
+pub fn read_easypc_sch(move data: Vec<u8>, path: str, mut told: Vec<str>) -> SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { Broken } {
     let leaf = leaf_of(path)
     let files: Vec<EpcFile> = []
     if epc_same(leaf[leaf.len() - std.num.min(leaf.len(), 4)..leaf.len()], ".prj") {
         let folder = path[0..path.len() - leaf.len()].clone()
         if folder.ends_with("/") { folder = folder[0..folder.len() - 1].clone() }
-        for item in read_epc_project(move data)? { files.push(epc_file(folder, item)?) }
+        for item in read_epc_project(move data)? { files.push(epc_file(folder, item)) }
         if files.is_empty() { fail broken("Project '$path' contains no schematics") }
-    } else { files.push(EpcFile { name: leaf, data }) }
+    } else { files.push(EpcFile { name: leaf, path: path.clone(), data: .Some(data) }) }
     let j = EpcJob { docs: [], out: SchDesign.new(), written: Map.new(), sheets: Map.new(), shelf: Map.new(), aliases: Set.new(), known: Map.new(), far: epc_far_letters() }
-    let titles: Vec<str> = []
+    let abouts: Vec<Vec<u8>> = []
     for f in files {
-        let c = open_compound(f.data.clone()) catch { _ => fail broken("") }
-        if epc_file_type(c) != "Schematic Design" { fail broken("") }
-        let about = c.stream("\u{5}SummaryInformation") ?? []
-        titles.push(epc_title(about, epc_saved_day(about))?)
-        j.docs.push(read_epc(c.stream("Contents") ?? fail broken(""))?)
+        let place = f.path.clone()
+        let (read, board, about) = epc_design(f.data.clone() ?? fail broken("Cannot read file '${epc_said(place)}'."), place)?
+        if board { fail broken("'$place' is not a schematic design") }
+        abouts.push(about)
+        j.docs.push(read)
     }
     for n in 0..j.docs.len() {
         let here: Set<str> = Set.new()
@@ -1442,23 +1415,28 @@ pub fn read_easypc_sch(move data: Vec<u8>, path: str) -> SchDesign needs { std.s
             if !j.written.contains(up) { j.written.insert(up.clone(), j.docs[n].all[k].name.clone()) }
             if !here.contains(up) { here.insert(up.clone()); j.sheets.insert(up.clone(), (j.sheets.lookup(up) ?? 0) + 1) }
         }
-        for k in j.docs[n].of(j.docs[n].symbols, "CSymbol") { if !j.shelf.contains(j.docs[n].all[k].name) { j.shelf.insert(j.docs[n].all[k].name.clone(), (n, k)) } }
+        for k in j.docs[n].of(j.docs[n].top.symbols, "CSymbol") { if !j.shelf.contains(j.docs[n].all[k].name) { j.shelf.insert(j.docs[n].all[k].name.clone(), (n, k)) } }
     }
+    j.draw(files, abouts) catch { e => { for w in j.out.warnings { told.push(w.clone()) }; fail e } }
+    j.out.numbered_once = true
+    j.out
+}
+
+fn EpcJob.draw(mut j: EpcJob, files: [EpcFile], abouts: [Vec<u8>]) needs { std.sys.Clock } fails { Broken } {
     let ruler = SchMeasure.new()
     for n in 0..j.docs.len() {
-        let b = j.docs[n].extent()
+        let b = j.docs[n].extent()?
         let s = EpcSheet { doc: n, ox: epc_floor(b.x0 - EPC_MARGIN), oy: -epc_floor(-(b.y1 + EPC_MARGIN)) }
         s.add(epc_page((b.x1 - s.ox - EPC_MARGIN).to_f64() * 100.0 / 1000000.0 + 20.0, (s.oy - EPC_MARGIN - b.y0).to_f64() * 100.0 / 1000000.0 + 20.0))?
-        if !titles[n].is_empty() { s.add(titles[n])? }
+        let title = epc_title(abouts[n])?
+        if !title.is_empty() { s.add(title)? }
         j.symbols(mut s)?
         j.docs[n].wires(mut s, mut j.out.warnings)?
         j.labels(mut s)?
         j.common_pins(mut s)?
         j.buses(mut s)?
-        for t in j.docs[n].of(j.docs[n].texts, "CFreeText") { s.add(j.docs[n].words_at(j.docs[n].all[t].value, j.docs[n].place(t), s.ox, s.oy, j.docs[n].upright, false)?)? }
-        for c in j.docs[n].of(j.docs[n].coppers, "CFreeCopper") { for d in j.docs[n].drawn(c, s.ox, s.oy, false)? { s.add(d)? } }
+        for t in j.docs[n].of(j.docs[n].top.texts, "CFreeText") { s.add(j.docs[n].words_at(j.docs[n].all[t].value, j.docs[n].place(t), s.ox, s.oy, j.docs[n].top.upright, false)?)? }
+        for c in j.docs[n].of(j.docs[n].top.coppers, "CFreeCopper") { for d in j.docs[n].drawn(c, s.ox, s.oy, false)? { s.add(d)? } }
         j.out.sheets.push(SchSheet { file: "${epc_stem(files[n].name)}.kicad_sch", top: true, page: "${n + 1}", library_order: epc_symbol_order(s.items, j.out.looks, mut ruler), items: s.items })
     }
-    j.out.numbered_once = true
-    j.out
 }

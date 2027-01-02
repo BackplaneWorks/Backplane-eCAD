@@ -27,10 +27,24 @@ FILES = [QA / "eeschema/io/easyeda/easy_sdr_coax_power_supply.json",
 
 def number(r, w):
     v = int(float(w))
-    return str(r.choice([0, -v, v + 100, v - 100, v + 37, 1, 2, -1, v * 10, "1.5", "x"]))
+    return str(r.choice([0, -v, v + 100, v - 100, v + 37, 1, 2, -1, v * 10, "1.5", "x", "nan", "inf", "-300000", "1e9"]))
+
+
+FLAGS = ["GND", "GNd", "GnD", "gNd", "VCC", "+5V", "Bar", "VEE", "-5V"]
 
 
 def edit(r, lines):
+    flags = [i for i, x in enumerate(lines) if x.startswith("F~part_netLabel_") and "netPort" not in x]
+    if flags and r.random() < 0.25:
+        # Power symbols of one name that look different.
+        name = r.choice(["GND", "+5V", "A"])
+        for i in r.sample(flags, min(len(flags), r.choice([1, 2, 5]))):
+            a = lines[i].split("^^")
+            a[0] = re.sub("part_netLabel_[^~]*", "part_netLabel_" + r.choice(FLAGS), a[0])
+            if len(a) > 2:
+                a[2] = re.sub("^[^~]*", name, a[2])
+            lines[i] = "^^".join(a)
+        return "flags"
     i = r.randrange(len(lines))
     how = r.choice(["field"] * 5 + ["drop", "double", "swap"])
     was = lines[i][:60]

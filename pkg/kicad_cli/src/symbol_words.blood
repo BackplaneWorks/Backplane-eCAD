@@ -1,0 +1,156 @@
+/// Words of a library symbol that KiCad does not take as they stand.
+namespace kicad_cli.upgrade;
+
+/// A list with a name, in which KiCad writes strokes as they are.
+priv fn with_strokes(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if !t.arg(0).contains("{slash}") { return t.clone() }
+    let rows = t.items()
+    rows[1] = kicad_sexpr.quoted(t.arg(0).replace("{slash}", "/"))
+    .List(move rows)
+}
+
+/// Symbol `t` as KiCad has it once it is read. Alternate functions of a pin go by name, so the last one without a name
+/// stays, and only KiCad 9 writes it, which is `unnamed`. One that derives from nothing has a unit, though an empty one.
+pub fn symbol_words(t: kicad_sexpr.Tree, unnamed: bool) -> kicad_sexpr.Tree fails { NoUpgrade } {
+    let t = with_strokes(t)
+    let name = t.arg(0)
+    let out: Vec<kicad_sexpr.Tree> = []
+    let root = false
+    for x in t.parts() {
+        if x.is("extends") && x.arg(0).is_empty() { root = true; continue }
+        if x.is("property") && x.arg(0).is_empty() { fail NoUpgrade { what: "a field without a name" } }
+        if x.is("symbol") && !is_unit_of(x.arg(0), name) { fail NoUpgrade { what: "a unit by another name than its symbol's" } }
+        out.push(if x.is("symbol") || x.is("extends") { with_strokes(pins_known(x, unnamed)) } else { pins_known(x, unnamed) })
+    }
+    if root { out.push(.List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${own_symbol(name)}_1_1")])) }
+    .List(move out)
+}
+
+/// The name without that of its library.
+priv fn own_symbol(name: str) -> str { let i = name.find(":") ?? return name.clone(); name[i + 1..name.len()].clone() }
+
+/// Whether `unit` is the name of a unit and body style of the symbol `name`, such as `name_1_0`.
+priv fn is_unit_of(unit: str, name: str) -> bool {
+    let own = own_symbol(name).replace("{slash}", "/")
+    let all = unit.replace("{slash}", "/")
+    if !all.starts_with(own) || all.len() <= own.len() { return false }
+    let parts = all[own.len() + 1..all.len()].clone().split("_")
+    if parts.len() != 2 { return false }
+    for p in parts { let _ = std.num.parse_i64(p.trim()) catch { _ => return false } }
+    true
+}
+
+priv fn pins_known(t: kicad_sexpr.Tree, unnamed: bool) -> kicad_sexpr.Tree {
+    if t is .Atom(_) || !(t.is("symbol") || t.is("pin")) { return t.clone() }
+    let last: u64 = 0
+    let rows = t.parts()
+    for i in 0..rows.len() { if rows[i].is("alternate") && rows[i].arg(0).is_empty() { last = i } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in 0..rows.len() {
+        if t.is("pin") && rows[i].is("alternate") && rows[i].arg(0).is_empty() && (!unnamed || i != last) { continue }
+        out.push(pins_known(rows[i], unnamed))
+    }
+    .List(move out)
+}
+
+/// What KiCad finds where it takes a symbol library no further: the word, its line and its place there.
+pub enum SymbolStop { Fine, At(str, u64, u64), Unclear }
+
+/// Where a list begins, its name, its first text, and where it ends.
+priv struct Span { from: u64, name: str, word: str, end: u64 }
+
+priv fn space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// The end of the word or text at `at`.
+priv fn word_end(bytes: [u8], at: u64) -> u64 {
+    let i = at + 1
+    if bytes[at] == '"' {
+        while i < bytes.len() && bytes[i] != '"' { i += if bytes[i] == '\\' { 2 } else { 1 } }
+        return std.num.min(i + 1, bytes.len())
+    }
+    while i < bytes.len() && !space(bytes[i]) && !(bytes[i] is '(' | ')' | '"') { i += 1 }
+    i
+}
+
+/// The lists that stand in the one that begins at `from`.
+priv fn spans(bytes: [u8], from: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let depth: u64 = 0
+    let words: u64 = 0
+    let at = from
+    while at < bytes.len() {
+        let c = bytes[at]
+        if space(c) { at += 1; continue }
+        if c == '(' {
+            depth += 1
+            if depth == 2 { out.push(Span { from: at, name: "", word: "", end: bytes.len() }); words = 0 }
+            at += 1
+            continue
+        }
+        if c == ')' {
+            at += 1
+            if depth == 2 { out[out.len() - 1].end = at }
+            depth -= 1
+            if depth == 0 { break }
+            continue
+        }
+        let end = word_end(bytes, at)
+        if depth == 2 {
+            // A text that is not UTF-8 is an empty one.
+            let said = (try std.bytes.to_str(bytes[at..end])).ok() ?? ""
+            if words == 0 { out[out.len() - 1].name = said } else if words == 1 { out[out.len() - 1].word = kicad_sexpr.unquote(said) }
+            words += 1
+        }
+        at = end
+    }
+    out
+}
+
+/// Goes through a library as KiCad does, which skips only the list with the fault and takes the next for a symbol's.
+pub fn symbol_stop(bytes: [u8]) -> SymbolStop {
+    let from: u64 = 0
+    while from < bytes.len() && bytes[from] != '(' { from += 1 }
+    for s in spans(bytes, from) {
+        if s.name != "symbol" { continue }
+        let rows = spans(bytes, s.from)
+        for i in 0..rows.len() {
+            let bad = (rows[i].name == "property" && rows[i].word.is_empty()) || (rows[i].name == "symbol" && !is_unit_of(rows[i].word, s.word))
+            if !bad { continue }
+            if i + 1 >= rows.len() { return .Unclear }
+            let next = rows[i + 1].clone()
+            if next.name == "symbol" {
+                // Its unit is read as a symbol, where the name of a unit has no place.
+                let inner = spans(bytes, next.from)
+                if inner.len() < 2 || inner[0].name != "unit_name" { return .Unclear }
+                next = inner[1].clone()
+            }
+            if next.name is "symbol" | "generator" | "generator_version" | "host" { return .Unclear }
+            let line: u64 = 1
+            let start: u64 = 0
+            for k in 0..next.from { if bytes[k] == '\n' { line += 1; start = k + 1 } }
+            return .At(next.name.clone(), line, next.from + 2 - start)
+        }
+    }
+    .Fine
+}
+
+test "what a library symbol does not keep" {
+    let t = kicad_sexpr.tree(r#"(symbol "l:B" (extends "") (symbol "B_1_0" (pin input line (alternate "" input line) (alternate "x" input line) (alternate "" output line))))"#)?
+    let new = symbol_words(t, false)?
+    assert new.find("extends").is_none() && !new.pretty().contains("(alternate \"\"") && new.pretty().contains("(alternate \"x\"") && new.pretty().contains("\"B_1_1\"")
+    let strokes = symbol_words(kicad_sexpr.tree("(symbol \"a{slash}b{lt}\" (extends \"c{slash}d\") (property \"Value\" \"a{slash}b\") (symbol \"a{slash}b{lt}_1_1\"))")?, false)?
+    assert strokes.arg(0) == "a/b{lt}" && strokes.value("extends", 0) == "c/d" && strokes.value("property", 1) == "a{slash}b" && strokes.value("symbol", 0) == "a/b{lt}_1_1"
+    let old = symbol_words(t, true)?.pretty()
+    assert old.contains("(alternate \"\" output") && !old.contains("(alternate \"\" input")
+    for s in ["(symbol \"B\" (property \"\" \"v\"))", "(symbol \"B\" (symbol \"C_1_1\"))", "(symbol \"B\" (symbol \"B_x_1\"))", "(symbol \"\" (symbol \"B_1_1\"))"] {
+        let refused = false
+        let _ = symbol_words(kicad_sexpr.tree(s)?, false) catch { _ => { refused = true; .List([]) } }
+        assert refused
+    }
+}
+
+test "where KiCad stops in a symbol library" {
+    assert symbol_stop(std.bytes.of_str("(kicad_symbol_lib (symbol \"A\" (property \"V\" \"\")))")) is .Fine
+    assert symbol_stop(std.bytes.of_str("(kicad_symbol_lib\n (symbol \"A\" (property \"\" \"v\") (in_bom yes)))")) is .At(got, line, column) && got == "in_bom" && line == 2 && column == 33
+    assert symbol_stop(std.bytes.of_str("(kicad_symbol_lib (symbol \"A\" (property \"\" \"v\")))")) is .Unclear
+}

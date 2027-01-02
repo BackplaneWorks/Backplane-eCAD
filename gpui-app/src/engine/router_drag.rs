@@ -127,7 +127,7 @@ impl Doc {
     pub(super) fn router_drag(&mut self, actor: &str, held: &Held, to: XY, shove: bool) -> R<()> {
         let mut question = self.drag_question(held, to, shove)?;
         let (label, mut tx) = (if held.spread().is_some() { "Spread tracks" } else { "Drag" }, 0);
-        status("begin", unsafe { api().kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) })?;
+        status("begin", waited(|| unsafe { api().kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) }))?;
         question["tx"] = json!(tx);
         // This commits by itself, so it is asked to have the teardrops follow.
         question["teardrops"] = json!(true);

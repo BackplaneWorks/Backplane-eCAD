@@ -281,8 +281,19 @@ fn shape_arc(a: P, mid: P, end: P) -> (P, f64, f64, f64) {
     (o, radius, start, sweep)
 }
 
+// Whether a point is 2147483648 nm or more from a segment.
+fn far_off(p: P, a: P, b: P) -> bool {
+    let (x, y) = ((b.x - a.x).to_f64(), (b.y - a.y).to_f64())
+    let (u, v) = ((p.x - a.x).to_f64(), (p.y - a.y).to_f64())
+    let (e, f) = (u * x + v * y, x * x + y * y)
+    let d = if e <= 0.0 { std.f64.hypot(u, v) } else if e >= f { std.f64.hypot(u - x, v - y) } else { std.f64.abs(x * v - y * u) / std.f64.sqrt(f) }
+    d >= 2147483648.0
+}
+
 /// Adds the curve of an arc after `a`, which is already there, as KiCad flattens polygon arcs.
 fn flat_arc(mut out: Vec<P>, a: P, mid: P, end: P, error: f64 = 1000.0) {
+    // KiCad measures how far the middle is from the chord in 32 bits: one too far away counts as on it.
+    if far_off(mid, a, end) { out.push(end); return }
     let (o, radius, start, sweep) = shape_arc(a, mid, end)
     let span = std.f64.abs(sweep)
     let r = std.f64.floor(radius)
@@ -294,6 +305,15 @@ fn flat_arc(mut out: Vec<P>, a: P, mid: P, end: P, error: f64 = 1000.0) {
         for i in 0..n { out.push(around(o, bent, start + sweep * (i.to_f64() + 0.5) / n.to_f64())) }
     }
     out.push(end)
+}
+
+test "an arc whose middle is too far off for KiCad is straight" {
+    let out: Vec<P> = []
+    flat_arc(mut out, P { x: 10160000, y: 0 }, P { x: -2137323648, y: -2147483648 }, P { x: 10160000, y: -7620000 })
+    assert out.len() == 1 && out[0].y == -7620000
+    let near_by: Vec<P> = []
+    flat_arc(mut near_by, P { x: 10160000, y: 0 }, P { x: 0, y: -3810000 }, P { x: 10160000, y: -7620000 })
+    assert near_by.len() > 2
 }
 
 test "a round pad corner has sixteen steps a turn at least" {

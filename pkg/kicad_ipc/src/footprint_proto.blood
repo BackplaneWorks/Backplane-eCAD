@@ -139,6 +139,13 @@ priv fn set_fp_locked(sexpr: str, want_locked: bool) -> str {
     if nodes.is_empty() || !nodes[0].list { return sexpr.clone() }
     let j: u64 = 2
     while j < nodes[0].after {
+        // KiCad 7 and older have it as a word.
+        if !nodes[j].list && sexpr[nodes[j].start..nodes[j].end] == "locked" && j > 2 {
+            if want_locked { return sexpr.clone() }
+            let from = nodes[j].start
+            while sexpr.byte(from - 1) <= 32 { from -= 1 }
+            return "${sexpr[0..from]}${sexpr[nodes[j].end..sexpr.len()]}"
+        }
         if nodes[j].list && head(sexpr, nodes, j) == "locked" {
             let o = std.bytes.Bytes.with_capacity(sexpr.len() + 16)
             o.push_str(sexpr[0..nodes[j].start])
@@ -160,10 +167,21 @@ priv fn set_fp_locked(sexpr: str, want_locked: bool) -> str {
 priv fn upsert_fp_property(sexpr: str, prop_name: str, new_val: str) -> str {
     let nodes = kicad_sexpr.parse(sexpr) catch { _ => return sexpr.clone() }
     if nodes.is_empty() || !nodes[0].list { return sexpr.clone() }
+    // KiCad 7 and older have these two as texts, and the description under another name.
+    let kind = kind_of_field(prop_name)
+    if !kind.is_empty() && own_text(sexpr, nodes, 0, kind) is .Some(own) {
+        let v = nodes[own.1]
+        if new_words(atom(sexpr, nodes, own.1)) == new_val { return sexpr.clone() }
+        let cuts: Vec<Swap> = [Swap { from: v.start, to: v.end, by: quoted(new_val) }]
+        if kicad_sexpr.child(sexpr, nodes, own.0, "render_cache") is .Some(r) { left_out(sexpr, nodes, r, mut cuts) }
+        return swapped(sexpr, cuts) ?? sexpr.clone()
+    }
+    if stands_hidden(sexpr, nodes, 0, prop_name, new_val) { return sexpr.clone() }
     let j: u64 = 2
     while j < nodes[0].after {
         if nodes[j].list && head(sexpr, nodes, j) == "property" && j + 3 < nodes[j].after {
-            if atom(sexpr, nodes, j + 2) == prop_name {
+            let called = atom(sexpr, nodes, j + 2)
+            if called == prop_name || (called == "ki_description" && prop_name == "Description") {
                 let old_val = atom(sexpr, nodes, j + 3)
                 if old_val == new_val { return sexpr.clone() }
                 let vn = nodes[j + 3]
@@ -254,8 +272,8 @@ priv fn set_fp_pose_sexpr(fp_sexpr: str, x_nm: i64, y_nm: i64, deg: f64) -> Opti
 }
 
 /// Apply a `kiapi.board.types.FootprintInstance` protobuf message onto an existing
-/// `(footprint ...)` S-expression, returning the updated S-expression losslessly.
-pub fn fp_apply_proto(old_sexpr: str, msg: [u8]) -> Option<str> {
+/// `(footprint ...)` S-expression of a board in the format `version`, returning the updated S-expression losslessly.
+pub fn fp_apply_proto(old_sexpr: str, msg: [u8], version: i64) -> Option<str> {
     let nodes = kicad_sexpr.parse(old_sexpr) catch { _ => return .None }
     if nodes.is_empty() || !nodes[0].list || head(old_sexpr, nodes, 0) != "footprint" { return .None }
 
@@ -307,19 +325,17 @@ pub fn fp_apply_proto(old_sexpr: str, msg: [u8]) -> Option<str> {
             out = rotate_fp_children_angles(out, ndeg - cur_deg)
         }
         if nx != cur_x || ny != cur_y || ndeg != cur_deg {
-            let .Some(updated) = transform_fp_world_children(out, cur_x, cur_y, nx, ny, norm180(ndeg - cur_deg)) else { return .None }
+            let .Some(updated) = transform_fp_world_children(out, cur_x, cur_y, nx, ny, norm180(ndeg - cur_deg), version) else { return .None }
             out = move updated
         }
     }
 
-    // 2. Layer / Flip (field 4)
+    // 2. Layer (field 4). As in KiCad this names the side and turns nothing over: that is what FlipItems is for.
     let want_layer_num = uint(msg, 4)
     if want_layer_num == F_CU || want_layer_num == B_CU {
         let want_layer = layer_text(want_layer_num)
         if want_layer != cur_layer {
-            out = flip_fp_layers(out)
             out = set_child_layer(out, want_layer)
-            out = drop_fp_render_caches(out)
         }
     }
 
@@ -389,51 +405,26 @@ priv fn fmt_deg6(deg: f64) -> str {
     fmt_mm6(fp_round_i64(d * 1_000_000.0))
 }
 
-priv fn drop_fp_render_caches(sexpr: str) -> str {
-    let nodes = kicad_sexpr.parse(sexpr) catch { _ => return sexpr.clone() }
-    if nodes.is_empty() || !nodes[0].list { return sexpr.clone() }
-    let spans: Vec<(u64, u64, str)> = []
-    let j: u64 = 2
-    while j < nodes[0].after {
-        if nodes[j].list {
-            let h = head(sexpr, nodes, j)
-            if h == "property" || h == "fp_text" {
-                let k = j + 2
-                while k < nodes[j].after {
-                    if nodes[k].list && head(sexpr, nodes, k) == "render_cache" {
-                        spans.push((nodes[k].start, nodes[k].end, ""))
-                    }
-                    k = nodes[k].after
-                }
-            }
-        }
-        j = nodes[j].after
-    }
-    if spans.is_empty() { return sexpr.clone() }
-    let o = std.bytes.Bytes.with_capacity(sexpr.len())
-    let cur: u64 = 0
-    for sp in spans {
-        if sp.0 >= cur {
-            o.push_str(sexpr[cur..sp.0])
-            cur = sp.1
-        }
-    }
-    if cur < sexpr.len() { o.push_str(sexpr[cur..sexpr.len()]) }
-    o.to_str() ?? sexpr.clone()
-}
-
-/// Transform barcode poses and saved glyphs, both stored in board coordinates.
+/// Transform dimensions, pictures, barcode poses and saved glyphs, all stored in board coordinates.
 /// Rotate about the old anchor before translating to the new one.
-priv fn transform_fp_world_children(sexpr: str, old_x: i64, old_y: i64, new_x: i64, new_y: i64, delta_deg: f64) -> Option<str> {
+priv fn transform_fp_world_children(sexpr: str, old_x: i64, old_y: i64, new_x: i64, new_y: i64, delta_deg: f64, format: i64) -> Option<str> {
     let nodes = kicad_sexpr.parse(sexpr) catch { _ => return .None }
     if nodes.is_empty() || !nodes[0].list { return .None }
     let (c, s) = fp_cos_sin(delta_deg)
+    let from = pcbnew.footprint_library.Spot { x: old_x, y: old_y, angle: 0, back: false }
+    let to = pcbnew.footprint_library.Spot { x: new_x, y: new_y, angle: fp_round_i64(delta_deg * 1_000_000.0), back: false }
+    // The place says which coordinates its items have, the format what can be said of them.
+    let own = kicad_sexpr.child(sexpr, nodes, 0, "transform").is_some()
+    let version = if own && format < LIBRARY_PLACES { LIBRARY_PLACES } else if !own && format >= LIBRARY_PLACES { LIBRARY_PLACES - 1 } else { format }
     let spans: Vec<(u64, u64, str)> = []
     let j: u64 = 2
     while j < nodes[0].after {
         if nodes[j].list {
             let h = head(sexpr, nodes, j)
-            if h == "barcode" {
+            if h == "dimension" || h == "image" {
+                let now = pcbnew.footprint_library.carried(kicad_sexpr.build(sexpr, nodes, j), from, to, version)
+                spans.push((nodes[j].start, nodes[j].end, now.pretty()))
+            } else if h == "barcode" {
                 let raw = sexpr[nodes[j].start..nodes[j].end]
                 let code = raw.clone()
                 if delta_deg != 0.0 {
@@ -443,7 +434,7 @@ priv fn transform_fp_world_children(sexpr: str, old_x: i64, old_y: i64, new_x: i
                     code = kicad_scene.moved(code, new_x - old_x, new_y - old_y, false) catch { _ => return .None }
                 }
                 spans.push((nodes[j].start, nodes[j].end, move code))
-            } else if h == "property" || h == "fp_text" {
+            } else if h == "property" || h == "fp_text" || h == "fp_text_box" {
                 let k = j + 2
                 while k < nodes[j].after {
                     if nodes[k].list && head(sexpr, nodes, k) == "render_cache" {
@@ -668,7 +659,8 @@ priv fn mirror_fp_children_y(sexpr: str, direction: u64, cur_x: i64, cur_y: i64,
 /// `FOOTPRINT::Flip(pos, direction)`:
 ///   direction == 1 (BFD_LEFT_RIGHT): mirror children Y + flip layers + rot = norm180(180 - old_rot)
 ///   direction == 0 | 2 (BFD_TOP_BOTTOM): mirror children Y + flip layers + rot = norm180(-old_rot)
-pub fn fp_flip_sexpr(old_sexpr: str, direction: u64) -> Option<str> {
+/// `version` is the format of the board; zones and points are in the footprint's coordinates whatever it is.
+pub fn fp_flip_sexpr(old_sexpr: str, direction: u64, version: i64 = 20260206) -> Option<str> {
     let nodes = kicad_sexpr.parse(old_sexpr) catch { _ => return .None }
     if nodes.is_empty() || !nodes[0].list || head(old_sexpr, nodes, 0) != "footprint" { return .None }
     let cur_x: i64 = 0
@@ -707,5 +699,43 @@ pub fn fp_flip_sexpr(old_sexpr: str, direction: u64) -> Option<str> {
     if set_fp_pose_sexpr(out, cur_x, cur_y, new_deg) is .Some(updated) {
         out = move updated
     }
-    .Some(move out)
+    let back = kicad_sexpr.child(old_sexpr, nodes, 0, "layer") is .Some(l) && l + 2 < nodes[l].after && atom(old_sexpr, nodes, l + 2) == "B.Cu"
+    let from = pcbnew.footprint_library.Spot { x: cur_x, y: cur_y, angle: fp_round_i64(cur_deg * 1_000_000.0), back }
+    let to = pcbnew.footprint_library.Spot { x: cur_x, y: cur_y, angle: fp_round_i64(new_deg * 1_000_000.0), back: !back }
+    drawings_over(old_sexpr, nodes, out, from, to, version)
+}
+
+/// A picture that cannot be read goes to its place as it is.
+priv fn over_or_as_it_is(packed: str) -> Option<pcbnew.footprint_library.Over> {
+    .Some(picture_over(packed) ?? pcbnew.footprint_library.Over { packed: packed.clone(), grown: 1.0 })
+}
+
+/// The flipped footprint `out` with the dimensions, barcodes, pictures, tables, text boxes and points of `old` turned over.
+priv fn drawings_over(old: str, nodes: [kicad_sexpr.Node], out: str, from: pcbnew.footprint_library.Spot, to: pcbnew.footprint_library.Spot, version: i64) -> Option<str> {
+    let made: Vec<str> = []
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && pcbnew.footprint_library.turns_over(head(old, nodes, j)) {
+            let now = pcbnew.footprint_library.turned_over(kicad_sexpr.build(old, nodes, j), from, to, version, |packed: str| over_or_as_it_is(packed)) catch { _ => return .None }
+            made.push(now.pretty())
+        }
+        j = nodes[j].after
+    }
+    if made.is_empty() { return .Some(out.clone()) }
+    let there = kicad_sexpr.parse(out) catch { _ => return .None }
+    let o = std.bytes.Bytes.with_capacity(out.len() + 256)
+    let done: u64 = 0
+    let n: u64 = 0
+    j = 2
+    while j < there[0].after {
+        if there[j].list && pcbnew.footprint_library.turns_over(head(out, there, j)) {
+            o.push_str(out[done..there[j].start])
+            o.push_str(made[n])
+            n += 1
+            done = there[j].end
+        }
+        j = there[j].after
+    }
+    o.push_str(out[done..out.len()])
+    (try o.to_str()).ok()
 }

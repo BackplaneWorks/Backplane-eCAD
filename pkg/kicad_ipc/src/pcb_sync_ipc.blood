@@ -263,6 +263,7 @@ pub fn embed_board_3d_models_ipc(mut d: Open, body: [u8]) -> Reply needs { std.s
         dry_run,
     }
     let res = pcbnew.pcb_sync.embed_board_3d_models(req)
+    if !dry_run && res.embedded_count > 0 && !holds_files(d) { return refuse(BAD, no_files_here(d)) }
     if !dry_run && res.embedded_count > 0 && !res.pcb.is_empty() {
         if replace_board_text(mut d, move res.pcb) is .Some(err) { return err }
     }
@@ -313,6 +314,10 @@ priv fn fix_updated_zones(pcb: str, updated_ids: [str], version: i64) -> str {
     out.to_str() ?? pcb.clone()
 }
 
+priv fn laid_for_board(text: str, name: str, id: str, s: pcbnew.footprint_library.Spot, version: i64) -> Result<str, str> needs { std.sys.Fs } {
+    .Ok(board_parts(text, name, id, s, version)?.pretty())
+}
+
 pub fn update_footprints_from_library_ipc(mut d: Open, body: [u8], home: eeschema.erc.LibraryHome) -> Reply needs { std.sys.Fs, std.sys.Env } {
     let fp_ids: Vec<str> = []
     for f in every(body, 2) {
@@ -355,7 +360,7 @@ pub fn update_footprints_from_library_ipc(mut d: Open, body: [u8], home: eeschem
         override_locks: uint(body, 17) != 0,
         dry_run,
     }
-    let res = pcbnew.pcb_sync.update_footprints_from_library(req)
+    let res = pcbnew.pcb_sync.update_footprints_with(req, |file: str, name: str, id: str, s: pcbnew.footprint_library.Spot| laid_for_board(file, name, id, s, d.version))
     if !dry_run && res.updated_count > 0 && !res.pcb.is_empty() {
         let updated_ids: Vec<str> = []
         for r in res.results {

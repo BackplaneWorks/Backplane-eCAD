@@ -47,11 +47,8 @@ priv fn imported_part(d: Open, libs: [LibrarySpot], lib: str, id: str, old: str,
         y = int(part(p.view_of(), 2), 2)
         angle = double(part(p.view_of(), 3), 1)
         back = uint(p.view_of(), 4) == B_CU
-        if back { angle = 180.0 - angle }
     }
-    let .Some(pair) = prepare_placed_footprint(raw, lib, id, x, y, angle) else { return .None }
-    if back { return .Some(as_in_file(fp_flip_sexpr(pair.0, 1)?, d.version)) }
-    .Some(as_in_file(pair.0, d.version))
+    prepare_placed_footprint(raw, lib, id, pcbnew.footprint_library.Spot { x, y, angle: fp_round_i64(angle * 1_000_000.0), back }, d.version).ok()
 }
 
 priv fn import_net_name(item: kicad_sexpr.Tree, codes: Map<str,str>) -> str {
@@ -61,26 +58,31 @@ priv fn import_net_name(item: kicad_sexpr.Tree, codes: Map<str,str>) -> str {
     codes.lookup(net.arg(0)) ?? net.arg(1)
 }
 
+/// A footprint of a part that the import goes over: how it was and how it is now.
+priv struct Job { id: str, old: kicad_sexpr.Tree, fp: kicad_sexpr.Tree, fresh: bool, stand_in: bool }
+
 priv fn import_netlist(mut d: Open, c: Call, body: [u8], home: eeschema.erc.LibraryHome) -> Reply needs { std.sys.Fs, std.sys.Random } {
     if d.kind != DOC_PCB { return unhandled(c.kind) }
     let file = text(body, 2)
     let path = file_from(d.dir, file)
     let raw = std.sys.Fs.read_text(path) catch { _ => return refuse(BAD, "netlist file '$path' could not be opened") }
-    import_netlist_text(mut d, c, body, home, raw, "unable to handle netlist file '$path'")
+    import_netlist_text(mut d, c, body, home, raw, "unable to handle netlist file '$path'", true, false)
 }
 
-priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc.LibraryHome, raw: str, bad: str) -> Reply needs { std.sys.Fs, std.sys.Random } {
+priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc.LibraryHome, raw: str, bad: str, fields: bool, drop_others: bool) -> Reply needs { std.sys.Fs, std.sys.Random } {
     if raw.trim().is_empty() { return refuse(BAD, bad) }
     let source = kicad_sexpr.tree(raw) catch { _ => return refuse(BAD, bad) }
     if source.head() != "export" { return refuse(BAD, bad) }
     let .Some(comps) = source.find("components") else { return refuse(BAD, bad) }
     let .Some(nets) = source.find("nets") else { return refuse(BAD, bad) }
-    if uint(body, 7) != 0 && source.find("groups").is_some() { return refuse(UNIMPLEMENTED, "netlist group transfer unavailable") }
     let dry = uint(body, 3) != 0
     let relink = uint(body, 4) == 2
     let override = uint(body, 8) != 0
     let net_names: Set<str> = Set.new()
     let pins: Map<str,str> = Map.new()
+    // What a pin does and its kind, which the pads keep, too.
+    let roles: Map<str,(str, str)> = Map.new()
+    let numbers: Map<str,Vec<str>> = Map.new()
     for net in nets.items() {
         if net.head() != "net" { continue }
         let name = net.value("name", 0)
@@ -91,20 +93,24 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
             let pin = node.value("pin", 0)
             let key = "$reference\n$pin"
             if pins.lookup(key) is .Some(prev) && prev != name { return refuse(BAD, "multiple nets for $reference pad $pin") }
-            pins.insert(key, name.clone())
+            pins.insert(key.clone(), name.clone())
+            roles.insert(move key, (node.value("pinfunction", 0), node.value("pintype", 0)))
+            let known = numbers.lookup(reference) ?? []
+            known.push(pin)
+            numbers.insert(reference, move known)
         }
     }
-    let ids: Map<str,str> = Map.new()
+    // One part may have several footprints, one for each variant that asks for another.
+    let ids: Map<str, Vec<str>> = Map.new()
     let existing: Vec<str> = []
+    let board_groups: Vec<BoardGroup> = []
     for id in visible(d, c.actor) {
         let .Some(src) = seen_by(d, c.actor, id) else { continue }
+        if opening(src) == "(group" { board_groups.push(board_group(kicad_sexpr.tree(src) catch { _ => return refuse(BAD, "invalid group") }, id)) }
         if opening(src) != "(footprint" { continue }
         let fp = kicad_sexpr.tree(src) catch { _ => return refuse(BAD, "invalid footprint") }
-        let key = if relink { net_field(fp, "Reference") } else { fp.value("path", 0) }
-        if !key.is_empty() {
-            if ids.contains(key) { return refuse(BAD, "ambiguous footprint $key") }
-            ids.insert(key, id.clone())
-        }
+        let key = if relink { part_field_text(fp, "Reference").lower() } else { fp.value("path", 0) }
+        if !key.is_empty() { Map.push_entry(mut ids, key, id.clone()) }
         existing.push(id.clone())
     }
     // Keep the live board consistent with its numbered tracks until save.
@@ -117,7 +123,6 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
     }
     let declarations = ""
     let next: u64 = 1
-    let rewired = false
     let kept: Set<str> = Set.new()
     let renames: Map<str,str> = Map.new()
     let announced: Set<str> = Set.new()
@@ -130,115 +135,276 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
     let warnings: u64 = 0
     let errors: u64 = 0
     let added: u64 = 0
+    // KiCad counts exchanged footprints as new ones, too.
+    let fresh: u64 = 0
+    let missing = ""
+    let lost_variants = false
+    let pro = load_project_json("${d.dir}/${stem(d.file)}.kicad_pro")
+    let rules = part_rules(pro, dry, fields, drop_others, d.version)
+    let moving = uint(body, 7) != 0
+    let groups = if moving { net_groups(source) } else { [] }
+    let members = grouped_parts(comps, groups)
+    let replace = uint(body, 6) != 0
+    let had = pdoc_read_variants("(kicad_pcb ${seen_by(d, c.actor, kicad_doc.section_id("variants")) ?? ""})")
+    let (list, listed) = listed_variants(source, had)
+    let dropped: Set<str> = Set.new()
+    for h in had { if !list.any(|l: (str, str)| l.0.lower() == h.0.lower()) { let _ = dropped.insert(h.0.lower()) } }
+    // Footprints that a part has no more, as its variants ask for others.
+    let stale: Set<str> = Set.new()
+    let known_parts: Set<str> = Set.new()
     for comp in comps.items() {
         if comp.head() != "comp" { continue }
         let reference = comp.value("ref", 0)
         if reference.is_empty() || !refs.insert(reference.clone()) { return refuse(BAD, "missing or duplicate reference $reference") }
-        let value = comp.value("value", 0)
+        // As in KiCad, a symbol that is not for the board neither adds nor changes anything there.
+        if comp.parts().any(|p: kicad_sexpr.Tree| p.head() == "property" && p.value("name", 0) == "exclude_from_board") { continue }
         let lib = comp.value("footprint", 0)
         let sheet = if comp.find("sheetpath") is .Some(sh) { sh.value("tstamps", 0) } else { "/" }
         let symbol = comp.value("tstamps", 0)
         let link = if symbol.is_empty() { "" } else { "$sheet$symbol" }
-        let key = if relink { reference.clone() } else { link.clone() }
-        if key.is_empty() { return refuse(BAD, "no symbol UUID for $reference") }
-        let id = ids.lookup(key) ?? fresh_id()
-        if !used.insert(id.clone()) { return refuse(BAD, "duplicate symbol $key") }
-        let old = seen_by(d, c.actor, id) ?? ""
-        report.push("Processing symbol '$reference:$lib'.\n")
-        let src = old.clone()
-        if src.is_empty() || (uint(body, 6) != 0 && !lib.is_empty() && !src.starts_with("(footprint \"$lib\"")) {
-            if !override && src.contains("(locked yes)") { warnings += 1; report.push("Locked $reference.\n"); continue }
-            let .Some(new) = imported_part(d, libs, lib, id, old, added.to_i64() * 10000000) else {
-                errors += 1; report.push("Cannot load footprint '$lib' for $reference.\n"); continue
-            }
-            src = new.clone()
-            if old.is_empty() { added += 1 }
+        if (if relink { reference.is_empty() } else { link.is_empty() }) { return refuse(BAD, "no symbol UUID for $reference") }
+        let matching: Vec<str> = []
+        if relink { matching = ids.lookup(reference.lower()) ?? [] }
+        else if comp.find("tstamps") is .Some(units) {
+            // The board may name any of the units of the symbol.
+            for i in 1..units.items().len() { for id in ids.lookup("$sheet${units.arg(i - 1)}") ?? [] { if !matching.contains(id) { matching.push(id.clone()) } } }
         }
-        let fp = kicad_sexpr.tree(src) catch { _ => return refuse(BAD, "invalid footprint $reference") }
-        let changed = old != src
-        let items = fp.items()
-        for j in 1..items.len() {
-            if items[j].head() == "property" {
-                let prop = items[j].arg(0)
-                if prop != "Value" && prop != "Reference" { continue }
-                let desired = if prop == "Value" { value.clone() } else { reference.clone() }
-                let prior = items[j].arg(1)
-                if prior == desired { continue }
-                let fields = items[j].items()
-                if fields.len() < 3 { return refuse(BAD, "invalid property") }
-                fields[2] = kicad_sexpr.quoted(desired)
-                items[j] = .List(move fields)
-                changed = true
-                let verb = if dry { "Change" } else { "Changed" }
-                report.push("$verb $reference ${prop.lower()} from $prior to $desired.\n")
-            } else if items[j].head() == "pad" {
-                let num = items[j].arg(0)
-                if num.is_empty() { continue }
-                let .Some(name) = pins.lookup("$reference\n$num") else {
-                    let _ = kept.insert(import_net_name(items[j], codes))
-                    warnings += 1
-                    report.push("No net found for component $reference pad $num (no pin $num in symbol).\n")
-                    continue
-                }
-                let prev = import_net_name(items[j], codes)
-                if prev == name { continue }
-                let field = kicad_sexpr.strings("net", [name.clone()])
-                if !codes.is_empty() {
-                    rewired = true
-                    let code = net_code(codes, name) ?? ""
-                    if code.is_empty() {
-                        while codes.contains("$next") { next += 1 }
-                        code = "$next"
-                        codes.insert(code.clone(), name.clone())
-                        declarations.push("\n\t(net $code ${quoted(name)})")
-                    }
-                    field = .List([kicad_sexpr.atom("net"), kicad_sexpr.atom(code), kicad_sexpr.quoted(name)])
-                }
-                items[j] = net_set(items[j], "net", move field)
-                if !d.net_seen.contains(name) && announced.insert(name.clone()) {
-                    report.push("Add net $name.\n")
-                }
-                if prev.is_empty() {
-                    let action = if dry { "Connect" } else { "Connected" }
-                    report.push("$action $reference pin $num to $name.\n")
-                } else {
-                    report.push("$reconnect $reference pin $num from $prev to $name.\n")
-                    if !net_names.contains(prev) {
-                        if renames.lookup(prev) is .Some(other) && other != name {
-                            return refuse(UNIMPLEMENTED, "cannot assign routed copper after splitting $prev")
+        let asked = asked_variants(comp)
+        let others = asked_footprints(asked, lib)
+        let trees: Vec<(str, kicad_sexpr.Tree)> = []
+        let warned = ""
+        for id in matching {
+            let t = kicad_sexpr.tree(seen_by(d, c.actor, id) ?? "") catch { _ => return refuse(BAD, "invalid footprint $reference") }
+            if part_is_marked(t, "board_only") {
+                warnings += 1
+                warned.push("Found a footprint matching $reference, but the footprint's 'Not in schematic' flag indicates there should be no matching symbol.\n")
+            } else { trees.push((id.clone(), move t)) }
+        }
+        // KiCad looks at one footprint of the part only, the one it finds first, and then tells of a change where a variant has its own.
+        if lib.is_empty() { report.push("No footprint defined for symbol $reference.\n") }
+        else if !replace && !trees.is_empty() && !trees.any(|t: (str, kicad_sexpr.Tree)| same_lib(t.1.arg(0), lib)) {
+            report.push("Footprint of $reference changed: board footprint '${trees[0].1.arg(0)}', netlist footprint '$lib'.\n")
+        }
+        report.push("Processing symbol '$reference:${part_html(lib)}'.\n")
+        if !lib.is_empty() && !lib.contains(":") {
+            warnings += 1
+            report.push("Warning: $reference footprint '${part_html(lib)}' is missing a library name. Use the full 'Library:Footprint' format to avoid repeated update notifications.\n")
+        }
+        report.push(warned)
+        if replace && !asked.is_empty() { for m in matching { let _ = stale.insert(m.clone()) } } else { for m in matching { let _ = known_parts.insert(m.clone()) } }
+
+        // First the footprint of the design, then those of the variants.
+        let jobs: Vec<Job> = []
+        let base: Option<u64> = .None
+        for i in 0..trees.len() {
+            if base is .None && (if lib.is_empty() { true } else { !used.contains(trees[i].0) && same_lib(trees[i].1.arg(0), lib) }) { base = .Some(i) }
+        }
+        let other: Option<u64> = .None
+        if base is .None {
+            for i in 0..trees.len() {
+                let named = trees[i].1.arg(0)
+                if other is .None && !used.contains(trees[i].0) && !others.any(|o: str| same_lib(named, o)) { other = .Some(i) }
+            }
+        }
+        if base is .Some(i) { jobs.push(Job { id: trees[i].0.clone(), old: trees[i].1.clone(), fp: trees[i].1.clone(), fresh: false, stand_in: true }) }
+        else if other is .Some(i) {
+            let (id, was) = (trees[i].0.clone(), trees[i].1.clone())
+            let job = Job { id: id.clone(), old: was.clone(), fp: was.clone(), fresh: false, stand_in: true }
+            let (board_lib, known_as) = (was.arg(0), part_field_text(was, "Reference"))
+            if replace {
+                if imported_part(d, libs, lib, id, seen_by(d, c.actor, id) ?? "", 0) is .Some(new) {
+                    let (from, to) = (part_html(board_lib), part_html(lib))
+                    if !override && was.value("locked", 0) == "yes" {
+                        warnings += 1
+                        report.push("${if dry { "Cannot" } else { "Could not" }} change $known_as footprint from '$from' to '$to' (footprint is locked).\n")
+                    } else {
+                        fresh += 1
+                        report.push("${if dry { "Change" } else { "Changed" }} $known_as footprint from '$from' to '$to'.\n")
+                        if !dry {
+                            job.fp = with_variants(kicad_sexpr.tree(new) catch { _ => return refuse(BAD, "invalid footprint $reference") }, own_variants(was), d.version)
+                            job.fresh = true
                         }
-                        renames.insert(prev, name.clone())
                     }
+                } else {
+                    errors += 1
+                    report.push("Cannot update $reference (footprint '${part_html(lib)}' not found).\n")
                 }
-                changed = true
+            }
+            jobs.push(move job)
+        } else {
+            let id = fresh_id()
+            if imported_part(d, libs, lib, id, "", added.to_i64() * 10000000) is .Some(new) {
+                report.push("${if dry { "Add" } else { "Added" }} $reference (footprint '${part_html(lib)}').\n")
+                fresh += 1
+                added += 1
+                if !dry {
+                    let t = kicad_sexpr.tree(new) catch { _ => return refuse(BAD, "invalid footprint $reference") }
+                    jobs.push(Job { id, old: kicad_sexpr.atoms("footprint", []), fp: move t, fresh: true, stand_in: true })
+                }
+            } else {
+                errors += 1
+                report.push("Cannot add $reference (${if lib.is_empty() { "no footprint assigned" } else { "footprint '${part_html(lib)}' not found" }}).\n")
             }
         }
-        let updated = kicad_sexpr.Tree.List(move items)
-        if !link.is_empty() && updated.value("path", 0) != link {
-            updated = net_set(updated, "path", kicad_sexpr.strings("path", [link]))
+        let has_base = !jobs.is_empty()
+        for j in jobs { let _ = used.insert(j.id.clone()) }
+        for o in others {
+            let at: Option<u64> = .None
+            for i in 0..trees.len() { if at is .None && !used.contains(trees[i].0) && same_lib(trees[i].1.arg(0), o) { at = .Some(i) } }
+            if at is .Some(i) {
+                let _ = used.insert(trees[i].0.clone())
+                jobs.push(Job { id: trees[i].0.clone(), old: trees[i].1.clone(), fp: trees[i].1.clone(), fresh: false, stand_in: false })
+                continue
+            }
+            let id = fresh_id()
+            let .Some(new) = imported_part(d, libs, o, id, "", added.to_i64() * 10000000) else {
+                errors += 1
+                report.push("Cannot add $reference (footprint '${part_html(o)}' not found).\n")
+                continue
+            }
+            report.push("${if dry { "Add" } else { "Added" }} $reference (footprint '${part_html(o)}').\n")
+            fresh += 1
+            added += 1
+            if dry { continue }
+            let _ = used.insert(id.clone())
+            let t = kicad_sexpr.tree(new) catch { _ => return refuse(BAD, "invalid footprint $reference") }
+            jobs.push(Job { id, old: kicad_sexpr.atoms("footprint", []), fp: move t, fresh: true, stand_in: false })
+        }
+        let places: Vec<PartPlace> = []
+        let changes: Vec<bool> = []
+        for job in jobs {
+        let known_as = part_field_text(job.old, "Reference")
+        let fp = job.fp.clone()
+        let told = part_passed_on(if job.stand_in { comp.clone() } else { as_variant(comp, asked, fp.arg(0), lib) }, fp, link, rules)
+        for l in told.lines { report.push("$l\n") }
+        if moving {
+            let want: Option<NetGroup> = if members.lookup(reference) is .Some(g) { .Some(NetGroup { id: groups[g].id.clone(), path: groups[g].path.clone(), name: groups[g].name.clone(), lib: groups[g].lib.clone(), members: [] }) } else { .None }
+            for l in part_group(mut board_groups, want, job.id, if dry { known_as.clone() } else { reference.clone() }, dry) { report.push("$l\n") }
+        }
+        let changed = job.fresh || told.changed
+        let items = told.fp.items()
+        let who = if dry { known_as.clone() } else { reference.clone() }
+        // KiCad goes through the pads by their ids.
+        let order: Vec<(str, u64)> = []
+        for j in 1..items.len() { if items[j].head() == "pad" { order.push((items[j].value("uuid", 0).lower(), j)) } }
+        order.sort()
+        let free: Set<str> = Set.new()
+        for spot in order {
+            let j = spot.1
+            let num = items[j].arg(0)
+            let prev = import_net_name(items[j], codes)
+            let (use, sort) = roles.lookup("$reference\n$num") ?? ("", "")
+            let was_free = items[j].value("pintype", 0).contains("no_connect")
+            for x in [("pinfunction", use.clone()), ("pintype", sort.clone())] {
+                if items[j].value(x.0, 0) == x.1 { continue }
+                items[j] = if x.1.is_empty() { items[j].without([x.0.clone()]) } else { net_set(items[j], x.0, kicad_sexpr.strings(x.0, [x.1.clone()])) }
+                changed = true
+            }
+            let copper = false
+            if items[j].find("layers") is .Some(l) { for x in l.items() { if x.text().ends_with(".Cu") { copper = true } } }
+            let wire: Option<str> = if num.is_empty() || !copper { .None } else { pins.lookup("$reference\n$num") }
+            let .Some(name) = wire else {
+                if !prev.is_empty() {
+                    report.push("${if dry { "Disconnect" } else { "Disconnected" }} $who pin ${part_html(num)}.\n")
+                    items[j] = items[j].without(["net"])
+                    changed = true
+                } else if copper && !num.is_empty() {
+                    warnings += 1
+                    report.push("No net found for component $who pad ${part_html(num)} (no pin ${part_html(num)} in symbol).\n")
+                }
+                continue
+            }
+            if if dry { was_free } else { sort.contains("no_connect") } {
+                // Free pads of one number do not share a net.
+                let base = name.clone()
+                let n: u64 = 1
+                while !free.insert(name.clone()) || (name != base && net_names.contains(name)) {
+                    name = "${base}_$n"
+                    n += 1
+                }
+            }
+            if prev == name { continue }
+            let field = kicad_sexpr.strings("net", [name.clone()])
+            if !codes.is_empty() {
+                let code = net_code(codes, name) ?? ""
+                if code.is_empty() {
+                    while codes.contains("$next") { next += 1 }
+                    code = "$next"
+                    codes.insert(code.clone(), name.clone())
+                    declarations.push("\n\t(net $code ${quoted(name)})")
+                }
+                field = .List([kicad_sexpr.atom("net"), kicad_sexpr.atom(code), kicad_sexpr.quoted(name)])
+            }
+            items[j] = net_set(items[j], "net", move field)
+            let called = part_html(kicad_doc.text_vars.unescaped(name))
+            if !d.net_seen.contains(name) && announced.insert(name.clone()) { report.push("Add net $called.\n") }
+            if prev.is_empty() {
+                report.push("${if dry { "Connect" } else { "Connected" }} $who pin ${part_html(num)} to $called.\n")
+            } else {
+                report.push("$reconnect $who pin ${part_html(num)} from ${part_html(kicad_doc.text_vars.unescaped(prev))} to $called.\n")
+                if !net_names.contains(prev) {
+                    if renames.lookup(prev) is .Some(other) && other != name {
+                        return refuse(UNIMPLEMENTED, "cannot assign routed copper after splitting $prev")
+                    }
+                    renames.insert(prev, name.clone())
+                }
+            }
             changed = true
         }
-        if comp.find("units") is .Some(units) {
-            let desired = import_units(units)
-            let prior = if updated.find("units") is .Some(current) { current.pretty() } else { "" }
-            if desired.pretty() != prior {
-                updated = net_set(updated, "units", move desired)
-                let verb = if dry { "Update" } else { "Updated" }
-                report.push("$verb $reference unit metadata.\n")
-                changed = true
+        let grouped = part_grouped(comp, .List(move items), rules)
+        for l in grouped.lines { report.push("$l\n") }
+        changed = changed || grouped.changed
+        // A dry run tells of the variants as the footprint is now, like KiCad.
+        places.push(PartPlace { fp: if dry { job.fp.clone() } else { grouped.fp.clone() }, had: own_variants(job.fp), stand_in: job.stand_in })
+        changes.push(changed)
+        }
+        if jobs.is_empty() { continue }
+        if d.version < VARIANTS_SINCE && !asked.is_empty() { lost_variants = true }
+        if d.version < VARIANTS_SINCE { asked = [] }
+        let (done, said) = variants_applied(asked, places, lib, rules)
+        for l in said { report.push("$l\n") }
+        if !dry && has_base {
+            let updated = done[0].clone()
+            let pads: Set<str> = Set.new()
+            for x in updated.items() { if x.head() == "pad" { let _ = pads.insert(x.arg(0)) } }
+            for pin in numbers.lookup(reference) ?? [] {
+                if pin.is_empty() { errors += 1; missing.push("Symbol $reference has pins with no number.  These pins can not be matched to pads in ${part_html(updated.arg(0))}.\n") }
+                else if !pads.contains(pin) { errors += 1; missing.push("$reference pad ${part_html(pin)} not found in ${part_html(updated.arg(0))}.\n") }
             }
         }
-        if changed { edits.push(edit(d, id, .Some(updated.pretty().trim().clone()))) }
+        for i in 0..jobs.len() {
+            let gone = has_variant(done[i], dropped)
+            if !(changes[i] || !said.is_empty() || gone) { continue }
+            let text = if gone { without_variants(done[i], dropped).pretty() } else { done[i].pretty() }
+            edits.push(edit(d, jobs[i].id, .Some(text.trim().clone())))
+        }
     }
+    if moving { for l in groups_settled(mut board_groups, groups, rules) { report.push("$l\n") } }
     if refs.is_empty() { return refuse(BAD, "no components in netlist") }
     for id in existing {
         if used.contains(id) { continue }
         let .Some(old) = seen_by(d, c.actor, id) else { continue }
-        if uint(body, 5) != 0 && !old.contains("board_only") && (override || !old.contains("(locked yes)")) {
+        let fp = kicad_sexpr.tree(old) catch { _ => return refuse(BAD, "invalid footprint") }
+        let who = part_field_text(fp, "Reference")
+        // One whose part is there still belongs to it, if it is not one that a variant has no use for any more.
+        let stays = known_parts.contains(id)
+        let drop = !stays && (uint(body, 5) != 0 || stale.contains(id)) && !part_is_marked(fp, "board_only")
+        if drop && !override && fp.value("locked", 0) == "yes" {
+            warnings += 1
+            report.push("${if dry { "Cannot" } else { "Could not" }} remove unused footprint $who (footprint is locked).\n")
+            drop = false
+        }
+        if drop {
             edits.push(edit(d, id, .None))
-            report.push("Remove footprint $id.\n")
-        } else if !renames.is_empty() {
-            let fp = kicad_sexpr.tree(old) catch { _ => return refuse(BAD, "invalid footprint") }
+            if !dry && group_over(board_groups, id.lower()) is .Some(g) { group_left(mut board_groups[g], id.lower()) }
+            report.push("${if dry { "Remove" } else { "Removed" }} unused footprint $who.\n")
+            continue
+        }
+        let changed = has_variant(fp, dropped)
+        let now = if changed { without_variants(fp, dropped) } else { fp.clone() }
+        if !stays && now.find("path").is_some() { now = now.without(["path"]); changed = true }
+        if changed { edits.push(edit(d, id, .Some(now.pretty().trim().clone()))) }
+        if !renames.is_empty() {
             for pad in fp.items() {
                 if pad.head() == "pad" { let _ = kept.insert(import_net_name(pad, codes)) }
             }
@@ -273,21 +439,32 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
             for prev in renames.keys_view() { report.push("Removed unused net $prev.\n") }
         }
     }
-    if !dry && errors == 0 {
-        if rewired {
-            let prefix = "(eco_nets named_save"
-            if group.starts_with(prefix) { prefix = group[0..group.len()-1].clone() }
-            else if !group.is_empty() { prefix.push(group["(eco_nets".len()..group.len()-1]) }
-            let updated = "$prefix$declarations)"
+    report.push(missing)
+    if !dry {
+        for g in board_groups {
+            if !g.changed && !g.gone { continue }
+            if g.text is .None && group_text(g, d.version).is_none() { continue }
+            edits.push(edit(d, g.id, group_text(g, d.version)))
+        }
+        if d.version >= VARIANTS_SINCE {
+            if !list.is_empty() || !had.is_empty() { report.push("Updating design variants...\n") }
+            for l in listed { report.push("$l\n") }
+            if list != had { edits.push(edit(d, kicad_doc.section_id("variants"), if list.is_empty() { .None } else { .Some(pdoc_render_variants(list)) })) }
+        }
+        if !declarations.is_empty() {
+            // New nets take the next free numbers, and the board keeps its format, so that its KiCad can open it.
+            let prefix = if group.is_empty() { "(eco_nets " } else { "${group[0..group.len()-1]}\n\t" }
+            let updated = "$prefix${declarations.trim()})"
             if updated != group { edits.push(kicad_doc.raw(eco, updated)) }
         }
         if apply_edits(mut d, c, "ImportNetlist", move edits) is .Some(err) { return err }
     }
+    if lost_variants { report.push("Not stored: design variants. The board has format ${d.version}, which cannot hold them.\n") }
     report.push("\n\nTotal warnings: $warnings, errors: $errors.\n")
     let reply = std.bytes.Bytes.new()
     put_uint(mut reply, 1, errors)
     put_uint(mut reply, 2, warnings)
-    put_uint(mut reply, 3, added)
+    put_uint(mut reply, 3, fresh)
     put_text(mut reply, 4, report)
     good("kiapi.board.commands.ImportNetlistResponse", move reply)
 }

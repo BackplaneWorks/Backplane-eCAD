@@ -6,7 +6,7 @@ priv fn libops_call(kind: str) -> Call {
 }
 
 test "library_ops GetLibraryPluginTypes matches KiCad 17.4 counts and error" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
         let s = server("human")
         let .Some(r0) = dispatch_library_ops(s, libops_call("kiapi.backplane.GetLibraryPluginTypes"), []) else { assert false; return }
         assert r0.code == BAD && r0.words.contains("LT_SYMBOL or LT_FOOTPRINT")
@@ -24,7 +24,7 @@ test "library_ops GetLibraryPluginTypes matches KiCad 17.4 counts and error" {
 }
 
 test "library_ops ImportLibraryItems and DeleteLibraryItems for footprints and symbols" {
-    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
         let s = server("human")
         std.sys.Fs.make_dir_all("/proj/my.pretty")?
         std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
@@ -83,5 +83,173 @@ test "library_ops ImportLibraryItems and DeleteLibraryItems for footprints and s
         put_text(mut sdel, 3, "S_Test")
         let .Some(rsdel) = dispatch_library_ops(s, libops_call("kiapi.backplane.DeleteLibraryItems"), sdel.view_of()) else { assert false; return }
         assert rsdel.code == OK && uint(part(rsdel.body.view_of(), 1), 2) == LIS_DELETED
+    }
+}
+
+test "a library that cannot be read is never written over, and no name leads out of one" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        let s = server("human")
+        for d in ["/proj/my.pretty", "/proj/dir.kicad_symdir"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
+        std.sys.Fs.write("/proj/other.kicad_mod", std.bytes.of_str("mine"))?
+        std.sys.Fs.write("/proj/fp-lib-table", std.bytes.of_str(r#"(fp_lib_table (version 7) (lib (name "MyFP")(type "KiCad")(uri "${KIPRJMOD}/my.pretty")(options "")(descr "")))"#))?
+        std.sys.Fs.write("/proj/sym-lib-table", std.bytes.of_str(r#"(sym_lib_table (version 7) (lib (name "MySym")(type "KiCad")(uri "${KIPRJMOD}/my.kicad_sym")(options "")(descr "")) (lib (name "MyDir")(type "KiCad")(uri "${KIPRJMOD}/dir.kicad_symdir")(options "")(descr "")))"#))?
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_PCB)
+        put_text(mut open_req, 2, "/proj/demo.kicad_pcb")
+        let _ = open_document(mut s, open_req.view_of())
+        let ask = libops_import_request(1, r#"(kicad_symbol_lib (version 20241209) (symbol "New" (in_bom yes)))"#, "MySym")
+        let drop = libops_delete_request(1, "MySym", "Old")
+        let bad: Vec<Vec<u8>> = [std.bytes.of_str(r#"(kicad_symbol_lib (version 20241209) (symbol "Old" (in_bom yes))"#), std.bytes.of_str("(something_else)")]
+        let odd = std.bytes.of_str(r#"(kicad_symbol_lib (version 20241209) (symbol "Old" (property "Value" ""#)
+        odd.push(0xff)
+        for b in std.bytes.of_str("\")))") { odd.push(b) }
+        bad.push(odd)
+        for data in bad {
+            std.sys.Fs.write("/proj/my.kicad_sym", data)?
+            assert handle_import_library_items(s, ask.view_of()).code == BAD
+            assert handle_delete_library_items(s, drop.view_of()).code == BAD
+            assert std.sys.Fs.read("/proj/my.kicad_sym")? == data
+            // In a folder the file of that name, which holds something else.
+            std.sys.Fs.write("/proj/dir.kicad_symdir/New.kicad_sym", data)?
+            let r = handle_import_library_items(s, libops_import_request(1, r#"(kicad_symbol_lib (version 20241209) (symbol "New" (in_bom yes)))"#, "MyDir").view_of())
+            assert r.code == BAD && !r.words.is_empty()
+            assert std.sys.Fs.read("/proj/dir.kicad_symdir/New.kicad_sym")? == data
+        }
+        std.sys.Fs.write("/proj/my.kicad_sym", std.bytes.of_str(""))?
+        assert handle_import_library_items(s, ask.view_of()).code == OK
+        assert std.sys.Fs.read_text("/proj/my.kicad_sym")?.contains("New")
+
+        let out = handle_import_library_items(s, libops_import_request(2, r#"(footprint "../other" (version 20241229) (generator "x") (layer "F.Cu"))"#, "MyFP").view_of())
+        assert out.code == OK && std.sys.Fs.exists("/proj/my.pretty/.._other.kicad_mod")?
+        let gone = handle_delete_library_items(s, libops_delete_request(2, "MyFP", "../other").view_of())
+        assert gone.code == OK && !std.sys.Fs.exists("/proj/my.pretty/.._other.kicad_mod")?
+        assert std.sys.Fs.read_text("/proj/other.kicad_mod")? == "mine"
+    }
+}
+
+test "a copied symbol has its units renamed and stands alone, and its neighbours stay" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        let s = server("human")
+        std.sys.Fs.make_dir_all("/proj/dir.kicad_symdir")?
+        std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
+        std.sys.Fs.write("/proj/sym-lib-table", std.bytes.of_str(r#"(sym_lib_table (version 7) (lib (name "MySym")(type "KiCad")(uri "${KIPRJMOD}/my.kicad_sym")(options "")(descr "")) (lib (name "MyDir")(type "KiCad")(uri "${KIPRJMOD}/dir.kicad_symdir")(options "")(descr "")))"#))?
+        // One file of the folder with two symbols in it.
+        std.sys.Fs.write("/proj/dir.kicad_symdir/both.kicad_sym", std.bytes.of_str(r#"(kicad_symbol_lib (version 20241209) (symbol "A" (symbol "A_1_1" (pin passive line (number "9")))) (symbol "B" (symbol "B_1_1")))"#))?
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_PCB)
+        put_text(mut open_req, 2, "/proj/demo.kicad_pcb")
+        let _ = open_document(mut s, open_req.view_of())
+        let source = r#"(kicad_symbol_lib (version 20241209) (symbol "A" (property "Value" "A" (at 0 0 0)) (symbol "A_0_1") (symbol "A_1_1" (pin passive line (number "1")))) (symbol "AX" (extends "A") (property "Value" "AX" (at 0 0 0))))"#
+        for to in ["MySym", "MyDir"] {
+            let q = libops_import_request(1, source, to)
+            put_bool(mut q, 8, true)
+            for (old, new) in [("A", "A"), ("AX", "AY")] {
+                put_text(mut q, 6, old)
+                let e = std.bytes.Bytes.new()
+                put_text(mut e, 1, old)
+                put_text(mut e, 2, new)
+                put_message(mut q, 9, e)
+            }
+            let r = handle_import_library_items(s, q.view_of())
+            assert r.code == OK
+            for f in every(r.body.view_of(), 1) { assert uint(r.body.view_of()[f.from..f.to], 2) == LIS_SAVED }
+        }
+        let whole = std.sys.Fs.read_text("/proj/my.kicad_sym")?
+        assert whole.contains("\"AY_1_1\"") && whole.contains("\"AY_0_1\"") && whole.contains("\"A_1_1\"")
+        assert !whole.contains("extends") && !whole.contains("(symbol \"AX")
+        let both = std.sys.Fs.read_text("/proj/dir.kicad_symdir/both.kicad_sym")?
+        assert both.contains("(number \"1\"") && !both.contains("(number \"9\"") && both.contains("\"B_1_1\"")
+        assert !std.sys.Fs.exists("/proj/dir.kicad_symdir/A.kicad_sym")? && std.sys.Fs.read_text("/proj/dir.kicad_symdir/AY.kicad_sym")?.contains("\"AY_1_1\"")
+        // Deleting one of two leaves the other, and the last takes the file with it.
+        assert handle_delete_library_items(s, libops_delete_request(1, "MyDir", "A").view_of()).code == OK
+        assert std.sys.Fs.read_text("/proj/dir.kicad_symdir/both.kicad_sym")?.contains("\"B_1_1\"")
+        assert handle_delete_library_items(s, libops_delete_request(1, "MyDir", "B").view_of()).code == OK
+        assert !std.sys.Fs.exists("/proj/dir.kicad_symdir/both.kicad_sym")?
+    }
+}
+
+fn libops_import_request(typ: u64, words: str, to: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_uint(mut b, 1, typ)
+    put_text(mut b, 3, words)
+    put_text(mut b, 7, to)
+    b
+}
+
+fn libops_delete_request(typ: u64, from: str, name: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_uint(mut b, 1, typ)
+    put_text(mut b, 2, from)
+    put_text(mut b, 3, name)
+    b
+}
+
+test "SaveLibraryItems writes a new footprint in the format the library has already" {
+    for c in [("20240108", "20240108", ""), ("20241229", "20241229", ""), ("20261031", "20261031", ""), ("", "20261031", ""), ("20240108", "", "(layer \"User.12\")"), ("20241229", "20241229", "(layer \"User.12\")")] {
+        provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+            let s = server("human")
+            std.sys.Fs.make_dir_all("/proj/my.pretty")?
+            std.sys.write_text("/proj/demo.kicad_pcb", "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal)))")?
+            std.sys.write_text("/proj/fp-lib-table", r#"(fp_lib_table (version 7) (lib (name "L")(type "KiCad")(uri "${KIPRJMOD}/my.pretty")(options "")(descr "")))"#)?
+            if !c.0.is_empty() { std.sys.write_text("/proj/my.pretty/old.kicad_mod", "(footprint \"old\" (version ${c.0}) (generator \"pcbnew\") (layer \"F.Cu\"))")? }
+            let open_req = std.bytes.Bytes.new()
+            put_uint(mut open_req, 1, DOC_PCB)
+            put_text(mut open_req, 2, "/proj/demo.kicad_pcb")
+            let _ = open_document(mut s, open_req.view_of())
+            let on = if c.2.is_empty() { "(layer \"F.SilkS\")" } else { c.2 }
+            let sent = pack_footprint_from_mod("(footprint \"New\" (version 20261031) (generator \"pcbnew\") (layer \"F.Cu\") (fp_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) $on (uuid \"00000000-0000-4000-8000-000000000001\")) (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\") (uuid \"00000000-0000-4000-8000-000000000002\")))", "L", "New").get()?
+            let any = std.bytes.Bytes.new()
+            put_text(mut any, 1, "type.googleapis.com/kiapi.board.types.Footprint")
+            put_message(mut any, 2, sent)
+            let req = std.bytes.Bytes.new()
+            put_uint(mut req, 1, 2)
+            put_text(mut req, 2, "L")
+            put_message(mut req, 3, any)
+            let r = handle_save_library_items(s, req.view_of())
+            let row = part(r.body.view_of(), 1)
+            if c.1.is_empty() {
+                assert uint(row, 2) == LIS_FAILED && text(row, 5).contains("layer User.12") && !std.sys.Fs.exists("/proj/my.pretty/New.kicad_mod")?
+            } else {
+                assert uint(row, 2) == LIS_SAVED
+                let t = kicad_sexpr.tree(std.sys.Fs.read_text("/proj/my.pretty/New.kicad_mod")?)?
+                assert t.value("version", 0) == c.1 && t.find("pad").is_some() && t.find("fp_line").is_some()
+            }
+        }
+    }
+}
+
+test "the format of a footprint file is that of its version, not of a text that looks like one" {
+    for c in [("(footprint \"Part (version 20261031)\" (version 20240108) (x))", 20240108i64), ("(footprint \"a\\\"(version 1)\"\n\t(version\t20241229)", 20241229), ("(footprint x ( version\n 20260206 ))", 20260206),
+        ("(module old (layer F.Cu) (tedit 5A02FF57))", 0), ("(footprint \"x\" (versions 5) (version", 0), ("", 0)] { assert format_of(c.0) == c.1 }
+}
+
+test "ImportLibraryItems copies a newer footprint in the format the library has already" {
+    for c in [("20240108", "", "20240108"), ("20241229", "", "20241229"), ("20261031", "", "20261031"), ("", "", "20261031"), ("20240108", "(layer \"User.12\")", "")] {
+        provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+            let s = server("human")
+            std.sys.Fs.make_dir_all("/proj/my.pretty")?
+            std.sys.write_text("/proj/demo.kicad_pcb", "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal)))")?
+            std.sys.write_text("/proj/fp-lib-table", r#"(fp_lib_table (version 7) (lib (name "L")(type "KiCad")(uri "${KIPRJMOD}/my.pretty")(options "")(descr "")))"#)?
+            // Its name looks like a newer format, and it is too long for the first look.
+            if !c.0.is_empty() { std.sys.write_text("/proj/my.pretty/old.kicad_mod", "(footprint \"(version 20261031) ${"x".repeat(5000)}\" (version ${c.0}) (generator \"pcbnew\") (layer \"F.Cu\"))")? }
+            let open_req = std.bytes.Bytes.new()
+            put_uint(mut open_req, 1, DOC_PCB)
+            put_text(mut open_req, 2, "/proj/demo.kicad_pcb")
+            let _ = open_document(mut s, open_req.view_of())
+            let on = if c.1.is_empty() { "(layer \"F.SilkS\")" } else { c.1 }
+            let words = "(footprint \"New\" (version 20261031) (generator \"pcbnew\") (layer \"F.Cu\") (fp_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) $on (uuid \"00000000-0000-4000-8000-000000000001\")))"
+            for dry in [true, false] {
+                let q = libops_import_request(2, words, "L")
+                if dry { put_bool(mut q, 10, true) }
+                let r = handle_import_library_items(s, q.view_of())
+                let row = part(r.body.view_of(), 1)
+                if c.2.is_empty() {
+                    assert uint(row, 2) == LIS_FAILED && text(row, 5).contains("layer User.12")
+                } else { assert uint(row, 2) == if dry { LIS_WOULD_SAVE } else { LIS_SAVED } }
+                assert std.sys.Fs.exists("/proj/my.pretty/New.kicad_mod")? == (!dry && !c.2.is_empty())
+            }
+            if !c.2.is_empty() { assert format_of(std.sys.Fs.read_text("/proj/my.pretty/New.kicad_mod")?) == (std.num.parse_i64(c.2) ?? 0) }
+        }
     }
 }

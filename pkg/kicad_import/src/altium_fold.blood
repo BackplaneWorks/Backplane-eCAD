@@ -44,12 +44,12 @@ fn Pad.area(p: Pad, layer: i64, error: i64) -> kicad_plot.PolySet {
     let none: [bool; 4] = [false, false, false, false]
     let short = std.num.min(l.size.x, l.size.y)
     match l.look {
-        .Circle => out.circle(at, l.size.x / 2, error, 0),
+        .Circle => out.circle(at, l.size.x / 2, error, 16),
         .Box => out.slab(at, l.size, p.angle, 0, 0, 0, error),
         .Oval => {
             let off = if l.size.x > l.size.y { pt((l.size.x - l.size.y) / 2, 0) } else { pt(0, (l.size.y - l.size.x) / 2) }
             off = kicad_plot.spin_about(off, pt(0, 0), p.angle)
-            out.oval(minus(at, off), plus(at, off), short, error, 0)
+            out.oval(minus(at, off), plus(at, off), short, error, 16)
         }
         .Soft => out.soft(at, l.size, p.angle, nearest(l.ratio * short.to_f64()), 0.0, none, 0, error),
         .Cut => { let cut: [bool; 4] = [l.cuts & 1 != 0, l.cuts & 2 != 0, l.cuts & 8 != 0, l.cuts & 4 != 0]; out.soft(at, l.size, p.angle, nearest(l.ratio * short.to_f64()), l.chamfer, cut, 0, error) }

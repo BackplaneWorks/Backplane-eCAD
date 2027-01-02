@@ -76,7 +76,7 @@ fn AltPage.room(s: AltPage, from: [u64; 10], looks: [AltLook], mut m: SchMeasure
     e
 }
 
-fn alt_tree(s: str) -> kicad_sexpr.Tree fails { Broken } { kicad_sexpr.tree(s) catch { _ => fail broken("") } }
+fn alt_tree(s: str) -> kicad_sexpr.Tree fails { Broken } { kicad_sexpr.tree(s) catch { _ => fail unread("text in it cannot be written to a KiCad file") } }
 
 fn AltWire.text(w: AltWire) -> str {
     let head = match w.kind { 0 => "wire", 1 => "bus", _ => "polyline" }

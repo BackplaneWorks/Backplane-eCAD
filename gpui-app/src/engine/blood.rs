@@ -55,6 +55,8 @@ mod pair_gateways;
 mod nets;
 #[path = "align_grid.rs"]
 mod align_grid;
+#[path = "net_numbers.rs"]
+mod net_numbers;
 #[path = "sections.rs"]
 mod sections;
 #[path = "change_symbol.rs"]
@@ -109,6 +111,12 @@ mod sheet_figures;
 mod convert;
 #[path = "mend.rs"]
 mod mend;
+#[path = "late_places.rs"]
+mod late_places;
+#[path = "table_ids.rs"]
+mod table_ids;
+#[path = "older_words.rs"]
+pub(super) mod older_words;
 #[path = "via_stacks.rs"]
 pub mod via_stacks;
 #[path = "stitching.rs"]
@@ -289,6 +297,7 @@ pub(super) fn status(op: &str, code: i32) -> R<()> {
         KB_E_REFUSED => "edit refused".into(),
         KB_E_INVALID => NO_WAY.into(),
         KB_E_IO => "file I/O error".into(),
+        KB_E_LAYERS => "this board has more than 32 copper layers, the most a KiCad board can have".into(),
         _ => format!("status {code}"),
     };
     Err(format!("Blood {op}: {detail}"))
@@ -397,6 +406,8 @@ impl<T> From<T> for Lent<T> {
 #[derive(Default)]
 struct Doc {
     h: u64,
+    /// Read in other words than the file has, and what was left out for it.
+    reworded: Option<Option<String>>,
     fonts: board_text::Fonts,
     looks: look::Looks,
     legacy_dots: Option<bool>,
@@ -692,14 +703,22 @@ fn open_doc(path: &Path) -> R<Doc> {
         R::Ok(doc)
     };
     let mut doc = shown(h)?;
+    let mut anew = older_words::of_file(path).filter(|_| Stamp::of(path) == stamp);
+    if let Some((text, lost)) = &mut anew {
+        h = from_bytes(text.as_bytes())?;
+        doc = shown(h)?;
+        doc.reworded = Some(lost.take());
+    }
     // An item is edited by its id. Files out of scripts have items without.
     let nameless = |t: &Raw| (t.uuid_hi, t.uuid_lo) == (0, 0) && !matches!(t.kind, KB_ITEM_PIN | KB_ITEM_FIELD);
     if doc.items.iter().any(nameless)
-        && let Some(text) = fs::read_to_string(path).ok().as_deref().and_then(new_ids::filled)
+        && let Some(text) = anew.map(|a| a.0).or_else(|| fs::read_to_string(path).ok()).as_deref().and_then(new_ids::filled)
         && Stamp::of(path) == stamp
     {
         h = from_bytes(text.as_bytes())?;
+        let reworded = doc.reworded.take();
         doc = shown(h)?;
+        doc.reworded = reworded;
     }
     agents::offer(h, path, stamp);
     Ok(doc)
@@ -1775,7 +1794,7 @@ impl Doc {
                 .then(|| self.file_version().ok())
                 .flatten();
             pictures::turn_for(&mut n, *center, *degrees, board_version)?;
-            let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&n) } else { n.compact() };
+            let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&n) } else { sections::board_item(&n) };
             return status("turn", waited(|| unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }));
         }
         if let Edit::Rotate { center, degrees, .. } = edit
@@ -1786,7 +1805,7 @@ impl Doc {
             let mut n = self.expression(t)?;
             if n.all("image").next().is_some() {
                 board_edits::rotate_footprint_with(&mut n, *center, *degrees, self.file_version().ok())?;
-                let text = n.compact();
+                let text = sections::board_item(&n);
                 return status("turn", waited(|| unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }));
             }
         }
@@ -1797,7 +1816,7 @@ impl Doc {
                 if let Edit::Move { delta, .. } = edit {
                     drills::shift(&mut n, *delta);
                 }
-                let text = n.compact();
+                let text = sections::board_item(&n);
                 return status("move", waited(|| unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }));
             }
         }
@@ -2721,6 +2740,21 @@ impl Session for Doc {
     }
     fn mend_places(&mut self, actor: &str, path: &Path) -> R<Option<String>> {
         Doc::mend_places(self, actor, path)
+    }
+    fn mend_parts(&mut self, actor: &str) -> R<Option<(String, bool)>> {
+        Doc::mend_parts(self, actor)
+    }
+    fn mend_nets(&mut self, actor: &str, path: &Path) -> R<bool> {
+        Doc::mend_nets(self, actor, path)
+    }
+    fn mend_lines(&mut self, actor: &str, path: &Path) -> R<bool> {
+        Doc::mend_lines(self, actor, path)
+    }
+    fn mend_tables(&mut self, actor: &str, path: &Path) -> R<bool> {
+        Doc::mend_tables(self, actor, path)
+    }
+    fn mend_words(&mut self, actor: &str) -> R<Option<(u32, Option<String>)>> {
+        Doc::mend_words(self, actor)
     }
     fn board_version(&self) -> R<i64> {
         self.file_version()

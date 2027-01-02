@@ -10,7 +10,8 @@ test "CADSTAR overbar conversion matches KiCad ConvertToNewOverbarNotation" {
 test "CADSTAR schematic archive without root sheet reports KiCad error" {
     let raw = bytes_of("(CADSTARSCM (SCHEMATIC (NET N0 (CONN P0 P1 W0 SH0 (PATH (PT 0 0) (PT 1000 0))))))")
     let res = try {
-        let _ = read_cadstar_sch(raw, "empty.csa", "empty")?
+        let told: Vec<str> = []
+        let _ = read_cadstar_sch(raw, "empty.csa", "empty", mut told)?
         "ok"
     } catch {
         Broken { what } => what
@@ -66,7 +67,8 @@ test "CADSTAR schematic archive single-sheet resistor and wire" {
   )
  )
 )"#
-    let d = read_cadstar_sch(bytes_of(csa), "sample.csa", "sample")?
+    let told: Vec<str> = []
+    let d = read_cadstar_sch(bytes_of(csa), "sample.csa", "sample", mut told)?
     assert d.sheets.len() == 1
     assert d.parts.len() == 1 && d.parts[0].name == "TEST_RES_1K"
     assert d.warnings.len() == 1 && d.warnings[0].contains("CADSTAR fonts are different")
@@ -121,7 +123,8 @@ test "CADSTAR multi-sheet global labels, power symbols, and pin renumbering" {
   (NET N0 (SIGNAME "VNEG") (TERM P0 SYM0 1) (TERM P1 SYM1 1 (SIGLOC TC1 (PT 1000000 1000000))))
  )
 )"#
-    let d = read_cadstar_sch(bytes_of(csa), "multi.csa", "multi")?
+    let told: Vec<str> = []
+    let d = read_cadstar_sch(bytes_of(csa), "multi.csa", "multi", mut told)?
     // Synthetic root + 2 orphan sheets
     assert d.sheets.len() == 3
     assert d.sheets[1].file == "multi_01.kicad_sch" && d.sheets[2].file == "multi_02.kicad_sch"
@@ -150,7 +153,8 @@ test "a CADSTAR block becomes a sheet whose pin and label carry the net's name" 
   (NET N1 (SIGNUM 7) (DANGLER D1 TC1 SH1 (PT 2032000 2032000)))
  )
 )"#
-    let d = read_cadstar_sch(bytes_of(csa), "h.csa", "h")?
+    let told: Vec<str> = []
+    let d = read_cadstar_sch(bytes_of(csa), "h.csa", "h", mut told)?
     assert d.sheets.len() == 2 && d.sheets[1].file == "h_02.kicad_sch"
     let (pins, buses): (u64, u64) = (0, 0)
     for it in d.sheets[0].items {

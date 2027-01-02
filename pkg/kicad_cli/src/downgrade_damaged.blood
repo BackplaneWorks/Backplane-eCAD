@@ -16,7 +16,42 @@ priv fn read_loose(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(loose_text(bytes))
 }
 
-priv fn closed_line(path: str) -> str { "Error: can't open file '$path' (error 13: Permission denied)" }
+priv fn closed_line(path: str) -> str { "Error: can't open file '$path' (${if std.os.windows() { "error 5: Access is denied." } else { "error 13: Permission denied" }})" }
+
+/// What KiCad says when it cannot copy the file `name` from the folder `dir` to the folder `to`. Windows copies it in one go and names both.
+priv fn uncopied_line(dir: str, to: str, name: str) -> str {
+    if std.os.windows() { "Error: Failed to copy the file '$dir/$name' to '$to/$name' (error 5: Access is denied.)" } else { closed_line("$dir/$name") }
+}
+
+/// Whether KiCad says nothing more on that channel once it told of a file that it could not open: on Linux alone.
+priv fn falls_silent() -> bool { !std.os.windows() && !std.os.macos() }
+
+/// `text` with the full paths in it as KiCad shows them on Windows. A path ends with its line at the latest, and no words after one have a slash.
+priv fn native_paths(text: str) -> str { if std.os.windows() { backslashed(text) } else { text.clone() } }
+
+/// The name of a file in a project, as KiCad shows it.
+priv fn native_name(name: str) -> str { if std.os.windows() { name.replace("/", "\\") } else { name.clone() } }
+
+priv fn backslashed(text: str) -> str {
+    let out = ""
+    for line in text.split("\n") {
+        let at = line.len()
+        for i in 0..line.len() {
+            if i > 0 && !(line.byte(i - 1) is ' ' | '\'') { continue }
+            let rest = line[i..line.len()].clone()
+            if kicad_cli.paths.absolute(rest) && (!rest.starts_with("/") || rest.starts_with("//")) { at = i; break }
+        }
+        let tail = line[at..line.len()].clone()
+        out.push("${line[0..at]}${tail.replace("/", "\\")}\n")
+    }
+    out[0..out.len() - 1].clone()
+}
+
+test "full paths are shown with backslashes" {
+    assert backslashed("Unable to open C:/a b/it's/x.kicad_sch for reading.") == "Unable to open C:\\a b\\it's\\x.kicad_sch for reading."
+    assert backslashed("Error exporting 'd:/p.kicad_pcb'.\nin '//host/share/p', line 1, offset 2.") == "Error exporting 'd:\\p.kicad_pcb'.\nin '\\\\host\\share\\p', line 1, offset 2."
+    for same in ["", "a/b and /c", "and/or C: x"] { assert backslashed(same) == same }
+}
 
 /// How long the sign is that begins with the backslash at `at`: a letter, a number in hex or octal, or the backslash alone.
 priv fn sign_length(bytes: [u8], at: u64) -> u64 {
@@ -76,6 +111,10 @@ priv fn torn(bytes: [u8], board: bool, sheet: bool = false) -> Option<(str, u64,
 /// Texts of a library that KiCad takes for empty when they are not UTF-8, by their list and their place in it. Each was
 /// measured (test/parity/project_downgrade_rest.py).
 priv const LIBRARY_EMPTIED: str = " footprint#1 generator#1 generator_version#1 property#2 unit_name#1 text#1 name#1 number#1 fp_text#2 group#1 pad#1 "
+/// The same in a footprint, where an empty one is a layer that is not there, no id, or a field without a name.
+priv const FOOTPRINT_EMPTIED: str = " layer#1 layers#1 layers#2 layers#3 uuid#1 members#1 members#2 members#3 property#1 "
+/// And in a symbol library.
+priv const SYMBOL_EMPTIED: str = " symbol#1 extends#1 alternate#1 property#1 "
 /// The same as if the whole list were not there.
 priv const LIBRARY_DROPPED: str = " descr#1 tags#1 model#1 net_tie_pad_groups#1 "
 
@@ -110,11 +149,12 @@ priv fn library_letters(bytes: [u8]) -> Option<str> {
         if open[last].1.is_empty() { open[last].1 = word ?? return .None; continue }
         open[last].2 += 1
         if word is .Some(_) || gone.is_some() { continue }
-        let place = " ${open[last].1}#${open[last].2} "
+        let place = " ${open[last].1}#${std.num.min(open[last].2, 3)} "
+        let shelf = open[0].1 == "footprint" || open[0].1 == "kicad_footprint_lib"
         if LIBRARY_DROPPED.contains(place) {
             out.push_bytes(bytes[kept..open[last].0])
             gone = .Some(open[last].0)
-        } else if LIBRARY_EMPTIED.contains(place) {
+        } else if LIBRARY_EMPTIED.contains(place) || (if shelf { FOOTPRINT_EMPTIED } else { SYMBOL_EMPTIED }).contains(place) {
             out.push_bytes(bytes[kept..from])
             out.push_str("\"\"")
             kept = at
@@ -155,7 +195,15 @@ priv fn open_drawing(path: str, shown: str) -> Opened needs { std.sys.Fs } fails
         if path.ends_with(".kicad_sch") { let wrong = sheet_stop(text, shown); if !wrong.is_empty() { return Opened { wrong } } }
         if kicad_cli.kicad_text.closed_at(text) is .Some(end) { return Opened { text: text[0..end].clone() } }
     }
-    if path.ends_with(".kicad_sym") || path.ends_with(".kicad_mod") { if library_letters(bytes) is .Some(text) { return Opened { text: text } } }
+    if path.ends_with(".kicad_sym") || path.ends_with(".kicad_mod") { if library_letters(bytes) is .Some(text) {
+        if !path.ends_with(".kicad_sym") { return Opened { text: text } }
+        // The place KiCad gives is that in the file as it is.
+        match kicad_cli.upgrade.symbol_stop(bytes) {
+            .Fine => return Opened { text: text }
+            .At(got, line, column) => return Opened { wrong: "Expecting symbol, generator, or generator_version. Got ''$got'' in '$shown', line $line, offset $column." }
+            .Unclear => {}
+        }
+    } }
     let .Some(why) = torn(bytes, path.ends_with(".kicad_pcb"), path.ends_with(".kicad_sch")) else { fail refuse("a file that cannot be read") }
     Opened { wrong: "${why.0} in '$shown', line ${why.1}, offset ${why.2}." }
 }
@@ -179,7 +227,8 @@ priv fn with_letter(s: str) -> Vec<u8> {
 
 test "texts of a library that are not UTF-8 are emptied or left out" {
     assert (library_letters(with_letter("(footprint \"X\" (descr \"~\") (property \"V\" \"a~\" (at 0 0)) (pad \"~\" smd)) more")) ?? "") == "(footprint \"X\"  (property \"V\" \"\" (at 0 0)) (pad \"\" smd))"
-    assert library_letters(with_letter("(footprint \"X\" (layer \"~\"))")).is_none() && library_letters(with_letter("(footprint \"X\" (descr \"~\")")).is_none()
+    assert (library_letters(with_letter("(footprint \"X\" (layer \"~\"))")) ?? "") == "(footprint \"X\" (layer \"\"))"
+    assert library_letters(with_letter("(kicad_symbol_lib (thing \"~\"))")).is_none() && library_letters(with_letter("(footprint \"X\" (descr \"~\")")).is_none()
     assert library_letters(bytes_of("")).is_none() && library_letters(bytes_of("\n  \n")).is_none()
 }
 

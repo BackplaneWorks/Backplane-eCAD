@@ -22,6 +22,8 @@ pub(super) struct Batch {
     pub join: bool,
     /// Boards only: new pieces by their UUID, and the item that each was a part of. They go into its group.
     pub born: Vec<(String, u64)>,
+    /// Boards only: a repair, where nothing moves. The teardrops stay as they are.
+    pub still: bool,
     /// Boards only: `made` is turned about this point once it is written.
     pub turn: Option<(XY, f64)>,
     /// Sheets only: those of `put` that edits right after this one turn, and where they come to be then.
@@ -434,7 +436,15 @@ pub(super) fn flip_footprint_with(fp: &mut Sexpr, x: f64, copper: usize, board_v
     } else {
         map_angle(fp, half);
     }
+    // A point goes along but keeps its layer.
+    let kept: Vec<_> = fp.all("point").map(|p| p.get("layer").cloned()).collect();
     flip_layers(fp, copper);
+    let points = fp.items_mut().iter_mut().filter(|c| c.key() == "point");
+    for (point, layer) in points.zip(kept) {
+        if let Some(layer) = layer {
+            point.set(layer);
+        }
+    }
     let up = |p: XY| [p[0], -p[1]];
     for c in fp.items_mut().iter_mut().filter(|c| !c.items().is_empty()) {
         match c.key().to_string().as_str() {
@@ -464,18 +474,16 @@ pub(super) fn flip_footprint_with(fp: &mut Sexpr, x: f64, copper: usize, board_v
             }
             "fp_text_box" => {
                 map_points(c, &up);
-                let mut new_angle = 0.;
-                if let Some(a) = c.get_mut("angle") {
-                    new_angle = -a.num(0).unwrap_or(0.);
-                    let v = turned(new_angle);
-                    a.items_mut()[1] = v;
+                // Unlike a text, a box is read from the other side: a half turn more.
+                let angle = half(c.get("angle").and_then(|a| a.num(0)).unwrap_or(0.)).rem_euclid(360.);
+                c.items_mut().retain(|c| c.key() != "angle");
+                if angle != 0. {
+                    let before = c.items().iter().position(|n| n.key() == "layer").unwrap_or(c.items().len());
+                    c.items_mut().insert(before, list("angle", [num(angle)]));
                 }
                 flip_text(c);
-                if keeps_upright_flip(c, new_angle) {
-                    c.items_mut().retain(|c| c.key() != "render_cache");
-                } else if let Some(rc) = c.get_mut("render_cache") {
-                    update_render_cache_angle(rc, |a| -a);
-                }
+                // The letters are drawn anew.
+                c.items_mut().retain(|c| c.key() != "render_cache");
             }
             "barcode" => plates::flip(c),
             // Moved already. Its text goes round with the footprint. KiCad 17.4 turns the height of a horizontal
@@ -1172,23 +1180,7 @@ impl Doc {
         if name.is_empty() || name.chars().any(char::is_control) {
             return Err("A new net needs a name".into());
         }
-        if !self.has_net(name) && self.file_version()? < super::fill::NAMED_NETS_SINCE {
-            return Err("This board is in an older format. Use Upgrade File Format before you add nets".into());
-        }
         Ok(())
-    }
-    /// Boards from before KiCad 10 number their nets; writing names into one would mix the two.
-    pub(super) fn named_nets(&self) -> R<()> {
-        let Some(t) = self.items.iter().find(|t| t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE))
-        else {
-            return Ok(());
-        };
-        match self.expression(*t)?.get("net").and_then(|n| n.items().get(1)) {
-            Some(Sexpr::Atom(a)) if !a.starts_with('"') => {
-                Err("This board is in an older format. Use Upgrade File Format before you add nets".into())
-            }
-            _ => Ok(()),
-        }
     }
 
     /// The edits this module knows, or `None` for the others.
@@ -1457,6 +1449,9 @@ impl Doc {
                 self.known_layer(layer)?;
                 let mut n = plates::make(layer, *what, *ends, text, *height, *pen, *width, *cells)?;
                 crate::editors::text_style::follow(&mut n, &self.board_defaults());
+                let version = self.file_version()?;
+                footprint_format::holds(&n, "kicad_pcb", version)?;
+                footprint_format::lighten(&mut n, version);
                 batch.put.push(n);
             }
             Edit::Plate { what, ends, text, height, width, cells, .. } if self.kind == KB_DOC_SCHEMATIC => {
@@ -1598,6 +1593,7 @@ impl Doc {
     /// `keys` are the ids of what is put, in the same order.
     pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, mut batch: Batch, mut keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
         let a = api();
+        let nets = self.number_nets(&mut batch.put)?;
         if self.kind == KB_DOC_BOARD && batch.put.iter().any(|n| n.key() == "zone") {
             self.prepare_zones(&mut batch.put)?;
         }
@@ -1673,6 +1669,9 @@ impl Doc {
             for t in &batch.gone {
                 status("delete", waited(|| unsafe { a.kb_tx_delete(self.h, tx, t.uuid_hi, t.uuid_lo) }))?;
             }
+            if let Some(((hi, lo), text)) = &nets {
+                status("nets", waited(|| unsafe { a.kb_tx_put(self.h, tx, *hi, *lo, text.as_ptr(), text.len()) }))?;
+            }
             for (n, &(hi, lo)) in batch.put.iter().zip(&keys) {
                 let text = text(n);
                 status("write", waited(|| unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) }))?;
@@ -1680,7 +1679,9 @@ impl Doc {
             for ((hi, lo), by, x, y) in turns {
                 status("turn", waited(|| unsafe { a.kb_tx_rotate(self.h, tx, hi, lo, by, x, y) }))?;
             }
-            self.stage_drops(tx)?;
+            if !batch.still {
+                self.stage_drops(tx)?;
+            }
             status("commit", waited(|| unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) }))
         })();
         if let Err(e) = staged {
@@ -1913,9 +1914,6 @@ impl Doc {
             }
             "Net" if kind == "zone" && !zone_settings::has_net(n) => return Err("Only a zone of copper that is no thieving has a net".into()),
             "Net" => {
-                if kind != "zone" {
-                    self.named_nets()?;
-                }
                 if value.is_empty() {
                     n.items_mut().retain(|c| c.key() != "net");
                 } else {
@@ -2297,19 +2295,13 @@ pub(super) fn set_footprint_angle_with(fp: &mut Sexpr, angle: f64, board_version
     }
     for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "fp_text" | "fp_text_box")) {
         if c.key() == "fp_text_box" {
-            let new_angle = if let Some(a) = c.get_mut("angle") {
-                let next = a.num(0).unwrap_or(0.) + by;
-                a.items_mut()[1] = turned(next);
-                next
-            } else {
-                by
-            };
-            if keeps_upright_flip(c, new_angle) || origin.is_none() {
-                c.items_mut().retain(|c| c.key() != "render_cache");
-            } else if let (Some(origin), Some(rc)) = (origin, c.get_mut("render_cache")) {
-                let rot = rotate_ccw(origin, by);
-                map_render_cache(rc, &rot);
-                update_render_cache_angle(rc, |a| a + by);
+            // Its angle is that in the footprint, which stays; its saved letters lie on the board.
+            match (origin, c.get_mut("render_cache")) {
+                (Some(origin), Some(rc)) => {
+                    map_render_cache(rc, &rotate_ccw(origin, by));
+                    update_render_cache_angle(rc, |a| a + by);
+                }
+                _ => c.items_mut().retain(|c| c.key() != "render_cache"),
             }
             continue;
         }

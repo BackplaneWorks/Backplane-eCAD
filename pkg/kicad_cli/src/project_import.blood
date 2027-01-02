@@ -275,9 +275,15 @@ fn make_netclass_json(nc: kicad_import.ProNetClass, template: std.json.Value) ->
     if nc.microvia_diameter >= 0 { obj = obj_set_sorted(obj, "microvia_diameter", nm_to_json(nc.microvia_diameter)) }
     if nc.microvia_drill >= 0 { obj = obj_set_sorted(obj, "microvia_drill", nm_to_json(nc.microvia_drill)) }
     if nc.track_width >= 0 { obj = obj_set_sorted(obj, "track_width", nm_to_json(nc.track_width)) }
-    if nc.via_diameter >= 0 { obj = obj_set_sorted(obj, "via_diameter", nm_to_json(nc.via_diameter)) }
+    // Below nothing is a size too; only -1 says there is none.
+    if nc.via_diameter != -1 { obj = obj_set_sorted(obj, "via_diameter", nm_to_json(nc.via_diameter)) }
     if nc.via_drill >= 0 { obj = obj_set_sorted(obj, "via_drill", nm_to_json(nc.via_drill)) }
     obj
+}
+
+/// The nets that a pattern names: itself, or those of a bus and of the buses in it.
+fn spelled_out(pattern: str, mut out: Vec<str>) {
+    if eeschema.erc.bus_parts(pattern) is .Some(members) { for m in members { spelled_out(m, mut out) } } else { out.push(pattern.clone()) }
 }
 
 fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str = "") -> str {
@@ -362,8 +368,8 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
                 let parr = std.buf.new<std.json.Value>()
                 let seen_pat: Set<str> = Set.new()
                 for (pat, cls) in ps.patterns {
-                    let mems = eeschema.erc.bus_members(pat)
-                    if mems.is_empty() { mems.push(pat.clone()) }
+                    let mems: Vec<str> = []
+                    spelled_out(pat, mut mems)
                     for m in mems {
                         let key = "$m\n$cls"
                         if seen_pat.contains(key) { continue }
@@ -583,23 +589,23 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         let a = args[i]
         i += 1
         if a == "-h" || a == "--help" {
-            kicad_cli.import_job.say(USAGE)
+            kicad_cli.paths.console(USAGE)
             return 0
         } else if a == "-o" || a == "--output" {
-            if i >= args.len() { std.sys.Stdio.eprintln("Missing value for $a"); return 1 }
+            if i >= args.len() { kicad_cli.paths.console_error("Missing value for $a"); return 1 }
             output_arg = args[i].clone()
             i += 1
         } else if a.starts_with("--output=") {
             output_arg = a[9..a.len()].clone()
         } else if a == "--layer-map" {
-            if i >= args.len() { std.sys.Stdio.eprintln("Missing value for $a"); return 1 }
+            if i >= args.len() { kicad_cli.paths.console_error("Missing value for $a"); return 1 }
             layer_map = args[i].clone()
             i += 1
         } else if a.starts_with("--layer-map=") {
             layer_map = a[12..a.len()].clone()
         } else if a == "--altium-project" {
             // Ours: KiCad's command line reads no PrjPcb, only its editor does.
-            if i >= args.len() { std.sys.Stdio.eprintln("Missing value for $a"); return 1 }
+            if i >= args.len() { kicad_cli.paths.console_error("Missing value for $a"); return 1 }
             altium_project = full_path(kicad_cli.paths.portable(args[i]))
             i += 1
         } else if a.starts_with("-") {
@@ -609,21 +615,21 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         }
     }
     if inputs.is_empty() {
-        std.sys.Stdio.eprintln("At least one input file is required")
+        kicad_cli.paths.console_error("At least one input file is required")
         return 1
     }
 
     if !layer_map.is_empty() {
         let lm_text = std.sys.Fs.read_text(kicad_cli.paths.portable(layer_map)) catch { std.Malformed { .. } => return 254, _ => {
-            std.sys.Stdio.eprintln("Could not open layer map file '$layer_map'")
+            kicad_cli.paths.console_error("Could not open layer map file '$layer_map'")
             return 1
         } }
         let v = std.json.Value.parse(lm_text) catch { _ => {
-            std.sys.Stdio.eprintln("Layer map file '$layer_map' is not valid JSON")
+            kicad_cli.paths.console_error("Layer map file '$layer_map' is not valid JSON")
             return 1
         } }
         if validate_layer_map(v, layer_map) is .Some(wrong) {
-            std.sys.Stdio.eprintln(wrong)
+            kicad_cli.paths.console_error(wrong)
             return 1
         }
     }
@@ -655,7 +661,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
 
     if !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch { _ => {
-            std.sys.Stdio.eprintln("Could not create output directory: $dir")
+            kicad_cli.paths.console_error("Could not create output directory: $dir")
             return 4
         } }
     }
@@ -665,7 +671,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         let p = full_path(raw_in)
         let there = (try std.sys.Fs.stat(p)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
         if !there {
-            std.sys.Stdio.eprintln("Input file not found: '$raw_in'")
+            kicad_cli.paths.console_error("Input file not found: '$raw_in'")
             return 3
         }
         let data = std.sys.Fs.read(p) catch { _ => return 254 }
@@ -757,7 +763,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
                     accepted = true
                 }
             } else {
-                kicad_cli.import_job.say("No PCB importer recognizes the file format of '$raw_in'\n")
+                kicad_cli.paths.console("No PCB importer recognizes the file format of '$raw_in'\n")
             }
         }
 
@@ -768,7 +774,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
             let (src, meta, look) = kicad_cli.sch_import.run_project(sargs.view_of(), beside.view_of())
             if src == 254 {
                 if accepted {
-                    kicad_cli.import_job.say("No schematic importer recognizes the file format of '$raw_in'\n")
+                    kicad_cli.paths.console("No schematic importer recognizes the file format of '$raw_in'\n")
                 } else {
                     return 254
                 }
@@ -784,9 +790,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
 
         if accepted { continue }
         if have_board && have_sch {
-            std.sys.Stdio.eprintln("Could not import '$raw_in': a board and a schematic have already been imported for this project")
+            kicad_cli.paths.console_error("Could not import '$raw_in': a board and a schematic have already been imported for this project")
         } else {
-            std.sys.Stdio.eprintln("No board or schematic importer recognizes the file: $raw_in")
+            kicad_cli.paths.console_error("No board or schematic importer recognizes the file: $raw_in")
         }
         ret = 3
         break
@@ -803,7 +809,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
     }
 
     if ret == 0 && !have_board && !have_sch {
-        std.sys.Stdio.eprintln("No inputs could be imported")
+        kicad_cli.paths.console_error("No inputs could be imported")
         ret = 3
     }
 
@@ -875,14 +881,14 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         }
         if have_sch { pro_txt = apply_look(pro_txt, sch_look) }
         kicad_cli.paths.save_bytes(pro_path, std.bytes.of_str(pro_txt)) catch { _ => {
-            std.sys.Stdio.eprintln("Failed to write project file: $pro_path")
+            kicad_cli.paths.console_error("Failed to write project file: $pro_path")
             return 4
         } }
         if !has_existing_prl {
             let prl_txt = render_prl(prl_leaf)
             kicad_cli.paths.save_bytes(prl_path, std.bytes.of_str(prl_txt)) catch { _ => {} }
         }
-        kicad_cli.import_job.say("Created project '$pro_path'\n")
+        kicad_cli.paths.console("Created project '$pro_path'\n")
     }
     ret
 }

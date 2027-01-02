@@ -1,0 +1,399 @@
+namespace kicad_import
+
+// Footprint libraries of Altium (.PcbLib), and those packed in an integrated library (.IntLib).
+// A footprint has the records of a board, all in one stream, and is read here as a board's only component.
+
+/// A copper layer of a library stands for itself: the first inner one of Altium is KiCad's In1.
+fn library_board() -> Board {
+    let b = Board.new()
+    b.copper = 32
+    b.parts = 1
+    b.thick = 1600000
+    let all = copper_of(32)
+    for i in 0..all.len() { b.enabled.put(all[i]); b.spots.insert(all[i], i) }
+    b
+}
+
+/// What KiCad makes of the library's mechanical layers.
+fn Board.library_layers(mut b: Board, tiers: [Tier]) {
+    for t in tiers {
+        if !is_mechanical(t.id) || b.layers.contains(t.id) { continue }
+        if !t.used { b.layers.insert(t.id, LOST); continue }
+        let k = b.layer_of_kind(t.kind)
+        if k >= 0 { b.layers.insert(t.id, k) }
+    }
+}
+
+/// The footprints of a library: each one's folder in the file and its name, by the name in the library's list.
+fn library_folders(file: Compound) -> Map<str, (str, str)> fails { Broken } {
+    let out: Map<str, (str, str)> = Map.new()
+    for f in file.folders {
+        if f.contains("\\") { continue }
+        let .Some(d) = file.stream_strict("$f\\Parameters")? else { continue }
+        let r = Reader { d }
+        let p = r.props()
+        let shown = p.unicode("PATTERN")
+        out.insert(lower(p.text("PATTERN", "")), (f.clone(), shown))
+    }
+    out
+}
+
+/// The library's 3D models that have a file, by id: the name and the packed file.
+fn library_models(file: Compound) -> Map<str, (str, str)> fails { Broken } {
+    let out: Map<str, (str, str)> = Map.new()
+    let .Some(d) = file.stream_strict("Library\\Models\\Data")? else { return out }
+    let r = Reader { d }
+    let i: u64 = 0
+    while r.left() >= 4 {
+        let m = read_model(mut r)?
+        let stream = "Library\\Models\\$i"
+        i += 1
+        if file.has(stream) && !out.contains(m.id) { out.insert(m.id.clone(), (m.name.clone(), stream)) }
+    }
+    out
+}
+
+/// Every footprint of an Altium library, as KiCad would save it. What `unread` fails with is left to KiCad where there is one.
+pub fn read_altium_footprints(file: Compound, mut pens: Pens) -> Vec<Item> needs { std.sys.Fs } fails { Broken } {
+    let .Some(d) = file.stream_strict("Library\\Data")? else { fail broken("File not found: 'Library\\Data'.") }
+    let r = Reader { d }
+    let p = r.props()
+    if p.none() { fail broken("Library stream has no properties!") }
+    let tiers = read_tiers(p)
+    let folders = library_folders(file)?
+    let count = r.uint(4)
+    let whole = folders.len() >= count
+    if !whole { count = folders.len() }
+    let names: Vec<(str, str)> = []
+    for _ in 0..count {
+        r.sub()
+        let listed = r.text()
+        if r.bad { fail broken("Library\\Data stream was not parsed correctly") }
+        let .Some(found) = folders.lookup(lower(listed)) else { fail broken("Component name not found: '$listed'") }
+        names.push(found)
+        r.end_sub()
+    }
+    if r.bad { fail broken("Library\\Data stream was not parsed correctly") }
+    if whole && r.left() != 0 { fail broken("Library\\Data stream is not fully parsed") }
+    let models = library_models(file)?
+    let out: Vec<Item> = []
+    for n in names { out.push(library_footprint(file, n.0, n.1, tiers, models, mut pens)?) }
+    out
+}
+
+/// The libraries packed in an integrated one, whose streams begin with a byte that says whether they are packed.
+pub fn altium_parts(file: Compound, folder: str) -> Vec<Compound> fails { Broken } {
+    let names: Vec<str> = []
+    for path in file.places.keys() {
+        let at = path.find("\\") catch { _ => continue }
+        if lower(path[0..at]) == lower(folder) && !path[at + 1..path.len()].contains("\\") { names.push(path.clone()) }
+    }
+    names.sort()
+    let out: Vec<Compound> = []
+    for n in names {
+        let .Some(d) = file.stream_strict(n)? else { continue }
+        if d.is_empty() || (d[0] != 0 && d[0] != 2) { continue }
+        let data: Vec<u8> = d[1..d.len()].to_vec()
+        if d[0] == 2 {
+            data = std.compress.deflate.inflate_zlib(d[1..d.len()], std.compress.deflate.Options { max_out: 1 << 30 }) catch { _ => fail unread("packed data in it is damaged") }
+        }
+        out.push(open_compound(move data)?)
+    }
+    out
+}
+
+fn library_words(text: str, layer: i64) -> Words { plain_words(text, layer, pt(0, 0), 1000000, 150000) }
+
+fn library_footprint(file: Compound, folder: str, name: str, tiers: [Tier], models: Map<str, (str, str)>, mut pens: Pens) -> Item needs { std.sys.Fs } fails { Broken } {
+    let b = library_board()
+    b.library_layers(tiers)
+    let f = Foot { lib: "", name: item_name(name), back: false, at: pt(0, 0), angle: 0.0, reference: library_words("REF**", F_SILK), value: library_words(name, F_FAB) }
+    for k in ["Datasheet", "Description"] {
+        let w = library_words("", F_FAB)
+        w.hidden = true
+        f.more.push((k.clone(), w))
+    }
+    if file.stream_strict("$folder\\Parameters")? is .Some(d) { let r = Reader { d }; f.about = r.props().text("DESCRIPTION", "") }
+    b.foots.push(f)
+    if file.stream_strict("$folder\\ExtendedPrimitiveInformation\\Data")? is .Some(d) {
+        let r = Reader { d }
+        b.add_openings(mut r)?
+        r.whole("ExtendedPrimitiveInformation")?
+    }
+    let .Some(d) = file.stream_strict("$folder\\Data")? else { fail broken("File not found: '$folder\\Data'.") }
+    let r = Reader { d }
+    r.sub()
+    r.end_sub()
+    let kept: Vec<Kept> = []
+    let drawn = NO_LAYERS
+    let index: u64 = 0
+    while r.left() >= 4 {
+        match r.d[r.pos] {
+            1 => { let a = read_arc(mut r)?; b.note(mut drawn, a.layer); b.library_arc(a, index)? }
+            2 => { let p = read_pad(mut r)?; b.note(mut drawn, p.layer); p.component = 0; p.net = NO_NET; b.add_pad(p)? }
+            3 => { let v = read_via(mut r)?; b.note(mut drawn, v.first); b.note(mut drawn, v.last); v.net = NO_NET; let made = b.via_pad(0, v, "")?; for l in 0..made.lands.len() { made.lands[l].full = false }; b.foots[0].pads.push(made) }
+            4 => { let t = read_track(mut r)?; b.note(mut drawn, t.layer); b.library_track(t, index)? }
+            5 => { let t = read_text(mut r, Map.new())?; b.note(mut drawn, t.layer); t.component = 0; b.add_text(mut pens, t)? }
+            6 => { let f = read_fill(mut r)?; b.note(mut drawn, f.layer); b.library_fill(f)? }
+            11 => { let a = read_area(mut r, false)?; b.note(mut drawn, a.layer); b.library_region(a, index)? }
+            12 => { let e = read_body(mut r)?; b.library_model(e, file, models, mut kept)? }
+            _ => fail broken("Record of unknown type: '${r.d[r.pos]}'."),
+        }
+        index += 1
+    }
+    let deep: i64 = 0
+    for k in drawn.list() { if is_inner(k) { deep = std.num.max(deep, k) } }
+    let least = if deep == 0 { 2 } else { (deep - 2) / 2 + 2 }
+    let copper = copper_of(least + least % 2)
+    b.join_outlines()
+    b.join_copper(copper)?
+    let own = b.foots[0].clone()
+    own.library_fields(mut pens.font)
+    for p in own.pads { if p.mount == Mount.Plated { own.through = true } else if p.mount == Mount.Smd && p.layers.both(ALL_COPPER).count() > 0 { own.smd = true } }
+    if own.through { own.smd = false }
+    if deep > 0 { own.library_stack(copper) }
+    r.whole("$folder\\Data")?
+    b.library_item(own, item_name(name), pt(0, 0), kept)
+}
+
+/// Remembers the copper layer that a record itself is on.
+fn Board.note(b: Board, mut drawn: Layers, altium: u64) { let k = b.layer(altium); if is_copper(k) { drawn.put(k) } }
+
+fn Board.library_arc(mut b: Board, a: Arc, index: u64) fails { Broken } {
+    if a.polygon != NO_POLYGON { return }
+    let shape = round_shape(a.center, a.radius, a.start, a.end, a.width, -1)
+    if a.keep_out || a.layer == A_KEEP_OUT || is_plane(a.layer) { b.keep_out(shape, a.layer, a.bars, .Some(0)) }
+    else {
+        for k in b.each_layer(a.layer) {
+            if is_copper(k) { b.hold(0, k, NO_NET, shape, Origin.Arc(a))? }
+            else { b.foots[0].drawn.push(round_shape(a.center, a.radius, a.start, a.end, a.width, k)) }
+        }
+    }
+    for o in b.opened(1, index, a.layer) { if a.width + o.1 * 2 > 1 { b.foots[0].drawn.push(round_shape(a.center, a.radius, a.start, a.end, a.width + o.1 * 2, o.0)) } }
+}
+
+fn Board.library_track(mut b: Board, t: TrackRecord, index: u64) fails { Broken } {
+    if t.polygon != NO_POLYGON { return }
+    let shape = line(t.a, t.b, t.width, -1)
+    if t.keep_out || t.layer == A_KEEP_OUT || is_plane(t.layer) { b.keep_out(shape, t.layer, t.bars, .Some(0)) }
+    else {
+        for k in b.each_layer(t.layer) {
+            if is_copper(k) { b.hold(0, k, NO_NET, shape, Origin.Track(t))? } else { b.foots[0].drawn.push(line(t.a, t.b, t.width, k)) }
+        }
+    }
+    for o in b.opened(4, index, t.layer) { if t.width + o.1 * 2 > 1 { b.foots[0].drawn.push(line(t.a, t.b, t.width + o.1 * 2, o.0)) } }
+}
+
+/// A filled box: a pad on the outer copper, a drawing elsewhere, which on inner copper may join a pad.
+fn Board.library_fill(mut b: Board, was: Fill) fails { Broken } {
+    let f = was
+    f.component = 0
+    f.net = NO_NET
+    if f.keep_out || f.layer == A_KEEP_OUT || !is_signal(f.layer) || (f.layer != A_MULTI && !is_inner(b.layer(f.layer))) { return b.add_block(f)? }
+    for k in b.each_layer(f.layer) {
+        if is_inner(k) { b.hold(0, k, NO_NET, fill_shape(f, k), Origin.Fill(f))?; continue }
+        let one = f
+        one.layer = if k == F_CU { A_TOP } else { A_BOTTOM }
+        b.add_block(one)?
+    }
+}
+
+fn Board.library_region(mut b: Board, was: Area, index: u64) fails { Broken } {
+    let a = was.clone()
+    a.component = 0
+    a.net = NO_NET
+    if a.kind == 0 && a.polygon == NO_POLYGON && !a.keep_out {
+        for k in b.each_layer(a.layer) {
+            if !is_inner(k) { b.region_in_foot_on(0, a, k, index)?; continue }
+            let rings = rings_of(a)
+            if !rings.is_empty() { b.hold(0, k, NO_NET, poly_of(solid(rings), k), Origin.Region(a.clone(), index))? }
+        }
+        return
+    }
+    if a.kind == 5 && !a.keep_out {
+        // A part cuts the board along this line.
+        if dashed(a, EDGE) is .Some(d) { d.pen = 0; b.foots[0].drawn.push(d) }
+        return
+    }
+    b.add_region(a, index)?
+}
+
+fn Board.library_model(mut b: Board, e: Body, file: Compound, models: Map<str, (str, str)>, mut kept: Vec<Kept>) fails { Broken } {
+    if !e.embedded { return }
+    let .Some((usual, stream)) = models.lookup(e.model) else { return }
+    let name = if e.name.is_empty() { usual } else { e.name.clone() }
+    let there = false
+    for f in b.foots[0].files { if f.0 == name { there = true } }
+    if !there {
+        let packed = file.stream_strict(stream)? ?? return
+        let raw = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: 1 << 30 }) catch { _ => fail unread("packed data in it is damaged") }
+        let made = pcbnew.embedded_codec.encode(raw.view_of())
+        b.foots[0].files.push((name.clone(), kept.len()))
+        kept.push(Kept { name: name.clone(), sum: made.checksum.clone(), data: made.base64.clone() })
+    }
+    let turn = e.turn
+    let z = e.at.z.to_i64().to_f64() / 1000000.0
+    if e.projection == 1 { turn.x += 180.0; turn.z = -turn.z; z = -1.6 - z }
+    b.foots[0].shapes.push(Shape3 {
+        file: name, offset: P3 { x: e.at.x.to_i64().to_f64() / 1000000.0, y: -(e.at.y.to_i64().to_f64() / 1000000.0), z },
+        turn: P3 { x: half_turned(-turn.x), y: half_turned(-turn.y), z: half_turned(-turn.z + e.angle) }, opacity: e.opacity,
+    })
+}
+
+/// Whether a pad is the drawn outline of another, which Altium keeps as a pad with a number and an outline without one.
+fn Pad.is_outline(p: Pad) -> bool { p.name.is_empty() && p.lands[0].look == Look.Custom && !p.lands[0].parts.is_empty() }
+
+fn stands_in(area: kicad_plot.PolySet, p: kicad_plot.P) -> bool {
+    let dot = kicad_plot.PolySet { polys: [[[p, pt(p.x + 1, p.y), pt(p.x + 1, p.y + 1), pt(p.x, p.y + 1)]]] }
+    !area.with(kicad_plot.Joining.Intersect, dot).polys.is_empty()
+}
+
+/// Gives each outline to the nearest numbered pad that stands in it; no pad takes two.
+fn Board.join_outlines(mut b: Board) {
+    let gone: Set<u64> = Set.new()
+    let taken: Set<u64> = Set.new()
+    for i in 0..b.foots[0].pads.len() {
+        let outline = b.foots[0].pads[i].clone()
+        if !outline.is_outline() { continue }
+        let side = if outline.layers.has(F_CU) { F_CU } else { B_CU }
+        let area = outline.area(side, FINE_ERROR)
+        if area.polys.is_empty() { continue }
+        let best: Option<u64> = .None
+        let least = 0.0
+        for n in 0..b.foots[0].pads.len() {
+            let p = b.foots[0].pads[n].clone()
+            if p.name.is_empty() || taken.contains(n) || !p.layers.has(side) || !stands_in(area, p.at) { continue }
+            let far = apart(p.at, outline.at)
+            if best.is_none() || far < least { best = .Some(n); least = far }
+        }
+        let .Some(n) = best else { continue }
+        let p = b.foots[0].pads[n].clone()
+        if p.layers.both(ALL_COPPER).count() >= 2 && p.mode == 0 {
+            let (inner, back) = (p.lands[0].clone(), p.lands[0].clone())
+            inner.layer = IN1_CU
+            back.layer = B_CU
+            p.lands = [p.lands[0].clone(), inner, back]
+            p.mode = 1
+        }
+        p.open_up(side)
+        let at = p.land_on(side)
+        for part in outline.lands[0].parts {
+            let d = part.clone()
+            d.shift(outline.at)
+            d.to_pad(p, at)
+            p.lands[at].parts.push(d)
+        }
+        if p.mask.is_none() { p.mask = outline.mask }
+        if p.paste.is_none() { p.paste = outline.paste }
+        p.layers = p.layers.either(outline.layers)
+        b.foots[0].pads[n] = move p
+        taken.insert(n)
+        gone.insert(i)
+    }
+    let left: Vec<Pad> = []
+    for i in 0..b.foots[0].pads.len() { if !gone.contains(i) { left.push(b.foots[0].pads[i].clone()) } }
+    b.foots[0].pads = move left
+}
+
+/// The pad that a shape touches on a layer, unless it touches pads of two numbers.
+fn Board.only_pad(b: Board, layer: i64, shape: Cover) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..b.foots[0].pads.len() {
+        if b.foots[0].pads[i].name.is_empty() || !b.foots[0].pads[i].layers.has(layer) { continue }
+        if !meets(shape, cover(b.foots[0].pads[i].area(layer, CLOSE))) { continue }
+        if found is .Some(was) { if b.foots[0].pads[was].name != b.foots[0].pads[i].name { return .None } }
+        found = .Some(i)
+    }
+    found
+}
+
+/// Takes copper into the pads it touches, and gives pads without a number that of one they touch, until nothing changes.
+fn Board.join_copper(mut b: Board, copper: [i64]) fails { Broken } {
+    let r = Reach { known: Map.new() }
+    let shapes: Vec<Cover> = []
+    for l in b.loose { shapes.push(cover(l.shape.area(CLOSE))) }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..b.loose.len() {
+            if b.loose[i].done || !layers_of(copper).has(b.loose[i].layer) { continue }
+            if b.only_pad(b.loose[i].layer, shapes[i]) is .Some(pad) { b.fold(mut r, i, pad, copper); changed = true }
+        }
+        let n = b.foots[0].pads.len()
+        for i in 0..n {
+            for j in i + 1..n {
+                if b.foots[0].pads[i].name.is_empty() == b.foots[0].pads[j].name.is_empty() { continue }
+                for k in b.foots[0].pads[i].layers.both(b.foots[0].pads[j].layers).both(ALL_COPPER).list() {
+                    if !meets(cover(b.foots[0].pads[i].area(k, CLOSE)), cover(b.foots[0].pads[j].area(k, CLOSE))) { continue }
+                    let (a, c) = (b.foots[0].pads[i].name.clone(), b.foots[0].pads[j].name.clone())
+                    if a.is_empty() { b.foots[0].pads[i].name = c } else { b.foots[0].pads[j].name = a }
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    for l in std.mem.take(mut b.loose) {
+        if l.done { continue }
+        match l.from {
+            .Track(t) => b.foots[0].drawn.push(line(t.a, t.b, t.width, l.layer)),
+            .Arc(a) => b.foots[0].drawn.push(round_shape(a.center, a.radius, a.start, a.end, a.width, l.layer)),
+            .Fill(f) => b.foots[0].drawn.push(fill_shape(f, l.layer)),
+            .Region(a, index) => b.region_in_foot_on(0, a, l.layer, index)?,
+        }
+    }
+}
+
+/// Puts the reference above the footprint and the value below it, unless Altium's own texts gave them a place.
+fn Foot.library_fields(mut f: Foot, mut font: kicad_plot.Font) {
+    let r = Reach4 { x0: -250000, y0: -250000, x1: 250000, y1: 250000, any: true }
+    for d in f.drawn { let (low, high) = d.box(); r.around(low, high, 0) }
+    for p in f.pads { r.pad(p) }
+    for z in f.zones { for ring in z.rings { let (low, high) = bounds(ring.points()); r.around(low, high, 0) } }
+    // With nothing drawn, the box is that of the reference and the value.
+    if f.drawn.is_empty() && f.pads.is_empty() && f.zones.is_empty() && f.texts.is_empty() {
+        for w in [f.reference.clone(), f.value.clone()] {
+            if w.hidden || w.text.is_empty() { continue }
+            let box = font.text_box(w.label(w.at), kicad_plot.text_pen(w.pen, w.wide, w.high, w.bold, 0), true)
+            r.around(pt(box.x, box.y), pt(box.x + box.w, box.y + box.h), 0)
+        }
+    }
+    let x = r.x0 - 200000 + (r.x1 - r.x0 + 400000) / 2
+    if alike(f.reference.at, pt(0, 0)) { f.reference.at = pt(x, r.y0 - 200000 - f.reference.high / 2); f.reference.across = 0; f.reference.down = 0; f.reference.angle = 0.0 }
+    if alike(f.value.at, pt(0, 0)) { f.value.at = pt(x, r.y1 + 200000 + f.value.high / 2); f.value.across = 0; f.value.down = 0; f.value.angle = 0.0 }
+}
+
+/// A footprint that draws on inner copper says which layers it has, and keeps nothing on others.
+fn Foot.library_stack(mut f: Foot, copper: [i64]) {
+    let on = layers_of(copper)
+    for i in 0..f.zones.len() {
+        let all = f.zones[i].layers.both(ALL_COPPER)
+        if all.count() > 1 { f.zones[i].layers = f.zones[i].layers.less(ALL_COPPER).either(all.both(on)) }
+    }
+    let used = NO_LAYERS
+    let left: Vec<Drawn> = []
+    for d in f.drawn { if !is_copper(d.layer) || on.has(d.layer) { used.put(d.layer); left.push(d.clone()) } }
+    f.drawn = move left
+    let words: Vec<Words> = []
+    for w in f.texts { if !is_copper(w.layer) || on.has(w.layer) { used.put(w.layer); words.push(w.clone()) } }
+    f.texts = move words
+    used.put(f.reference.layer)
+    used.put(f.value.layer)
+    for z in f.zones { used = used.either(z.layers) }
+    for p in f.pads { used = used.either(p.layers) }
+    let out: Vec<i64> = []
+    for k in copper { out.push(k) }
+    for k in used.list() { if k >= USER_1 && !is_copper(k) { out.push(k) } }
+    out.sort_by() { x, y => x.cmp(y) }
+    f.stack = move out
+}
+
+test "the texts of an empty footprint stand clear of each other" {
+    let w = Words { text: "REF**", at: pt(0, 0), layer: F_SILK, wide: 1000000, high: 1000000, pen: 150000, room: pt(0, 0) }
+    let v = w.clone()
+    v.text = "A"
+    let f = Foot { lib: "", name: "A", back: false, at: pt(0, 0), angle: 0.0, reference: w, value: v }
+    let font = kicad_plot.Font.new()
+    f.library_fields(mut font)
+    assert f.reference.at.y == -1548250 && f.value.at.y == 1548250 && f.reference.at.x == 0
+}

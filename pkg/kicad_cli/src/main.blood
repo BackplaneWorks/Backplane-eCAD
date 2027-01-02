@@ -188,13 +188,13 @@ pub fn run_cli(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, std.s
 }
 
 priv fn save_upgrade(file: str, board: str, lost: [str], warning: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    kicad_cli.paths.save_bytes(kicad_cli.paths.portable(file), std.bytes.of_str(board)) catch { _ => {
+    kicad_cli.paths.save_bytes(kicad_cli.paths.portable(file), std.bytes.of_str(kicad_cli.paths.text_mode(board))) catch { _ => {
         std.sys.Stdio.eprintln("Failed to save board file")
         return 1
     } }
     if !lost.is_empty() { kicad_cli.upgrade.say_losses("pcb upgrade", file, lost, false) }
     kicad_cli.upgrade.say_fills(warning, 1)
-    std.sys.Stdio.write_out(std.bytes.of_str("Successfully saved board file using the latest format\n")) catch { _ => return 1 }
+    std.sys.Stdio.write_out(std.bytes.of_str(kicad_cli.paths.text_mode("Successfully saved board file using the latest format\n"))) catch { _ => return 1 }
     0
 }
 
@@ -450,12 +450,12 @@ priv fn run_one(args: [str], mut fonts: Set<str>, lossy: bool = false) -> u8 nee
                     }
                     return bridge_reason(args, what)
                 } }
-                kicad_cli.paths.save_bytes(path, std.bytes.of_str(sheet)) catch { _ => {
+                kicad_cli.paths.save_bytes(path, std.bytes.of_str(kicad_cli.paths.text_mode(sheet))) catch { _ => {
                     std.sys.Stdio.eprintln("Failed to save schematic file")
                     return 1
                 } }
                 if !lost.is_empty() { kicad_cli.upgrade.say_losses("sch upgrade", file, lost, false) }
-                std.sys.Stdio.write_out(std.bytes.of_str("Successfully saved schematic file using the latest format\n")) catch { _ => return 1 }
+                std.sys.Stdio.write_out(std.bytes.of_str(kicad_cli.paths.text_mode("Successfully saved schematic file using the latest format\n"))) catch { _ => return 1 }
                 return 0
             }
             if !file.lower().ends_with(".kicad_pcb") { return bridge(args) }

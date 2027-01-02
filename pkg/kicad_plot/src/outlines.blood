@@ -17,6 +17,9 @@ pub fn PolySet.circle(mut s: PolySet, at: P, radius: i64, error: i64, least: i64
     s.add(circle_corners(at, radius + near(std.f64.abs(radius.to_f64() * (1.0 - 1.0 / std.f64.cos(PI / n.to_f64())))), n))
 }
 
+// The nearest number that fits in 32 bits.
+fn nearest_32(v: i64) -> i64 { low(high(v, -2147483648), 2147483647) }
+
 /// A segment with round ends, whose sides lie on the round when `outside`.
 pub fn PolySet.oval(mut s: PolySet, a: P, b: P, width: i64, error: i64, least: i64, outside: bool = false) {
     let half = width / 2
@@ -25,9 +28,10 @@ pub fn PolySet.oval(mut s: PolySet, a: P, b: P, width: i64, error: i64, least: i
     if outside { r += near(std.f64.abs(r.to_f64() * (1.0 - 1.0 / std.f64.cos(PI / n.to_f64())))) }
     let step = 360.0 / n.to_f64()
     let from = a
-    let end = minus(b, a)
+    // KiCad counts in 32 bits, so a segment about as long as its whole plane is drawn the short way round.
+    let end = P { x: wrapped(b.x - a.x), y: wrapped(b.y - a.y) }
     if end.x < 0 {
-        end = minus(a, b)
+        end = P { x: wrapped(a.x - b.x), y: wrapped(a.y - b.y) }
         from = b
     }
     let zero = P { x: 0, y: 0 }
@@ -36,7 +40,7 @@ pub fn PolySet.oval(mut s: PolySet, a: P, b: P, width: i64, error: i64, least: i
     let k = step / 2.0
     while k < 180.0 {
         let p = spin_about(P { x: 0, y: r }, zero, k)
-        ring.push(P { x: p.x + len, y: p.y })
+        ring.push(P { x: wrapped(p.x + len), y: p.y })
         k += step
     }
     ring.push(P { x: len, y: -r })
@@ -50,9 +54,17 @@ pub fn PolySet.oval(mut s: PolySet, a: P, b: P, width: i64, error: i64, least: i
     let whole = PolySet.new()
     whole.add(ring)
     let hold = PolySet.new()
-    hold.add([P { x: -r - 2, y: half }, P { x: -r - 2, y: -half }, P { x: r + len + 2, y: -half }, P { x: r + len + 2, y: half }])
+    hold.add([P { x: -r - 2, y: half }, P { x: -r - 2, y: -half }, P { x: wrapped(r + len + 2), y: -half }, P { x: wrapped(r + len + 2), y: half }])
     let out = whole.with(.Intersect, hold)
-    out.place(-bearing(end.x.to_f64(), end.y.to_f64()), from)
+    let way = -bearing(end.x.to_f64(), end.y.to_f64())
+    for i in 0..out.polys.len() {
+        for j in 0..out.polys[i].len() {
+            for c in 0..out.polys[i][j].len() {
+                let p = spin_about(out.polys[i][j][c], zero, way)
+                out.polys[i][j][c] = P { x: wrapped(from.x + nearest_32(p.x)), y: wrapped(from.y + nearest_32(p.y)) }
+            }
+        }
+    }
     s.append(out)
 }
 
@@ -358,4 +370,10 @@ pub fn PolySet.soft(mut s: PolySet, at: P, size: P, angle: f64, round: i64, rati
     one.polys.push([round_corners(all, more, error, outside, within)])
     one.place(angle, at)
     s.append(one)
+}
+
+test "a segment across the whole plane goes the short way round, as KiCad counts" {
+    let s = PolySet.new()
+    s.oval(P { x: 2146975648, y: 0 }, P { x: -2146975648, y: 0 }, 99096, 5000, 0)
+    for p in s.polys[0][0] { assert size_of(p.x) > 2146900000 && size_of(p.y) < 50000 }
 }

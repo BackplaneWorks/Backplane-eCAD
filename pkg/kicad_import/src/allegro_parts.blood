@@ -232,7 +232,7 @@ fn AlgBoard.pad(mut o: AlgBoard, s: AlgBlock, name: str, net: u64, back: bool) -
 /// Turns a pad over, top to bottom.
 fn Pad.flip(mut p: Pad, copper: i64) {
     let metal = p.layers.both(ALL_COPPER)
-    p.layers = p.layers.less(metal).over(copper).either(if metal.same(ALL_COPPER) { metal } else { metal.over_on(copper) })
+    p.layers = p.layers.less(metal).over(copper).either(if metal.same(ALL_COPPER) && copper <= 32 { metal } else { metal.over_on(copper) })
     for i in 0..p.lands.len() {
         p.lands[i].offset.y = -p.lands[i].offset.y
         for k in 0..p.lands[i].parts.len() { p.lands[i].parts[k] = p.lands[i].parts[k].over() }
@@ -349,7 +349,7 @@ fn AlgBoard.part(mut o: AlgBoard, k: AlgBlock) -> Foot fails { Broken } {
     f.more = [("Datasheet", field.clone()), ("Description", field.clone())]
     let m = AlgMade { foot: f, seen: AlgSeen.new(), order: [] }
     for q in o.g.walk(o.g.w(k, 10 + 2 * a), key, 5 + a)? {
-        if q.kind != 0x32 { fail broken("") }
+        if q.kind != 0x32 { fail unread("a pad is of a kind that is not known") }
         let link = o.g.want(o.g.w(q, 3), 0x04)
         let .Some(p) = o.g.want(o.g.w(q, 8 + a), 0x0d) else { continue }
         let .Some(s) = o.g.want(o.g.w(p, 6 + o.g.b), 0x1c) else { continue }
