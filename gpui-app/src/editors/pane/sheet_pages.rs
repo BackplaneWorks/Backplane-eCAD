@@ -707,7 +707,7 @@ pub(crate) fn create_top_sheet(project_file: &Path, name: &str, filename: &str) 
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     if !target.exists() {
-        project::make_schematic(&target)?;
+        project::make_schematic(&target, Some(&project_file.with_extension("kicad_sch")))?;
     }
     let sheet_uuid = std::fs::read_to_string(&target)
         .ok()
@@ -727,12 +727,26 @@ pub(crate) fn create_top_sheet(project_file: &Path, name: &str, filename: &str) 
 }
 
 #[core::prelude::v1::test]
+fn a_new_sheet_has_the_older_format_of_its_project() {
+    for (version, made) in [(20230121, 20230121), (20231120, 20231120), (20250114, 20250114), (20260306, 20260306), (20261130, 20260306)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (top, new) = (dir.path().join("top.kicad_sch"), dir.path().join("new.kicad_sch"));
+        std::fs::write(&top, format!("(kicad_sch (version {version}) (generator eeschema))")).unwrap();
+        project::make_schematic(&new, Some(&top)).unwrap();
+        let text = std::fs::read_to_string(&new).unwrap();
+        assert_eq!(crate::editors::board_format::version_of(&text), Some(made), "{text}");
+        let sheet = sexpr::parse(&text).unwrap();
+        assert_eq!((sheet.get("uuid").unwrap().arg(0).len(), sheet.get("generator_version").is_some()), (36, made == 20260306));
+        assert!(project::make_schematic(&new, Some(&top)).is_err(), "a file that is there stays");
+    }
+}
+#[core::prelude::v1::test]
 fn create_top_sheet_registers_in_project_and_loads_in_hierarchy() {
     let dir = tempfile::tempdir().unwrap();
     let pro = dir.path().join("demo.kicad_pro");
     let root = dir.path().join("demo.kicad_sch");
     std::fs::write(&pro, r#"{"meta":{"filename":"demo.kicad_pro","version":3}}"#).unwrap();
-    project::make_schematic(&root).unwrap();
+    project::make_schematic(&root, None).unwrap();
 
     let added = create_top_sheet(&pro, "Power Supply", "power_top").unwrap();
     assert_eq!(added, dir.path().join("power_top.kicad_sch"));
@@ -765,7 +779,7 @@ fn add_top_sheet_in_window() {
     let pro = dir.join("demo.kicad_pro");
     let root = dir.join("demo.kicad_sch");
     std::fs::write(&pro, r#"{"meta":{"filename":"demo.kicad_pro","version":3}}"#).unwrap();
-    project::make_schematic(&root).unwrap();
+    project::make_schematic(&root, None).unwrap();
 
     let done = Rc::new(Cell::new(false));
     let ended = done.clone();
