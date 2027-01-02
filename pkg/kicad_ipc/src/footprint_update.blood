@@ -455,10 +455,10 @@ priv fn field_stored(sent: [u8], now: [u8], old: [u8], t: kicad_sexpr.Tree) -> s
 
 /// The footprint `old` as the FootprintInstance `sent` has it, or what of it cannot be stored.
 priv fn footprint_updated(old: str, message: [u8], parent: str, a: Around) -> Result<str, str> {
-    let .Some(placed) = fp_apply_proto(old, message) else { return .Err("it cannot be read") }
+    let .Some(placed) = fp_apply_proto(old, message, a.version) else { return .Err("it cannot be read") }
     let free = in_library(old, a.version)
     if free != old {
-        let .Some(moved) = fp_apply_proto(free, message) else { return .Err("it cannot be read") }
+        let .Some(moved) = fp_apply_proto(free, message, a.version) else { return .Err("it cannot be read") }
         // One that stays where it is keeps its zones to the byte.
         if stands(placed) != stands(old) { placed = as_in_file(moved, a.version) }
     }

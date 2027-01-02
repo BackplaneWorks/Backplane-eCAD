@@ -46,7 +46,7 @@ test "FootprintInstance UpdateItems moves, rotates, names the side, locks and up
     let val_f = FpProp { name: "Value", value: "4.7k", uuid: "", at_x: 0, at_y: 0, layer: 0, visible: true }
     put_field_msg(mut upd, 8, 1, val_f, "")
 
-    let .Some(res) = fp_apply_proto(SAMPLE_FP_SEXPR, upd.view_of()) else { assert(false); return }
+    let .Some(res) = fp_apply_proto(SAMPLE_FP_SEXPR, upd.view_of(), 20260206) else { assert(false); return }
     assert(res.contains("(layer \"B.Cu\")"))
     // KiCad sets only the side; FlipItems turns what is on it over.
     assert(res.contains("(layer \"F.SilkS\")"))
@@ -102,7 +102,7 @@ test "footprint move, rotate, flip and property edit keep render_cache exact or 
     // 1. Move +3 mm in X via UpdateItems -> render_cache shifts +3 mm in X
     let mv = std.bytes.Bytes.new()
     put_vec2(mut mv, 2, 143_000_000, 115_000_000)
-    let .Some(moved) = fp_apply_proto(badge, mv.view_of()) else { assert(false); return }
+    let .Some(moved) = fp_apply_proto(badge, mv.view_of(), 20260206) else { assert(false); return }
     assert moved.contains("(xy 146.000000 117.000000)")
     assert moved.contains("(xy 145.000000 116.000000)")
 
@@ -110,7 +110,7 @@ test "footprint move, rotate, flip and property edit keep render_cache exact or 
     //    Child text/pad board-relative angles also rotate by +90 deg.
     let rot = std.bytes.Bytes.new()
     put_angle(mut rot, 3, 90.0)
-    let .Some(rotated) = fp_apply_proto(badge, rot.view_of()) else { assert(false); return }
+    let .Some(rotated) = fp_apply_proto(badge, rot.view_of(), 20260206) else { assert(false); return }
     assert rotated.contains("(at -6 -2 90)")
     assert rotated.contains("(render_cache \"ES0000??\" 90.000000")
     assert rotated.contains("(xy 142.000000 112.000000)")
@@ -135,7 +135,7 @@ test "footprint move, rotate, flip and property edit keep render_cache exact or 
     let pv = std.bytes.Bytes.new()
     let vf = FpProp { name: "Value", value: "V2", uuid: "", at_x: 0, at_y: 0, layer: 0, visible: true }
     put_field_msg(mut pv, 8, 1, vf, "")
-    let .Some(edited) = fp_apply_proto(badge, pv.view_of()) else { assert(false); return }
+    let .Some(edited) = fp_apply_proto(badge, pv.view_of(), 20260206) else { assert(false); return }
     assert !edited.contains("(render_cache \"V1\"")
     assert edited.contains("(render_cache \"ES0000??\"")
 }
@@ -146,7 +146,7 @@ test "UpdateItems moves and turns a footprint barcode in board coordinates" {
     let msg = std.bytes.Bytes.new()
     put_vec2(mut msg, 2, 12_000_000, 19_000_000)
     put_angle(mut msg, 3, 180.0)
-    let .Some(result) = fp_apply_proto(badge, msg.view_of()) else { assert(false); return }
+    let .Some(result) = fp_apply_proto(badge, msg.view_of(), 20260206) else { assert(false); return }
     assert result.contains("(barcode (at 16 16 180)")
     assert result.contains("(size 6 6)")
 }
@@ -270,7 +270,7 @@ test "dimensions, pictures, tables, text boxes, barcodes and points go along and
     let msg = std.bytes.Bytes.new()
     put_vec2(mut msg, 2, 30000000, 20000000)
     put_angle(mut msg, 3, 90.0)
-    let .Some(turned) = fp_apply_proto(sample, msg.view_of()) else { assert(false); return }
+    let .Some(turned) = fp_apply_proto(sample, msg.view_of(), 20260206) else { assert(false); return }
     let t = kicad_sexpr.tree(turned) catch { _ => { assert(false); return } }
     let d = t.find("dimension") ?? kicad_sexpr.atom("")
     let pts = d.find("pts") ?? kicad_sexpr.atom("")
@@ -278,7 +278,13 @@ test "dimensions, pictures, tables, text boxes, barcodes and points go along and
     // Measured again along the axis that it keeps.
     assert d.value("orientation", 0) == "1" && (d.find("gr_text") ?? kicad_sexpr.atom("")).arg(0) == "3.00"
     let pic = t.find("image") ?? kicad_sexpr.atom("")
-    assert (pic.find("at") ?? kicad_sexpr.atom("")).arg(0) == "30" && (pic.find("at") ?? kicad_sexpr.atom("")).arg(1) == "17" && pic.value("rotate", 0) == "90"
+    assert (pic.find("at") ?? kicad_sexpr.atom("")).arg(0) == "30" && (pic.find("at") ?? kicad_sexpr.atom("")).arg(1) == "17" && pic.find("rotate").is_none()
+    // Today's format also says how the picture is turned. The one of 20260616 has the same coordinates, but no word for that.
+    let today = sample.replace("(at 10 20)", "(transform (translate 10 20) (rotate 0) (scale 1 1))")
+    for (format, rotate) in [(20260616i64, ""), (20261031, "90")] {
+        let t = kicad_sexpr.tree(fp_apply_proto(today, msg.view_of(), format) ?? "") catch { _ => { assert(false); return } }
+        assert (t.find("image") ?? kicad_sexpr.atom("")).value("rotate", 0) == rotate
+    }
     let .Some(over) = fp_flip_sexpr(sample, 1) else { assert(false); return }
     let t = kicad_sexpr.tree(over) catch { _ => { assert(false); return } }
     let d = t.find("dimension") ?? kicad_sexpr.atom("")

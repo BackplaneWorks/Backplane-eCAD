@@ -272,8 +272,8 @@ priv fn set_fp_pose_sexpr(fp_sexpr: str, x_nm: i64, y_nm: i64, deg: f64) -> Opti
 }
 
 /// Apply a `kiapi.board.types.FootprintInstance` protobuf message onto an existing
-/// `(footprint ...)` S-expression, returning the updated S-expression losslessly.
-pub fn fp_apply_proto(old_sexpr: str, msg: [u8]) -> Option<str> {
+/// `(footprint ...)` S-expression of a board in the format `version`, returning the updated S-expression losslessly.
+pub fn fp_apply_proto(old_sexpr: str, msg: [u8], version: i64) -> Option<str> {
     let nodes = kicad_sexpr.parse(old_sexpr) catch { _ => return .None }
     if nodes.is_empty() || !nodes[0].list || head(old_sexpr, nodes, 0) != "footprint" { return .None }
 
@@ -325,7 +325,7 @@ pub fn fp_apply_proto(old_sexpr: str, msg: [u8]) -> Option<str> {
             out = rotate_fp_children_angles(out, ndeg - cur_deg)
         }
         if nx != cur_x || ny != cur_y || ndeg != cur_deg {
-            let .Some(updated) = transform_fp_world_children(out, cur_x, cur_y, nx, ny, norm180(ndeg - cur_deg)) else { return .None }
+            let .Some(updated) = transform_fp_world_children(out, cur_x, cur_y, nx, ny, norm180(ndeg - cur_deg), version) else { return .None }
             out = move updated
         }
     }
@@ -407,13 +407,15 @@ priv fn fmt_deg6(deg: f64) -> str {
 
 /// Transform dimensions, pictures, barcode poses and saved glyphs, all stored in board coordinates.
 /// Rotate about the old anchor before translating to the new one.
-priv fn transform_fp_world_children(sexpr: str, old_x: i64, old_y: i64, new_x: i64, new_y: i64, delta_deg: f64) -> Option<str> {
+priv fn transform_fp_world_children(sexpr: str, old_x: i64, old_y: i64, new_x: i64, new_y: i64, delta_deg: f64, format: i64) -> Option<str> {
     let nodes = kicad_sexpr.parse(sexpr) catch { _ => return .None }
     if nodes.is_empty() || !nodes[0].list { return .None }
     let (c, s) = fp_cos_sin(delta_deg)
     let from = pcbnew.footprint_library.Spot { x: old_x, y: old_y, angle: 0, back: false }
     let to = pcbnew.footprint_library.Spot { x: new_x, y: new_y, angle: fp_round_i64(delta_deg * 1_000_000.0), back: false }
-    let version = if kicad_sexpr.child(sexpr, nodes, 0, "transform").is_some() { LIBRARY_PLACES } else { 0 }
+    // The place says which coordinates its items have, the format what can be said of them.
+    let own = kicad_sexpr.child(sexpr, nodes, 0, "transform").is_some()
+    let version = if own && format < LIBRARY_PLACES { LIBRARY_PLACES } else if !own && format >= LIBRARY_PLACES { LIBRARY_PLACES - 1 } else { format }
     let spans: Vec<(u64, u64, str)> = []
     let j: u64 = 2
     while j < nodes[0].after {
