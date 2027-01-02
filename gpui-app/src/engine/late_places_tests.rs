@@ -54,16 +54,16 @@ fn footprints_of_an_earlier_version_are_put_right_when_opened() {
     for (version, late, units, net, told) in [
         (20260206, true, false, r#"(net "GND")"#, &["turns or moves"][..]),
         (20241229, true, false, r#"(net 1 "GND")"#, &["turns or moves"]),
-        (20241229, false, true, r#"(net 1 "GND")"#, &["lists of units"]),
-        (20241229, true, true, r#"(net "GND")"#, &["turns or moves", "lists of units", "They have one now"]),
-        (20241229, false, true, r#"(net "NEW")"#, &["lists of units", "They have one now"]),
+        (20241229, false, true, r#"(net 1 "GND")"#, &["words of newer files"]),
+        (20241229, true, true, r#"(net "GND")"#, &["turns or moves", "words of newer files", "They have one now"]),
+        (20241229, false, true, r#"(net "NEW")"#, &["words of newer files", "They have one now"]),
     ] {
         let text = board(version, late, units, net);
         fs::write(&file, &text).unwrap();
         let mut doc = Document::open(&file).unwrap();
         assert!(doc.dirty());
         let notice = doc.take_notice().unwrap();
-        for all in ["turns or moves", "lists of units", "They have one now"] {
+        for all in ["turns or moves", "words of newer files", "They have one now"] {
             assert_eq!(notice.contains(all), told.contains(&all), "{notice}");
         }
         let now = doc.text().unwrap();
