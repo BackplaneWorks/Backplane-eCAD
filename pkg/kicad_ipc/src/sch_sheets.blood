@@ -449,17 +449,27 @@ pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8], alo
         if paths.contains(normalize_path(s.docs[i].path)) { targets.push(i) }
     }
     targets.push(target_idx)
-    // Reject known external edits before writing the first file.
+    // Check every changed sheet before the first write, one rendered file at a time.
     for i in targets {
-        if modified(s.docs[i]) && stamp(s.docs[i].path) != s.docs[i].stamp {
-            return refuse(BUSY, "${s.docs[i].path} changed on disk since it was opened here; nothing was saved")
+        if !modified(s.docs[i]) { continue }
+        let file = s.docs[i].path.clone()
+        if stamp(file) != s.docs[i].stamp {
+            return refuse(BUSY, "$file changed on disk since it was opened here; nothing was saved")
         }
+        let sheet = kicad_doc.render(s.docs[i].src) catch { kicad_sexpr.Bad { at } => return refuse(INTERNAL, "$file is malformed at byte $at; nothing was saved") }
+        let why = older_sheet_error(sheet)
+        if !why.is_empty() { return refuse(BAD, "$file: $why Nothing was saved.") }
     }
+    let warnings = ""
     for i in targets {
         let r = save_document(mut s.docs[i])
         if r.code != OK { return r }
+        if !r.warning.is_empty() {
+            if !warnings.is_empty() { warnings.push("\n") }
+            warnings.push("${s.docs[i].path}: ${r.warning}")
+        }
     }
-    done()
+    done(warnings)
 }
 
 /// Whether a document has changes that are not saved. A schematic has while any of its open sheets does, unless the
@@ -521,5 +531,32 @@ test "hierarchy_doc_indices and begin_commit/end_commit isolate two unrelated sc
         assert(ed.code == OK)
         assert(tx_of(s.docs[0], "agent-1").is_none())
         assert(tx_of(s.docs[1], "agent-1").is_some())
+    }
+}
+
+test "a blocked root leaves the changed child unsaved and warnings name each sheet" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        sw_test_design()?
+        let root = "/d/p.kicad_sch"
+        let child = "/d/parts/sub.kicad_sch"
+        let before = std.sys.Fs.read_text(child)?.replace("(in_bom yes)", "(in_bom yes) (in_pos_files no)")
+        std.sys.Fs.write(child, std.bytes.of_str(before))?
+        let original = std.sys.Fs.read_text(root)?
+        let bad = original.replace("(lib_symbols)", "(lib_symbols (symbol \"P\" (power local)))")
+        std.sys.Fs.write(root, std.bytes.of_str(bad))?
+        let s = server("human")
+        s.docs.push(open_doc(DOC_SCH, root)?)
+        s.docs.push(open_doc(DOC_SCH, child)?)
+        s.docs[0].markers_dirty = true
+        let refused = save_schematic_target(mut s, 0, sw_test_project(DOC_SCH).view_of())
+        assert refused.code == BAD && refused.words.contains("Local power") && refused.words.contains(root)
+        assert std.sys.Fs.read_text(child)? == before && std.sys.Fs.read_text(root)? == bad
+        assert modified(s.docs[1])
+        let ready = original.replace("(sheet ", "(sheet (in_pos_files no) ")
+        std.sys.Fs.write(root, std.bytes.of_str(ready))?
+        s.docs[0] = open_doc(DOC_SCH, root)?
+        let saved = save_schematic_target(mut s, 0, sw_test_project(DOC_SCH).view_of())
+        assert saved.code == OK && saved.warning.contains(root) && saved.warning.contains(child)
+        assert !modified(s.docs[0]) && !modified(s.docs[1])
     }
 }
