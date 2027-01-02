@@ -5,11 +5,12 @@ use crate::engine::{Document, Edit};
 fn only_files_of_older_formats_have_other_words() {
     for (text, format) in [
         ("(kicad_pcb (version 20221018) (generator pcbnew))", Some(20221018)),
-        ("(kicad_pcb\n\t(version 20240108))", None),
+        ("(kicad_pcb\n\t(version 20240108))", Some(20240108)),
+        ("(kicad_pcb (version 20250228))", None),
         ("(kicad_sch (version 20250114))", Some(20250114)),
         ("(kicad_sch (version 20250610))", None),
         // By the version that the file has, wherever it stands and whatever a text says.
-        ("(kicad_pcb (version  20241229) (gr_text \"(version 20221018)\" (at 0 0)))", None),
+        ("(kicad_pcb (version  20241229) (gr_text \"(version 20221018)\" (at 0 0)))", Some(20241229)),
         ("(kicad_pcb (generator pcbnew)\n(version\t20221018))", Some(20221018)),
         ("(kicad_pcb (version  20221018))", Some(20221018)),
         ("(kicad_sch (version \n20230121))", Some(20230121)),

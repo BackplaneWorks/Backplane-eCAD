@@ -4,8 +4,8 @@
 use super::*;
 use serde_json::json;
 
-/// The last formats with other words: of boards that of KiCad 7, of sheets that of KiCad 9.
-const ON_BOARDS: i64 = 20221018;
+/// The last formats with other words, both of KiCad 9.
+const ON_BOARDS: i64 = 20241229;
 const ON_SHEETS: i64 = 20250114;
 
 /// The format of a board or a sheet when it is one with other words. A newer file is not read for it as a rule, as KiCad writes the version first.
