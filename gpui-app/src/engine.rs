@@ -3359,5 +3359,8 @@ fn a_sheet_name_is_followed_as_older_engines_read_it() {
 }
 
 #[cfg(test)]
+#[path = "engine/scaling_tests.rs"]
+mod scaling_tests;
+#[cfg(test)]
 #[path = "engine/views_tests.rs"]
 mod views_tests;
