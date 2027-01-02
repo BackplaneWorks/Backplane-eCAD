@@ -797,9 +797,10 @@ priv fn board_parts(text: str, name: str, id: str, s: pcbnew.footprint_library.S
 priv fn board_footprint(text: str, version: i64) -> Result<str, str> needs { std.sys.Fs } {
     let file = kicad_sexpr.tree(text) catch { _ => return .Err("it is not a footprint file") }
     let own = std.num.parse_i64(file.value("version", 0)) ?? 0
-    // No writer goes further back than KiCad 8.
-    if own <= version || version < 20240108 { return .Ok(text.clone()) }
-    try { .Ok(kicad_cli.downgrade.footprint_like(text, version)?) } catch {
+    // No writer goes further back than KiCad 8. What an older board has other words for is put right when it is saved, see `older_words`.
+    let like: i64 = if version < 20240108 { 20240108 } else { version }
+    if own <= like { return .Ok(text.clone()) }
+    try { .Ok(kicad_cli.downgrade.footprint_like(text, like)?) } catch {
         kicad_cli.upgrade.NoUpgrade { what } => .Err("it does not fit on this board, which has format $version: $what")
     }
 }

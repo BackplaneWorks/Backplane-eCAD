@@ -35,6 +35,8 @@ priv struct Open {
     markers: Vec<InjectedMarker> = []
     markers_dirty: bool = false
     may_have_drops: bool = false
+    /// What was lost when the file was put in older words on opening, to be told with the first save.
+    left_out: str = ""
     /// True for a server-owned child sheet lazily opened on behalf of host-attached root(s).
     lazy_owned: bool = false
     /// Host-attached root document IDs currently owning this lazy child sheet.
@@ -677,6 +679,13 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
         put_right = true
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
     }
+    let left_out = ""
+    if kind == DOC_PCB && older_words(body) is .Some(whole) {
+        put_right = true
+        left_out = lost_in_older_words(body)
+        body = move whole
+        nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
+    }
     if kind == DOC_PCB && with_ids(body, nodes) is .Some(whole) {
         body = move whole
         nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
@@ -769,7 +778,7 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
     Open {
         may_have_drops, kind, path: path.clone(), project: stem(file), file, dir, id: fresh_id(), version, src: move src, saved: 0, synced: 0,
         stamp: mark, order: move order, known: move known, nets: move nets, net_seen: move seen, numbered: move numbered,
-        markers_dirty: put_right, rules_base: Map.new(), meta: move meta, sheet, layers: move layers, frame: move measure, scene: [], scene_seq: 0, txs: [], grants: [], people: [], lost: [],
+        markers_dirty: put_right, left_out: move left_out, rules_base: Map.new(), meta: move meta, sheet, layers: move layers, frame: move measure, scene: [], scene_seq: 0, txs: [], grants: [], people: [], lost: [],
     }
 }
 
@@ -795,7 +804,13 @@ priv fn save_text(mut d: Open) -> (str, str) needs { std.sys.Fs, std.tasks.Tasks
     let out = kicad_doc.render(d.src) catch { kicad_sexpr.Bad { at } => fail Failed { why: "an edit left the document malformed at byte $at; nothing was saved" } }
     out = with_settled_nets(d, move out)
     if without_table_ids(out) is .Some(filed) { out = move filed }
-    (move out, "")
+    let warning = d.left_out.clone()
+    if older_words(out) is .Some(filed) {
+        let lost = lost_in_older_words(out)
+        if !lost.is_empty() { if !warning.is_empty() { warning.push(" ") }; warning.push(lost) }
+        out = move filed
+    }
+    (move out, warning)
 }
 
 /// Write the document over `path`, whole or not at all.

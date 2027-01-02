@@ -139,6 +139,13 @@ priv fn set_fp_locked(sexpr: str, want_locked: bool) -> str {
     if nodes.is_empty() || !nodes[0].list { return sexpr.clone() }
     let j: u64 = 2
     while j < nodes[0].after {
+        // KiCad 7 and older have it as a word.
+        if !nodes[j].list && sexpr[nodes[j].start..nodes[j].end] == "locked" && j > 2 {
+            if want_locked { return sexpr.clone() }
+            let from = nodes[j].start
+            while sexpr.byte(from - 1) <= 32 { from -= 1 }
+            return "${sexpr[0..from]}${sexpr[nodes[j].end..sexpr.len()]}"
+        }
         if nodes[j].list && head(sexpr, nodes, j) == "locked" {
             let o = std.bytes.Bytes.with_capacity(sexpr.len() + 16)
             o.push_str(sexpr[0..nodes[j].start])
@@ -160,10 +167,21 @@ priv fn set_fp_locked(sexpr: str, want_locked: bool) -> str {
 priv fn upsert_fp_property(sexpr: str, prop_name: str, new_val: str) -> str {
     let nodes = kicad_sexpr.parse(sexpr) catch { _ => return sexpr.clone() }
     if nodes.is_empty() || !nodes[0].list { return sexpr.clone() }
+    // KiCad 7 and older have these two as texts, and the description under another name.
+    let kind = kind_of_field(prop_name)
+    if !kind.is_empty() && own_text(sexpr, nodes, 0, kind) is .Some(own) {
+        let v = nodes[own.1]
+        if new_words(atom(sexpr, nodes, own.1)) == new_val { return sexpr.clone() }
+        let cuts: Vec<Swap> = [Swap { from: v.start, to: v.end, by: quoted(new_val) }]
+        if kicad_sexpr.child(sexpr, nodes, own.0, "render_cache") is .Some(r) { left_out(sexpr, nodes, r, mut cuts) }
+        return swapped(sexpr, cuts) ?? sexpr.clone()
+    }
+    if stands_hidden(sexpr, nodes, 0, prop_name, new_val) { return sexpr.clone() }
     let j: u64 = 2
     while j < nodes[0].after {
         if nodes[j].list && head(sexpr, nodes, j) == "property" && j + 3 < nodes[j].after {
-            if atom(sexpr, nodes, j + 2) == prop_name {
+            let called = atom(sexpr, nodes, j + 2)
+            if called == prop_name || (called == "ki_description" && prop_name == "Description") {
                 let old_val = atom(sexpr, nodes, j + 3)
                 if old_val == new_val { return sexpr.clone() }
                 let vn = nodes[j + 3]

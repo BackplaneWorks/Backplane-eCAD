@@ -674,6 +674,7 @@ priv fn save_document(mut d: Open) -> Reply needs { std.sys.Fs, std.tasks.Tasks 
     d.stamp = stamp(path)
     d.saved = kicad_doc.sequence(d.src.doc)
     d.markers_dirty = false
+    d.left_out = ""
     done(warning)
 }
 

@@ -1,0 +1,313 @@
+namespace kicad_ipc;
+
+// Boards in the format of KiCad 7 and older, in the words that those versions read. Items are made here, and come from libraries,
+// in the words of KiCad 8 and newer: `uuid` for `tstamp`, `(hide yes)` for `hide`, a footprint's reference as a property with a
+// place. KiCad 7 stops at the first word that it does not know and then opens nothing of the board.
+
+/// The last format that KiCad 7 wrote. Those between it and KiCad 8's come from unfinished versions, which no released KiCad 7 reads.
+priv const SEVEN: i64 = 20221018
+/// Since this format a line has a `stroke`, before only a width.
+priv const STROKES: i64 = 20211229
+
+priv const SHAPE_WORDS: str = "angle center end fill layer locked mid pts start status stroke tstamp width"
+/// The lists that the reader of KiCad 7.0.11 (`pcb_parser.cpp`) takes inside each list. A list that is not here is taken as it is.
+priv const SEVEN_WORDS: [(str, str); 27] = [
+    ("footprint module", "version generator locked placed layer tedit tstamp at descr tags property path autoplace_cost90 autoplace_cost180 private_layers net_tie_pad_groups solder_mask_margin solder_paste_margin solder_paste_ratio clearance zone_connect thermal_width thermal_gap attr fp_text fp_text_box fp_arc fp_circle fp_curve fp_line fp_poly fp_rect image dimension pad model zone group"),
+    ("fp_arc fp_circle fp_curve fp_line fp_poly fp_rect gr_arc gr_bbox gr_circle gr_curve gr_line gr_poly gr_rect gr_vector", SHAPE_WORDS),
+    ("gr_text", "at effects layer render_cache tstamp"), ("fp_text", "at effects hide layer render_cache tstamp"),
+    ("gr_text_box fp_text_box", "angle effects end layer pts render_cache start stroke tstamp"),
+    ("property", ""), ("image", "at data layer scale"),
+    ("dimension", "arrow1a arrow1b arrow2a arrow2b crossbar feature1 feature2 format gr_text height layer leader_length orientation pts style tstamp type width"),
+    ("format", "override_value precision prefix suffix suppress_zeroes units units_format"),
+    ("style", "arrow_length extension_height extension_offset keep_text_aligned text_frame text_position_mode thickness"),
+    ("effects", "font hide justify"), ("font", "bold face italic line_spacing size thickness"), ("stroke", "color type width"),
+    ("pad", "at chamfer chamfer_ratio clearance die_length drill keep_end_layers layers net options pinfunction pintype primitives property rect_delta remove_unused_layers roundrect_rratio size solder_mask_margin solder_paste_margin solder_paste_margin_ratio thermal_bridge_angle thermal_bridge_width thermal_gap thermal_width tstamp zone_connect zone_layer_connections"),
+    ("drill", "offset"), ("options", "anchor clearance"), ("primitives", "gr_arc gr_bbox gr_circle gr_curve gr_line gr_poly gr_rect gr_vector"),
+    ("segment arc", "end layer mid net start status tstamp width"),
+    ("via", "at blind drill free keep_end_layers layers micro net remove_unused_layers size status tstamp zone_layer_connections"),
+    ("zone", "attr connect_pads fill fill_segments filled_areas_thickness filled_polygon hatch keepout layer layers min_thickness name net net_name polygon priority tstamp"),
+    ("connect_pads", "clearance"), ("keepout", "copperpour footprints pads tracks vias"), ("attr", "teardrop"), ("filled_polygon", "island layer pts"),
+    ("zone fill", "arc_segments hatch_border_algorithm hatch_gap hatch_min_hole_area hatch_orientation hatch_smoothing_level hatch_smoothing_value hatch_thickness island_area_min island_removal_mode mode radius smoothing thermal_bridge_width thermal_gap"),
+    ("group", "id members"), ("model", "at hide offset opacity rotate scale"),
+]
+priv const SEVEN_MARKS: str = "virtual through_hole smd board_only exclude_from_pos_files exclude_from_bom allow_missing_courtyard allow_soldermask_bridges"
+priv const SEVEN_PADS: str = "pad_prop_bga pad_prop_fiducial_glob pad_prop_fiducial_loc pad_prop_testpoint pad_prop_castellated pad_prop_heatsink none"
+
+priv fn among(words: str, word: str) -> bool { words.split(" ").any({ w => w == word }) }
+
+/// What comes in place of a stretch of the text.
+priv struct Swap { from: u64, to: u64, by: str }
+
+/// Whether a newer format does not stand at the very start, as every KiCad writes it. So a newer board is not read whole for it.
+priv fn may_be_old(text: str) -> bool {
+    let start = "(kicad_pcb"
+    if !text.starts_with(start) { return true }
+    let i = start.len()
+    while i < text.len() && text.byte(i) <= 32 { i += 1 }
+    if !text[i..text.len()].starts_with("(version ") { return true }
+    i += 9
+    let from = i
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1 }
+    (std.num.parse_i64(text[from..i]) ?? 0) <= SEVEN
+}
+
+/// What to say when the board `text` is written in older words: KiCad 7 has no mark for parts that are not to be placed.
+pub fn lost_in_older_words(text: str) -> str {
+    let nodes = kicad_sexpr.parse(text) catch { _ => return "" }
+    let parts = ""
+    let i: u64 = 2
+    while i < nodes.len() {
+        let at = i
+        i = nodes[i].after
+        let h = head(text, nodes, at)
+        if h != "footprint" && h != "module" { continue }
+        let .Some(a) = kicad_sexpr.child(text, nodes, at, "attr") else { continue }
+        if !is_bare(text, nodes, a, "dnp") { continue }
+        let name = if at + 2 < nodes[at].after && !nodes[at + 2].list { atom(text, nodes, at + 2) } else { "" }
+        if own_text(text, nodes, at, "reference") is .Some(own) { name = atom(text, nodes, own.1) }
+        let j = at + 2
+        while j < nodes[at].after {
+            if head(text, nodes, j) == "property" && j + 3 < nodes[j].after && atom(text, nodes, j + 2) == "Reference" { name = atom(text, nodes, j + 3) }
+            j = nodes[j].after
+        }
+        if !parts.is_empty() { parts.push(", ") }
+        parts.push(name)
+    }
+    if parts.is_empty() { return "" }
+    "The board has the format of KiCad 7 or older, which has no mark for 'Do not place'. The file does not have it for $parts: these parts may be in its placement file."
+}
+
+/// The board `text` in the words of its own format when that is one of KiCad 7 or older. None when it has no others, as every board
+/// that those versions wrote, and for every newer board.
+pub fn older_words(text: str) -> Option<str> {
+    if !may_be_old(text) { return .None }
+    let nodes = kicad_sexpr.parse(text) catch { _ => return .None }
+    if head(text, nodes, 0) != "kicad_pcb" { return .None }
+    let .Some(v) = kicad_sexpr.child(text, nodes, 0, "version") else { return .None }
+    let version = std.num.parse_i64(atom(text, nodes, v + 2)) ?? 0
+    if version < 1 || version > SEVEN { return .None }
+    let swaps: Vec<Swap> = []
+    let i: u64 = 2
+    while i < nodes.len() {
+        let h = head(text, nodes, i)
+        if h.starts_with("gr_") || among("footprint module segment arc via zone group image dimension target", h) { older_list(text, nodes, i, h, version, mut swaps) }
+        i = nodes[i].after
+    }
+    if swaps.is_empty() { return .None }
+    swapped(text, swaps)
+}
+
+priv fn swapped(text: str, swaps: [Swap]) -> Option<str> {
+    let order: Vec<(u64, u64, u64)> = []
+    for i in 0..swaps.len() { order.push((swaps[i].from, swaps[i].to, i)) }
+    // What is put in at a place comes before what is taken out behind it.
+    order.sort()
+    let o = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let done: u64 = 0
+    for q in order {
+        let s = swaps[q.2].clone()
+        if s.from < done { continue }
+        o.push_str(text[done..s.from])
+        o.push_str(s.by)
+        done = s.to
+    }
+    o.push_str(text[done..text.len()])
+    (try o.to_str()).ok()
+}
+
+@derive(std.Json)
+priv struct Older { board: str, warning: str = "", error: str = "" }
+
+/// `board.older_words` for an editor, which writes files by itself: the board or sheet it is given in the words of its own format, or
+/// nothing when it has no others; what was lost by it; and why it cannot be written in them at all.
+pub fn in_older_words(input: str) -> str {
+    let given = std.json.decode<Older>(input) catch { _ => return "{\"error\":\"the request cannot be read\"}" }
+    let file = given.board.clone()
+    let out = Older { board: "" }
+    if older_words(file) is .Some(text) { out.board = move text; out.warning = lost_in_older_words(file) }
+    std.json.encode(out)
+}
+
+/// Takes the node `j` out, with the space before it.
+priv fn left_out(text: str, nodes: [kicad_sexpr.Node], j: u64, mut swaps: Vec<Swap>) {
+    let from = nodes[j].start
+    while from > 0 && text.byte(from - 1) <= 32 { from -= 1 }
+    swaps.push(Swap { from, to: nodes[j].end, by: "" })
+}
+
+priv fn is_bare(text: str, nodes: [kicad_sexpr.Node], list: u64, word: str) -> bool {
+    let j = list + 2
+    while j < nodes[list].after {
+        if !nodes[j].list && text[nodes[j].start..nodes[j].end] == word { return true }
+        j = nodes[j].after
+    }
+    false
+}
+
+/// Whether the property `j` has more than its name and its text, which KiCad 7 does not read.
+priv fn has_lists(nodes: [kicad_sexpr.Node], j: u64) -> bool {
+    let k = j + 1
+    while k < nodes[j].after { if nodes[k].list { return true }; k = nodes[k].after }
+    false
+}
+
+/// The `fp_text` of a footprint of this kind, and where its text is.
+priv fn own_text(text: str, nodes: [kicad_sexpr.Node], part: u64, kind: str) -> Option<(u64, u64)> {
+    let j = part + 1
+    while j < nodes[part].after {
+        if head(text, nodes, j) == "fp_text" && j + 3 < nodes[j].after && atom(text, nodes, j + 2) == kind {
+            let k = j + 3
+            if text[nodes[k].start..nodes[k].end] == "locked" && k + 1 < nodes[j].after && !nodes[k + 1].list { k += 1 }
+            return .Some((j, k))
+        }
+        j = nodes[j].after
+    }
+    .None
+}
+
+priv fn kind_of_field(name: str) -> str { if name == "Reference" { "reference" } else if name == "Value" { "value" } else { "" } }
+
+/// Whether a list that is there for yes is one: it has no word, or is not no.
+priv fn said_yes(text: str, nodes: [kicad_sexpr.Node], j: u64) -> bool { j + 2 >= nodes[j].after || atom(text, nodes, j + 2) != "no" }
+
+/// Puts the list `at`, which KiCad 7 is to read as a `place`, in its words.
+priv fn older_list(text: str, nodes: [kicad_sexpr.Node], at: u64, place: str, version: i64, mut swaps: Vec<Swap>) {
+    let known: Option<str> = .None
+    for row in SEVEN_WORDS { if among(row.0, place) { known = .Some(row.1.clone()); break } }
+    let .Some(words) = known else { return }
+    let end = nodes[at].after
+    let drawing = place.starts_with("gr_") || place.starts_with("fp_")
+    let track = place == "segment" || place == "arc" || place == "via"
+    let text_at: Option<u64> = .None
+    let upright = true
+    let j = at + 2
+    while j < end {
+        let n = nodes[j]
+        let k = j
+        j = n.after
+        if !n.list {
+            let word = text[n.start..n.end]
+            if place == "attr" && !among(SEVEN_MARKS, word) { left_out(text, nodes, k, mut swaps) }
+            if place == "via" && word == "buried" { swaps.push(Swap { from: n.start, to: n.end, by: "blind" }) }
+            continue
+        }
+        let h = head(text, nodes, k)
+        if k + 1 >= n.after { continue }
+        let name = nodes[k + 1]
+        match h {
+            "uuid" | "tstamp" => {
+                let word = if place == "group" { "id" } else if place == "property" || place == "image" { "" } else { "tstamp" }
+                if word.is_empty() { left_out(text, nodes, k, mut swaps) } else if word != h { swaps.push(Swap { from: name.start, to: name.end, by: word }) }
+                continue
+            }
+            // It stands at one place, as a word. KiCad 7 also reads a list without one.
+            "locked" => {
+                if k + 2 >= n.after { continue }
+                left_out(text, nodes, k, mut swaps)
+                let yes = said_yes(text, nodes, k) && !is_bare(text, nodes, at, "locked")
+                // Behind the first word, or behind the kind or the name.
+                let behind = if among("fp_text footprint module group", place) && at + 2 < end && !nodes[at + 2].list { at + 2 } else { at + 1 }
+                if yes && !among("pad image target", place) && behind < end { swaps.push(Swap { from: nodes[behind].end, to: nodes[behind].end, by: " locked" }) }
+                continue
+            }
+            "unlocked" => { if said_yes(text, nodes, k) { upright = false }; left_out(text, nodes, k, mut swaps); continue }
+            // Lists without a word when it is so, and not there when it is not.
+            "free" | "remove_unused_layers" | "keep_end_layers" | "island" => {
+                if !among(words, h) || !said_yes(text, nodes, k) { left_out(text, nodes, k, mut swaps) }
+                else if k + 2 < n.after { swaps.push(Swap { from: n.start, to: n.end, by: "($h)" }) }
+                continue
+            }
+            "layers" if drawing || (track && place != "via") => {
+                // A line on the copper that is open in the mask as well.
+                if k + 2 < n.after { swaps.push(Swap { from: n.start, to: n.end, by: "(layer ${text[nodes[k + 2].start..nodes[k + 2].end]})" }) }
+                continue
+            }
+            "solder_paste_margin_ratio" if place == "footprint" || place == "module" => { swaps.push(Swap { from: name.start, to: name.end, by: "solder_paste_ratio" }); continue }
+            "sheetname" | "sheetfile" if place == "footprint" || place == "module" => {
+                swaps.push(Swap { from: name.start, to: name.end, by: if h == "sheetname" { "property \"Sheetname\"" } else { "property \"Sheetfile\"" } })
+                continue
+            }
+            _ => {}
+        }
+        if !among(words, h) { left_out(text, nodes, k, mut swaps); continue }
+        match h {
+            // Words, which are there or not.
+            "hide" | "bold" | "italic" | "keep_text_aligned" | "suppress_zeroes" => {
+                if !said_yes(text, nodes, k) { left_out(text, nodes, k, mut swaps) } else { swaps.push(Swap { from: n.start, to: n.end, by: h }) }
+                continue
+            }
+            "fill" if drawing => {
+                let look = if k + 2 < n.after { atom(text, nodes, k + 2) } else { "" }
+                if !among("none solid yes", look) { swaps.push(Swap { from: n.start, to: n.end, by: if look == "no" { "(fill none)" } else { "(fill solid)" } }) }
+                continue
+            }
+            "stroke" if version < STROKES => {
+                if kicad_sexpr.child(text, nodes, k, "width") is .Some(w) { swaps.push(Swap { from: n.start, to: n.end, by: text[nodes[w].start..nodes[w].end].clone() }) } else { left_out(text, nodes, k, mut swaps) }
+                continue
+            }
+            "attr" if place == "footprint" || place == "module" => {
+                let any = false
+                for q in k + 2..n.after { if among(SEVEN_MARKS, text[nodes[q].start..nodes[q].end]) { any = true } }
+                if !any { left_out(text, nodes, k, mut swaps) } else { older_list(text, nodes, k, "attr", version, mut swaps) }
+                continue
+            }
+            "property" if place == "pad" => { if k + 2 < n.after && !among(SEVEN_PADS, atom(text, nodes, k + 2)) { left_out(text, nodes, k, mut swaps) }; continue }
+            "property" => { if k + 3 < n.after && has_lists(nodes, k) { older_field(text, nodes, at, k, version, mut swaps) }; continue }
+            "at" if place == "fp_text" => text_at = .Some(k)
+            "fill" if place == "zone" => { older_list(text, nodes, k, "zone fill", version, mut swaps); continue }
+            // Of a zone: what it was made for.
+            "attr" => continue
+            _ => {}
+        }
+        older_list(text, nodes, k, h, version, mut swaps)
+    }
+    if place == "fp_text" {
+        if text_at is .Some(t) {
+            if !upright && !is_bare(text, nodes, t, "unlocked") { swaps.push(Swap { from: nodes[t].end - 1, to: nodes[t].end - 1, by: " unlocked" }) }
+        } else if at + 3 < end {
+            // Behind the text comes its place, always.
+            let k = at + 3
+            if k + 1 < end && !nodes[k + 1].list && text[nodes[k].start..nodes[k].end] == "locked" { k += 1 }
+            swaps.push(Swap { from: nodes[k].end, to: nodes[k].end, by: if upright { " (at 0 0)" } else { " (at 0 0 unlocked)" } })
+        }
+    }
+}
+
+/// Puts the property `j` of the footprint `part` in the words of KiCad 7, which has only the name and the text of one. The reference
+/// and the value are texts there.
+priv fn older_field(text: str, nodes: [kicad_sexpr.Node], part: u64, j: u64, version: i64, mut swaps: Vec<Swap>) {
+    let name = atom(text, nodes, j + 2)
+    let kind = kind_of_field(name)
+    let value = text[nodes[j + 3].start..nodes[j + 3].end].clone()
+    if kind.is_empty() {
+        // Our versions up to 18.7 wrote each hidden text, which is a field without a name to a client, a second time as one.
+        if stands_hidden(text, nodes, part, name, atom(text, nodes, j + 3)) { left_out(text, nodes, j, mut swaps); return }
+        swaps.push(Swap { from: nodes[j].start, to: nodes[j].end, by: "(property ${text[nodes[j + 2].start..nodes[j + 2].end]} $value)" })
+        return
+    }
+    if own_text(text, nodes, part, kind) is .Some(own) {
+        // And these, where the text stood already. It keeps its look, and has the newer value.
+        left_out(text, nodes, j, mut swaps)
+        let v = nodes[own.1]
+        if atom(text, nodes, own.1) != atom(text, nodes, j + 3) { swaps.push(Swap { from: v.start, to: v.end, by: value }) }
+        return
+    }
+    swaps.push(Swap { from: nodes[j + 1].start, to: nodes[j + 2].end, by: "fp_text $kind" })
+    older_list(text, nodes, j, "fp_text", version, mut swaps)
+}
+
+/// Whether `name` is what a client knows a hidden text of the footprint by, and it says `value`.
+priv fn stands_hidden(text: str, nodes: [kicad_sexpr.Node], part: u64, name: str, value: str) -> bool {
+    if !name.starts_with("Field") || name.len() < 6 { return false }
+    for i in 5..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }
+    let j = part + 1
+    while j < nodes[part].after {
+        if head(text, nodes, j) == "fp_text" && j + 3 < nodes[j].after && atom(text, nodes, j + 2) == "user" {
+            let k = j + 3
+            if k + 1 < nodes[j].after && !nodes[k + 1].list && text[nodes[k].start..nodes[k].end] == "locked" { k += 1 }
+            if new_words(atom(text, nodes, k)) == new_words(value) { return true }
+        }
+        j = nodes[j].after
+    }
+    false
+}

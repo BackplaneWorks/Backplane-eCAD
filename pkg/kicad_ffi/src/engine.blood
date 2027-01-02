@@ -199,6 +199,7 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
         return .Some(move res)
     }
     if op == "board.put_right" { return .Some(kicad_ipc.put_right(input)) }
+    if op == "board.older_words" { return .Some(kicad_ipc.in_older_words(input)) }
     if pcbnew.structure.dispatch(op, input)? is .Some(res) {
         return .Some(move res)
     }

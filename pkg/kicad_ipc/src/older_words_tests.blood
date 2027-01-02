@@ -1,0 +1,81 @@
+namespace kicad_ipc;
+
+priv fn old_board(items: str, version: i64 = 20221018) -> str { "(kicad_pcb (version $version) (generator pcbnew)\n  (setup (uuid x))\n$items\n)" }
+priv fn in_old(items: str, version: i64 = 20221018) -> str {
+    let made = older_words(old_board(items, version)) ?? "nothing"
+    assert older_words(made).is_none()
+    made
+}
+
+test "what KiCad 7 wrote stays as it is, and so does every newer board" {
+    let good = "  (footprint \"L:A\" locked (layer \"F.Cu\") (tstamp a) (at 1 2) (property \"Sheetname\" \"S\") (attr smd board_only) (fp_text reference locked \"R1\" (at 0 0 90 unlocked) (layer \"F.SilkS\" knockout) hide (effects (font (size 1 1) (thickness 0.1) bold italic) (justify left)) (tstamp b)) (pad \"1\" smd rect locked (at 0 0) (size 1 1) (property pad_prop_bga) (layers \"F.Cu\") (remove_unused_layers) (keep_end_layers) (net 1 \"A\") (tstamp c)) (model \"m\" hide (offset (xyz 0 0 0))))
+  (gr_line locked (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"F.SilkS\") (tstamp d))
+  (image (at 1 1) (layer \"F.Cu\") (data \"x\")) (via blind locked (at 1 1) (size 1) (drill 0.5) (layers \"F.Cu\" \"B.Cu\") (free) (net 1) (tstamp e))
+  (zone locked (net 1) (net_name \"A\") (layer \"F.Cu\") (tstamp f) (hatch edge 0.5) (attr (teardrop (type padvia))) (fill yes (thermal_gap 0.5)) (filled_polygon (layer \"F.Cu\") (island) (pts (xy 0 0))))
+  (group \"g\" locked (id h) (members a b))"
+    assert older_words(old_board(good)).is_none()
+    for v in [20231014i64, 20240108, 20241229, 20260206] { assert older_words(old_board("(gr_line (uuid \"d\") (locked yes))", v)).is_none() }
+}
+
+test "new items get the words of KiCad 7" {
+    for (new, old) in [
+        ("(gr_text \"uuid\" (locked yes) (at 1 2 0) (unlocked yes) (layer \"F.SilkS\") (uuid \"u\") (effects (font (size 1 1) (bold yes) (italic no)) (hide no)))", "(gr_text locked \"uuid\" (at 1 2 0) (layer \"F.SilkS\") (tstamp \"u\") (effects (font (size 1 1) bold)))"),
+        ("(segment (start 0 0) (end 1 1) (width 0.2) (locked yes) (layers \"F.Cu\" \"F.Mask\") (solder_mask_margin 0.1) (net 1) (uuid \"u\"))", "(segment locked (start 0 0) (end 1 1) (width 0.2) (layer \"F.Cu\") (net 1) (tstamp \"u\"))"),
+        ("(via buried (at 1 1) (size 1) (drill 0.5) (layers \"F.Cu\" \"B.Cu\") (remove_unused_layers no) (free yes) (tenting (front yes)) (net 1) (uuid \"u\"))", "(via blind (at 1 1) (size 1) (drill 0.5) (layers \"F.Cu\" \"B.Cu\") (free) (net 1) (tstamp \"u\"))"),
+        ("(gr_rect (start 0 0) (end 1 1) (radius 0.1) (stroke (width 0.1) (type solid)) (fill no) (layer \"F.Cu\") (net 1) (uuid \"u\"))", "(gr_rect (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (fill none) (layer \"F.Cu\") (tstamp \"u\"))"),
+        ("(group \"g\" (uuid \"u\") (locked yes) (members \"a\"))", "(group \"g\" locked (id \"u\") (members \"a\"))"),
+        ("(image (at 1 1) (layer \"F.Cu\") (locked yes) (uuid \"u\") (data \"x\"))", "(image (at 1 1) (layer \"F.Cu\") (data \"x\"))"),
+        ("(footprint \"L:A\" (locked yes) (layer \"F.Cu\") (uuid \"u\") (at 1 2) (property \"Reference\" \"R1\" (at 0 1 0) (unlocked yes) (layer \"F.SilkS\") (hide yes) (uuid \"v\") (effects (font (size 1 1)))) (property \"Datasheet\" \"d\" (at 0 0) (hide yes)) (sheetname \"/\") (attr smd dnp) (embedded_fonts no) (duplicate_pad_numbers_are_jumpers no))",
+            "(footprint \"L:A\" locked (layer \"F.Cu\") (tstamp \"u\") (at 1 2) (fp_text reference \"R1\" (at 0 1 0 unlocked) (layer \"F.SilkS\") hide (tstamp \"v\") (effects (font (size 1 1)))) (property \"Datasheet\" \"d\") (property \"Sheetname\" \"/\") (attr smd))"),
+    ] {
+        let made = in_old(new)
+        assert made == old_board(old)
+    }
+    assert in_old("(gr_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"F.Cu\") (uuid u))", 20211014) == old_board("(gr_line (start 0 0) (end 1 1) (width 0.1) (layer \"F.Cu\") (tstamp u))", 20211014)
+}
+
+test "a footprint that got its reference twice is put right" {
+    let bad = "(footprint \"L:A\" (layer \"F.Cu\") (fp_text reference locked \"R1\" (at 5 6) (layer \"F.SilkS\") (tstamp a)) (fp_text user \"n\" (at 0 0) (layer \"F.Fab\") hide) (property \"Reference\" \"R2\" (at 0 0 0) (layer \"F.Fab\") (hide yes)) (property \"Field5\" \"n\" (at 0 0 0) (layer \"F.Fab\") (hide yes)))"
+    assert in_old(bad) == old_board("(footprint \"L:A\" (layer \"F.Cu\") (fp_text reference locked \"R2\" (at 5 6) (layer \"F.SilkS\") (tstamp a)) (fp_text user \"n\" (at 0 0) (layer \"F.Fab\") hide))")
+}
+
+test "the texts of a KiCad 7 footprint are its fields" {
+    let part = "(footprint \"L:A\" locked (layer \"F.Cu\") (property \"ki_description\" \"d\") (fp_text reference locked \"R1\" (at 5 6) (layer \"F.SilkS\")) (fp_text value \"1k\" (at 5 6) (layer \"F.Fab\")) (fp_text user \"n\" (at 0 0) (layer \"F.Fab\") hide))"
+    assert upsert_fp_property(part, "Reference", "R1") == part && upsert_fp_property(part, "Field5", "n") == part
+    assert upsert_fp_property(part, "Reference", "R2") == part.replace("\"R1\"", "\"R2\"")
+    assert upsert_fp_property(part, "Value", "2k") == part.replace("\"1k\"", "\"2k\"")
+    assert upsert_fp_property(part, "Description", "e") == part.replace("\"d\"", "\"e\"")
+    assert set_fp_locked(part, true) == part && set_fp_locked(part, false) == part.replace("\"L:A\" locked", "\"L:A\"")
+}
+
+test "the format of a board is its own, however it is laid out" {
+    let line = "(gr_line (uuid \"d\") (layer \"F.SilkS\"))"
+    for gap in [" ", "  ", "\t", "\n"] {
+        let new = "(kicad_pcb$gap(version$gap 20241229) (gr_text \"(version 20221018)\" (at 0 0) (uuid \"u\")) $line)"
+        assert older_words(new).is_none()
+        let old = "(kicad_pcb$gap(version$gap 20221018) (gr_text \"(version 20241229)\" (at 0 0)) $line)"
+        assert (older_words(old) ?? "") == old.replace("(uuid ", "(tstamp ")
+    }
+}
+
+test "a mark that KiCad 7 has no word for is told" {
+    assert lost_in_older_words(old_board("${marked("smd", "R1")} ${marked("smd exclude_from_bom", "R2")}")).is_empty()
+    assert lost_in_older_words(old_board("${marked("smd dnp", "R1")} ${marked("dnp", "R2")}")).contains("for R1, R2:")
+}
+priv fn marked(attr: str, name: str) -> str { "(footprint \"L:A\" (attr $attr) (fp_text reference \"$name\" (at 0 0)))" }
+
+test "an editor gets the text and what it lost" {
+    let ask = std.json.encode(Older { board: old_board(marked("dnp", "R1")) })
+    let got = std.json.decode<Older>(in_older_words(ask)) ?? Older { board: "" }
+    assert got.board == old_board(marked("dnp", "R1").replace(" (attr dnp)", "")) && got.warning.contains("for R1:")
+    let kept = std.json.decode<Older>(in_older_words(std.json.encode(Older { board: old_board("") }))) ?? Older { board: "bad" }
+    assert kept.board.is_empty() && kept.warning.is_empty()
+}
+
+test "a mark that is lost on opening is told with the first save" {
+    let body = old_board("(footprint \"L:A\" (layer \"F.Cu\") (at 1 1) (attr smd dnp) (uuid \"22222222-1111-4111-8111-111111111111\") (fp_text reference \"R1\" (at 0 0) (layer \"F.SilkS\")))")
+    provide { std.sys.Random.Fixed } {
+        let d = open_text(DOC_PCB, "/b.kicad_pcb", (0, 0), body)?
+        assert d.markers_dirty && d.left_out.contains("for R1:")
+    }
+}

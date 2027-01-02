@@ -215,7 +215,7 @@ priv fn dressed(t: kicad_sexpr.Tree, l: Lettering, now: Lettering, home: Standin
     put_word(mut items, FIELD_WORDS, "effects", .Some(effects_of(l, a)))
     put_word(mut items, FIELD_WORDS, "render_cache", .None)
     let out: Vec<kicad_sexpr.Tree> = []
-    for x in items { if x.raw() != "hide" && x.raw() != "unlocked" { out.push(x.clone()) } }
+    for x in items { if x.raw() != "hide" && x.raw() != "unlocked" && x.raw() != "locked" { out.push(x.clone()) } }
     .List(out)
 }
 
@@ -448,7 +448,7 @@ priv fn field_stored(sent: [u8], now: [u8], old: [u8], t: kicad_sexpr.Tree) -> s
     let what = not_stored(sent, now, old, [1, 3])
     if !what.is_empty() { return what }
     let name = text(sent, 2)
-    let bare = t.parts().any({ x => x.is("property") && x.arg(0) == name && x.find("uuid").is_none() && x.find("tstamp").is_none() })
+    let bare = t.parts().any({ x => (x.is("property") && x.arg(0) == name || x.is("fp_text") && x.arg(0) == kind_of_field(name)) && x.find("uuid").is_none() && x.find("tstamp").is_none() })
     let deeper = if bare { not_stored(part(sent, 3), part(now, 3), part(old, 3), [1, 6]) } else { not_stored(part(sent, 3), part(now, 3), part(old, 3), [6]) }
     if deeper.is_empty() { "" } else { "3.$deeper" }
 }
@@ -490,8 +490,9 @@ priv fn footprint_updated(old: str, message: [u8], parent: str, a: Around) -> Re
     let fresh: Vec<kicad_sexpr.Tree> = []
     for i in 0..items.len() {
         let x = items[i].clone()
-        if x.is("property") {
-            let name = x.arg(0)
+        let of_kind = if x.is("fp_text") { x.arg(0) } else { "" }
+        if x.is("property") || of_kind == "reference" || of_kind == "value" {
+            let name = if of_kind == "reference" { "Reference" } else if of_kind == "value" { "Value" } else { x.arg(0) }
             let .Some(said) = looks.lookup(name) else { continue }
             let .Some(k) = rows.find_index({ r => r.name == name }) else { continue }
             let first = if old_rows.find_index({ r => r.name == name }) is .Some(q) { old_rows[q].text.clone() } else { rows[k].text.clone() }
