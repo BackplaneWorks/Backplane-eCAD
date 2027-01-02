@@ -34,6 +34,9 @@ pub struct Viewport {
     pub(super) labels: Rc<std::cell::RefCell<Option<super::paint::LabelCache>>>,
     /// Cached GPU-resident selection/highlight + carry ghost geometry so mass-select and drag run at 120 FPS.
     pub(super) selection: Rc<std::cell::RefCell<Option<super::paint::SelectionCache>>>,
+    /// Pictures of what `cache` and `review` have, so that a frame in which only the camera moved draws a few quads.
+    pub(super) board: Rc<std::cell::RefCell<super::paint::Board<gpui::RetainedTile>>>,
+    pub(super) review_board: Rc<std::cell::RefCell<super::paint::Board<gpui::RetainedTile>>>,
     pub(super) stats: Rc<Cell<FrameStats>>,
     /// The pictures handed to the graphics card for this view.
     pub(super) prints: Rc<std::cell::RefCell<Vec<std::sync::Arc<gpui::RenderImage>>>>,
@@ -87,6 +90,8 @@ impl Default for Viewport {
             review: Default::default(),
             labels: Default::default(),
             selection: Default::default(),
+            board: Default::default(),
+            review_board: Default::default(),
             stats: Default::default(),
             prints: Default::default(),
             frame: Rc::new(Cell::new([0.; 4])),
@@ -123,7 +128,7 @@ fn xy(p: Point<Pixels>) -> XY {
     [f32::from(p.x) as f64, f32::from(p.y) as f64]
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Transform {
     pub scale: f64,
     pub offset: XY,
