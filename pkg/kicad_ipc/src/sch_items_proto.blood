@@ -136,6 +136,22 @@ priv fn sso_to_angle(sso: u64) -> i64 {
     }
 }
 
+// KiCad reports a reflection as X, except for X at 180 degrees, which is Y at zero.
+// A file describes the final transform, not the steps used to obtain it.
+priv fn symbol_pose(angle: i64, mx: bool, my: bool) -> (i64, bool, bool) {
+    let turn = sso_to_angle(angle_to_sso(angle))
+    if my { turn = (turn + 180) % 360 }
+    if mx == my { return (turn, false, false) }
+    if turn == 180 { return (0, false, true) }
+    (turn, true, false)
+}
+
+// Apply both flags together as in the file. KiCad 17.6 sets them in
+// succession and loses the X reflection at 180 degrees when setting Y.
+priv fn requested_pose(tf: [u8]) -> (i64, bool, bool) {
+    symbol_pose(sso_to_angle(uint(tf, 1)), uint(tf, 2) != 0, uint(tf, 3) != 0)
+}
+
 priv fn shape_to_enum(s: str) -> u64 {
     match s {
         "input" => 1,
@@ -601,9 +617,10 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
         }
         put_pos(mut o, 3, Pos { x, y })
         let tf = std.bytes.Bytes.new()
-        put_uint(mut tf, 1, angle_to_sso(ang))
-        put_bool(mut tf, 2, mx)
-        put_bool(mut tf, 3, my)
+        let pose = symbol_pose(ang, mx, my)
+        put_uint(mut tf, 1, angle_to_sso(pose.0))
+        put_bool(mut tf, 2, pose.1)
+        put_bool(mut tf, 3, pose.2)
         put_message(mut o, 4, tf)
         put_uint(mut o, 5, if locked { 2 } else { 1 })
         let attr = std.bytes.Bytes.new()
@@ -639,6 +656,44 @@ priv fn replace_child_at(src: str, x: i64, y: i64, has_angle: bool, deg: i64) ->
         j = nodes[j].after
     }
     src.clone()
+}
+
+// A missing transform leaves orientation and mirror alone. A present
+// transform replaces both flags, including when protobuf omitted false.
+priv fn set_symbol_pose(src: str, msg: [u8]) -> Result<str, str> {
+    if !has(msg, 3) && !has(msg, 4) { return .Ok(src.clone()) }
+    let nodes = kicad_sexpr.parse(src) catch { _ => return .Err("invalid schematic symbol") }
+    let .Some(at) = kicad_sexpr.child(src, nodes, 0, "at") else { return .Err("symbol has no position") }
+    let (x, y, angle) = read_at_node(src, nodes, at)
+    if has(msg, 3) {
+        let pos = part(msg, 3)
+        x = int(pos, 1); y = int(pos, 2)
+    }
+    let mirror = ""
+    if has(msg, 4) {
+        let tf = part(msg, 4)
+        if uint(tf, 1) > 4 { return .Err("invalid symbol orientation") }
+        let pose = requested_pose(tf)
+        angle = pose.0
+        if pose.1 { mirror = " (mirror x)" }
+        if pose.2 { mirror = " (mirror y)" }
+    }
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 2
+    while i < nodes[0].after {
+        if i == at {
+            out.push(src[start..nodes[i].start])
+            out.push("(at ${sch_mm(x)} ${sch_mm(y)} $angle)$mirror")
+            start = nodes[i].end
+        } else if has(msg, 4) && head(src, nodes, i) == "mirror" {
+            if !src[start..nodes[i].start].trim().is_empty() { out.push(src[start..nodes[i].start]) }
+            start = nodes[i].end
+        }
+        i = nodes[i].after
+    }
+    out.push(src[start..src.len()])
+    .Ok(move out)
 }
 
 priv fn upsert_sch_property(src: str, name: str, val: str) -> str {
@@ -955,12 +1010,7 @@ pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8], sheet_id
     }
 
     if kind == KOT_SCH_SYMBOL {
-        let pb = part(proto_bytes, 3)
-        let tf = part(proto_bytes, 4)
-        let ang: i64 = if tf.len() > 0 && has(tf, 1) { sso_to_angle(uint(tf, 1)) } else { 0 }
-        if pb.len() > 0 {
-            out = replace_child_at(out, int(pb, 1), int(pb, 2), true, ang)
-        }
+        out = set_symbol_pose(out, proto_bytes)?
         let unit = if has(proto_bytes, 13) { int(part(proto_bytes, 13), 1) } else { 0 }
         let reference = field_text_value(part(proto_bytes, 7))
         if unit > 0 || !reference.is_empty() { out = set_symbol_use(out, sheet_id, project, reference, unit) }
@@ -1154,14 +1204,11 @@ pub fn sch_create_proto(url: str, proto_bytes: [u8], new_id: str, sheet_id: str,
         return sch_letter_edit("(text \"\" (at 0 0 0) (effects (font (size 1.27 1.27))) (uuid \"$new_id\"))", kind, proto_bytes)
     }
     if kind == KOT_SCH_SYMBOL {
-        let pb = part(proto_bytes, 3)
-        let tf = part(proto_bytes, 4)
-        let ang = if tf.len() > 0 && has(tf, 1) { sso_to_angle(uint(tf, 1)) } else { 0 }
         let lb = part(proto_bytes, 22)
         let nick = text(lb, 1)
         let entry = text(lb, 2)
         let lib_id = if nick.is_empty() { entry } else { "$nick:$entry" }
-        let base = "(symbol (lib_id ${sch_quote(lib_id)}) (at ${sch_mm(int(pb, 1))} ${sch_mm(int(pb, 2))} $ang) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid \"$new_id\"))"
+        let base = "(symbol (lib_id ${sch_quote(lib_id)}) (at 0 0 0) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid \"$new_id\"))"
         let out = sch_apply_proto(base, url, proto_bytes, sheet_id, project)?
         let sent = field_text_value(part(proto_bytes, 7))
         let blank = unannotated(sent)

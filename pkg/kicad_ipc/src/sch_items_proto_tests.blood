@@ -220,3 +220,46 @@ test "global and hierarchical label shape updates persist across partial edits" 
         assert sch_apply_proto(src, url, bad.view_of(), "", "").ok().is_none()
     }
 }
+
+test "symbol mirrors survive creation, updates and partial moves" {
+    let uid = "33333333-3333-4333-8333-333333333333"
+    let url = sch_type_name(KOT_SCH_SYMBOL)
+    let src = "(symbol (lib_id \"Device:R\") (at 1 2 90) (mirror y) (pin \"1\" (uuid \"$uid\")))"
+    let .Some((_, read)) = sch_to_proto(src, uid, "") else { assert false; return }
+    let initial = part(read.view_of(), 4)
+    assert uint(initial, 1) == 4 && uint(initial, 2) == 1 && uint(initial, 3) == 0
+    let pos = std.bytes.Bytes.new()
+    put_pos(mut pos, 3, Pos { x: 3_000_000, y: 4_000_000 })
+    let moved = sch_apply_proto(src, url, pos.view_of(), "", "").ok() ?? ""
+    assert moved.contains("(at 3 4 90) (mirror y)")
+    assert sch_apply_proto(src, url, [34, 2, 8, 5], "", "").ok().is_none()
+    // Geometric transforms, rows by angle, columns none/X/Y/both. Each pair
+    // gives the returned orientation enum and the saved mirror axis.
+    let expected = [
+        (1u64, ""), (1, "x"), (1, "y"), (3, ""),
+        (2, ""), (2, "x"), (4, "x"), (4, ""),
+        (3, ""), (1, "y"), (1, "x"), (1, ""),
+        (4, ""), (4, "x"), (2, "x"), (2, "")
+    ]
+    for i in 0..16 {
+        let tf = std.bytes.Bytes.new()
+        put_uint(mut tf, 1, 1 + i / 4)
+        put_bool(mut tf, 2, i % 2 == 1)
+        put_bool(mut tf, 3, i % 4 >= 2)
+        let msg = std.bytes.Bytes.new()
+        put_message(mut msg, 4, tf)
+        let updated = sch_apply_proto(src, url, msg.view_of(), "", "").ok() ?? ""
+        assert updated.contains("(pin \"1\" (uuid \"$uid\"))") && updated.contains("(at 1 2 ")
+        let created = sch_create_proto(url, msg.view_of(), uid, "", "", []).ok() ?? ""
+        let (angle, axis) = expected[i]
+        for raw in [updated, created] {
+            assert raw.contains("(mirror x)") == (axis == "x")
+            assert raw.contains("(mirror y)") == (axis == "y")
+            let .Some((_, back)) = sch_to_proto(raw, uid, "") else { assert false; return }
+            let got = part(back.view_of(), 4)
+            assert uint(got, 1) == angle
+            assert (uint(got, 2) != 0) == (axis == "x")
+            assert (uint(got, 3) != 0) == (axis == "y")
+        }
+    }
+}

@@ -108,10 +108,10 @@ priv fn create_from_library(d: Open, actor: str, sent: [u8], id: str, sheet: str
     if orient > 4 { return .Err("invalid symbol orientation") }
     let unit = if has(sent, 13) { int(part(sent, 13), 1) } else { 1 }
     let path = normalize_path(d.path)
-    let placed = resolve_placement(ctx, path, use_path(sheet), id, nick, name, int(pos, 1), int(pos, 2), sso_to_angle(orient), unit, field_text_value(part(sent, 7)))?
+    let placed = resolve_placement(ctx, path, use_path(sheet), id, nick, name, int(pos, 1), int(pos, 2), requested_pose(part(sent, 4)).0, unit, field_text_value(part(sent, 7)))?
     // The workflow already resolved the reference suffix and unit on each use.
     let overrides = std.bytes.Bytes.new()
-    for n in [8u64, 9, 10, 11, 12, 19] {
+    for n in [4u64, 8, 9, 10, 11, 12, 19] {
         for f in every(sent, n) { put_part(mut overrides, n, sent[f.from..f.to]) }
     }
     let item = sch_apply_proto(placed.symbol, sch_type_name(KOT_SCH_SYMBOL), overrides.view_of(), sheet, project)?
