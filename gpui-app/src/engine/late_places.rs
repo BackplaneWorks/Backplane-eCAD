@@ -99,7 +99,7 @@ impl Doc {
             told.push("KiCad 9 and older could not open this board, as its footprints had lists of units. They are taken out".into());
         }
         if !put.is_empty() {
-            self.commit_batch(actor, "Footprints put right", Batch { put, ..Default::default() })?;
+            self.commit_batch(actor, "Footprints put right", Batch { put, still: true, ..Default::default() })?;
             told.push("Save the board to keep that".into());
         }
         if !left.is_empty() {

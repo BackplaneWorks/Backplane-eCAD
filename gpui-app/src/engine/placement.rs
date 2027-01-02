@@ -627,7 +627,7 @@ impl Doc {
             }
         }
         if !put.is_empty() {
-            self.commit_batch(actor, "Footprints in this board's format", board_edits::Batch { put, ..Default::default() })?;
+            self.commit_batch(actor, "Footprints in this board's format", board_edits::Batch { put, still: true, ..Default::default() })?;
         }
         Ok(footprint_format::to_look_at(doubtful, left))
     }

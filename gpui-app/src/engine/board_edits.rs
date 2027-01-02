@@ -22,6 +22,8 @@ pub(super) struct Batch {
     pub join: bool,
     /// Boards only: new pieces by their UUID, and the item that each was a part of. They go into its group.
     pub born: Vec<(String, u64)>,
+    /// Boards only: a repair, where nothing moves. The teardrops stay as they are.
+    pub still: bool,
     /// Boards only: `made` is turned about this point once it is written.
     pub turn: Option<(XY, f64)>,
     /// Sheets only: those of `put` that edits right after this one turn, and where they come to be then.
@@ -1673,7 +1675,9 @@ impl Doc {
             for ((hi, lo), by, x, y) in turns {
                 status("turn", unsafe { a.kb_tx_rotate(self.h, tx, hi, lo, by, x, y) })?;
             }
-            self.stage_drops(tx)?;
+            if !batch.still {
+                self.stage_drops(tx)?;
+            }
             status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })
         })();
         if let Err(e) = staged {

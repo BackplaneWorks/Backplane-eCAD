@@ -167,7 +167,7 @@ impl Doc {
         if !std::fs::read(path).is_ok_and(|text| says_names(&text)) {
             return Ok(false);
         }
-        let mut batch = Batch::default();
+        let mut batch = Batch { still: true, ..Default::default() };
         for t in self.items.clone().into_iter().filter(|t| t.parent == KB_NONE && t.uuid_hi | t.uuid_lo != 0) {
             let n = self.expression(t)?;
             if any_named(&n) {
