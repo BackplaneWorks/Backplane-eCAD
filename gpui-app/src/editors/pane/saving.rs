@@ -145,6 +145,7 @@ impl KicadBloodPane {
         for doc in self.sheets.values_mut().chain(self.parked_schematics.values_mut()).map(|s| &mut s.doc).filter(|d| files.iter().any(|f| f == d.path())) {
             // A sheet that only its file has changed is no reason to refuse the others.
             if doc.path().extension().is_some_and(|e| e == "kicad_sch") && !doc.unsaved_now() {
+                failed.extend(doc.nothing_to_save().err());
                 continue;
             }
             match doc.begin_save() {

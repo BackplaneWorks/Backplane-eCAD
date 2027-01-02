@@ -678,8 +678,19 @@ priv fn open_documents(s: Server, c: Call, kind: u64) -> Reply needs { std.sys.F
     good("kiapi.common.commands.GetOpenDocumentsResponse", move o)
 }
 
+/// Why an unchanged document is no good in its own KiCad and a save does not help: an earlier version wrote an item into it that its
+/// format does not have. Nothing for every file of a released KiCad.
+priv fn not_written(d: Open) -> str {
+    if d.version > (if d.kind == DOC_SCH { 20250114i64 } else { NINE }) { return "" }
+    let file = kicad_doc.render(d.src) catch { _ => return "" }
+    if d.kind == DOC_SCH { older_sheet_error(file) } else { older_board_error(file) }
+}
+
 priv fn save_document(mut d: Open) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
-    if !modified(d) { return done() }
+    if !modified(d) {
+        let why = not_written(d)
+        return if why.is_empty() { done() } else if d.kind == DOC_SCH { refuse(INTERNAL, "$why Nothing was saved.") } else { refuse(INTERNAL, "$why; nothing was saved") }
+    }
     // Another program may have saved the file meanwhile; its work wins.
     if stamp(d.path) != d.stamp {
         return refuse(BUSY, "${d.path} changed on disk since it was opened here; nothing was saved. Save a copy, or revert to read it again")

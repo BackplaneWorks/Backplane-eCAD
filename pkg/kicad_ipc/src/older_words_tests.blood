@@ -134,3 +134,37 @@ test "an item that the format does not have is refused and not dropped" {
     }
     assert in_old("(embedded_fonts no) (embedded_files)", 20240108) == old_board("", 20240108).replace("x))\n", "x))")
 }
+
+test "a save that cannot put an unchanged file right says so and writes nothing" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/m")?
+        let layers = "(layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (37 \"F.SilkS\" user))"
+        let barcode = "(barcode (at 1 1) (layer \"F.SilkS\") (uuid \"22222222-1111-4111-8111-111111111111\"))"
+        let files = "(embedded_files (file (name \"a.txt\") (type other) (data |a|) (checksum \"0\")))"
+        for (version, item, what) in [
+            (20221018i64, barcode.clone(), "barcodes"), (20240108, barcode.clone(), "barcodes"), (20241229, barcode.clone(), "barcodes"), (20221018, files.clone(), "embedded files"), (20240108, files.clone(), "embedded files"),
+            (20241229, files.clone(), ""), (20221018, "", ""), (20240108, "", ""), (20241229, "", ""), (20260206, barcode.clone(), ""),
+        ] {
+            let path = "/m/b.kicad_pcb"
+            let body = "(kicad_pcb (version $version) (generator \"pcbnew\") $layers $item)"
+            std.sys.Fs.write(path, std.bytes.of_str(body))?
+            let d = open_doc(DOC_PCB, path)?
+            assert !modified(d)
+            let r = save_document(mut d)
+            if what.is_empty() { assert r.code == OK && r.warning.is_empty() } else {
+                assert r.code != OK && r.words.contains("has no $what.") && r.words.contains("nothing was saved")
+            }
+            assert std.sys.Fs.read_text(path)? == body
+        }
+        let sheet = "/m/s.kicad_sch"
+        for (version, held, told) in [(20230121i64, files.clone(), true), (20231120, files.clone(), true), (20250114, files.clone(), false), (20231120, "", false)] {
+            let body = "(kicad_sch (version $version) (generator \"eeschema\") (uuid \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\") (paper \"A4\") (lib_symbols) $held)"
+            std.sys.Fs.write(sheet, std.bytes.of_str(body))?
+            let d = open_doc(DOC_SCH, sheet)?
+            assert !modified(d)
+            let r = save_document(mut d)
+            if told { assert r.code != OK && r.words.contains("attachments") && r.words.contains("Nothing was saved.") } else { assert r.code == OK && r.warning.is_empty() }
+            assert std.sys.Fs.read_text(sheet)? == body
+        }
+    }
+}

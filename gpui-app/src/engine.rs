@@ -1341,7 +1341,7 @@ impl Document {
             Err(e) => Some(format!("KiCad 9 and older cannot open this file, as its tables have an id of their own. Saving it takes that out. {e}")),
         };
         let words = match doc.mutate(Actor::Person, Step::Edit, |engine, id| engine.mend_words(id)) {
-            Ok(None) => None,
+            Ok(None) => older_words::beyond_saving(path).map(|why| format!("An earlier version wrote something into this file that its own KiCad cannot read, and saving does not repair it: {why}")),
             Ok(Some((kicad, lost))) => {
                 let lost = lost.map(|l| format!(". {l}")).unwrap_or_default();
                 Some(format!("KiCad {kicad} could not open this file, as an earlier version wrote parts of it in the words of newer files. They are in its own now. Save it to keep that{lost}"))
@@ -2012,13 +2012,17 @@ impl Document {
         }
         Ok(text)
     }
+    /// An unchanged file needs no save. One that its own KiCad cannot open, and that a save does not put right, is told instead.
+    pub(crate) fn nothing_to_save(&self) -> Result<(), String> {
+        older_words::beyond_saving(&self.path).map_or(Ok(()), |why| Err(format!("{} was not saved: {why}", self.path.display())))
+    }
     /// As in an embedded KiCad nothing is written when nothing changed: an agent's session would take that for another
     /// program's save. A file that someone else wrote is still refused.
     pub fn save_changed(&mut self) -> Result<(), String> {
         // Caught up first: what an agent has already saved is not a change.
         let _turn = self.turn()?;
         self.know_touched();
-        if self.dirty() || self.written_elsewhere() { self.save() } else { Ok(()) }
+        if self.dirty() || self.written_elsewhere() { self.save() } else { self.nothing_to_save() }
     }
     /// The first part of a save that does not hold anybody up while the disk is slow: `write` what this gives on
     /// another thread, then `finish_save` with it here. `None` when it is saved already.
@@ -2026,7 +2030,7 @@ impl Document {
         let _turn = self.turn()?;
         self.know_touched();
         if !self.dirty() && !self.written_elsewhere() {
-            return Ok(None);
+            return self.nothing_to_save().map(|()| None);
         }
         // `save` asks about a file that is gone.
         if self.structure_dirty() || !self.engine.saves_behind() || Stamp::of(&self.path).is_none() {

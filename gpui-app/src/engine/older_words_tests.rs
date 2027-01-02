@@ -93,3 +93,31 @@ fn what_an_older_board_has_no_word_for_is_not_drawn() {
         assert_eq!(board.get("gr_text_box").unwrap().get("knockout").is_some(), version >= 20260206);
     }
 }
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_save_that_puts_nothing_right_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let barcode = r#"(barcode (at 50 50 0) (layer "F.SilkS") (size 10 10) (text "a") (text_height 1) (type qr) (ecc_level L) (uuid "11111111-0000-4000-8000-000000000001"))"#;
+    let files = r#"(embedded_files (file (name "a.txt") (type other) (data |a|) (checksum "0")))"#;
+    for (version, item, told) in [(20221018, barcode, true), (20240108, barcode, true), (20241229, barcode, true), (20240108, files, true), (20240108, "", false), (20241229, files, false), (20260206, barcode, false)] {
+        let file = dir.path().join(format!("{version}-{told}-{}.kicad_pcb", item.len()));
+        let text = format!(r#"(kicad_pcb (version {version}) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user) (44 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 "") {item})"#);
+        fs::write(&file, &text).unwrap();
+        let mut doc = Document::open(&file).unwrap();
+        assert!(!doc.dirty(), "{version}");
+        let notice = doc.take_notice();
+        let (save, other) = (doc.begin_save().err(), doc.save_changed().err());
+        for what in [&notice, &save, &other] {
+            assert_eq!(what.is_some(), told, "{version} {item}: {what:?}");
+            assert!(what.iter().all(|w| w.contains(if item == barcode { "barcodes" } else { "embedded files" })), "{what:?}");
+        }
+        assert!(fs::read_to_string(&file).unwrap() == text);
+    }
+    let sheet = dir.path().join("a.kicad_sch");
+    for (version, told) in [(20231120, true), (20250114, false)] {
+        fs::write(&sheet, format!(r#"(kicad_sch (version {version}) (generator "eeschema") (uuid "11111111-0000-4000-8000-000000000009") (paper "A4") (lib_symbols) {files})"#)).unwrap();
+        let mut doc = Document::open(&sheet).unwrap();
+        assert_eq!((doc.take_notice().is_some(), doc.begin_save().is_err(), doc.nothing_to_save().is_err()), (told, told, told), "{version}");
+    }
+}

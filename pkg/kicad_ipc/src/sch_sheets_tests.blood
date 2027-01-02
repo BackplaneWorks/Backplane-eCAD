@@ -647,3 +647,36 @@ test "a blocked root leaves the changed child unsaved and warnings name each she
         assert !modified(s.docs[0]) && !modified(s.docs[1])
     }
 }
+
+test "an unchanged sheet that no save puts right is told and does not keep its children from being saved" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        sw_test_design()?
+        let root = "/d/p.kicad_sch"
+        let child = "/d/parts/sub.kicad_sch"
+        let good = std.sys.Fs.read_text(root)?
+        let bad = good.replace("(lib_symbols)", "(lib_symbols (symbol \"P\" (power local)))")
+        assert bad != good
+        std.sys.Fs.write(root, std.bytes.of_str(bad))?
+        let before = std.sys.Fs.read_text(child)?
+        let s = server("human")
+        s.docs.push(open_doc(DOC_SCH, root)?)
+        s.docs.push(open_doc(DOC_SCH, child)?)
+        assert !modified(s.docs[0]) && !modified(s.docs[1])
+        let refused = save_schematic_target(mut s, 0, sw_test_project(DOC_SCH).view_of())
+        assert refused.code != OK && refused.words.contains("Local power") && refused.words.contains("Nothing was saved.")
+        s.docs[1].markers_dirty = true
+        let saved = save_schematic_target(mut s, 0, sw_test_project(DOC_SCH).view_of())
+        assert saved.code == OK && saved.warning.contains(root) && saved.warning.contains("Local power") && !saved.warning.contains(child) && !saved.warning.contains("Nothing was saved")
+        assert !modified(s.docs[1]) && std.sys.Fs.read_text(root)? == bad
+        // And the other way round: the root is right, and an open sheet below it is not.
+        std.sys.Fs.write(root, std.bytes.of_str(good))?
+        std.sys.Fs.write(child, std.bytes.of_str(before.replace("(lib_symbols", "(lib_symbols (symbol \"P\" (power local))")))?
+        s.docs[0] = open_doc(DOC_SCH, root)?
+        s.docs[1] = open_doc(DOC_SCH, child)?
+        let below = save_schematic_target(mut s, 0, sw_test_project(DOC_SCH).view_of())
+        assert below.code != OK && below.words.contains(child)
+        s.docs[0].markers_dirty = true
+        below = save_schematic_target(mut s, 0, sw_test_project(DOC_SCH).view_of())
+        assert below.code == OK && below.warning.contains(child) && !modified(s.docs[0]) && !below.warning.contains("Nothing was saved")
+    }
+}

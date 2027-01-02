@@ -52,6 +52,12 @@ pub(super) fn of_file(path: &Path) -> Option<(String, Option<String>)> {
     older(&fs::read_to_string(path).ok()?).ok().flatten()
 }
 
+/// Why saving does not help a file whose own KiCad cannot open it: an earlier version wrote an item into it that its format
+/// does not have. Nothing for every file of a released KiCad.
+pub(crate) fn beyond_saving(path: &Path) -> Option<String> {
+    older(&table_ids::filed(fs::read_to_string(path).ok()?)).err()
+}
+
 impl Doc {
     /// What was read in other words than the file has is a step that has to be saved. Says which KiCad could not open it, and
     /// what the file said that its format cannot hold.
